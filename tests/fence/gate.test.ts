@@ -106,6 +106,9 @@ describe('gateCommand', () => {
   test('runs static checks and sharded tests in parallel, caches timings, and passes --timeout from bunfig.toml', async () => {
     const fixture = makeFixture()
     try {
+      // Hidden subdirectories (such as lint fixture `.app` dirs) are skipped just as `bun test` skips them.
+      mkdirSync(join(fixture.root, 'test', '.hidden'), { recursive: true })
+      writeFileSync(join(fixture.root, 'test', '.hidden', 'ignored.test.ts'), 'throw new Error("should not run")\n')
       expect(discoverTestFiles(fixture.root)).toEqual(['src/beta.test.ts', 'test/alpha.test.ts'])
 
       const answer = await gateCommand(['--workers', '2'], {

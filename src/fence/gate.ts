@@ -191,6 +191,7 @@ export function discoverTestFiles(cwd: string, config: BunfigTestConfig = {}): A
   const ignoreMatchers = (config.pathIgnorePatterns ?? []).map(globToRegex)
   const accepts = (rel: string): boolean => {
     const normalized = rel.replaceAll('\\', '/')
+    if (normalized.split('/').some((segment) => segment.startsWith('.'))) return false
     if (!TEST_FILE.test(normalized)) return false
     if (rootPrefix !== undefined && normalized !== rootPrefix && !normalized.startsWith(`${rootPrefix}/`)) return false
     if (ignoreMatchers.some((re) => re.test(normalized))) return false
@@ -215,7 +216,7 @@ export function discoverTestFiles(cwd: string, config: BunfigTestConfig = {}): A
 
   const walk = (dir: string) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (dir === cwd && entry.name.startsWith('.')) continue
+      if (entry.name.startsWith('.')) continue
       if (WALK_IGNORED.has(entry.name)) continue
       const full = join(dir, entry.name)
       if (entry.isDirectory()) {
