@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.18.0] - 2026-12-02
+
+This release extends 1.17.0's test speedups to applications with migration-seeded tables and trigger-heavy schemas, and ships a parallel commit gate runner in `popweb-fence`: `testD1` now preserves migration-seeded rows across reused databases, drops only triggers that can fire during resets, lets `reusable().empty(then)` combine emptying and seeding into one `workerd` round trip, and `popweb-fence gate` runs `tsc`, `oxlint`, `popweb-fence debt --check`, and sharded `bun test` in parallel with machine-wide worker slots. It asks no application to change. `UPGRADING.md`'s "From 1.17 to 1.18" lists what to look at.
+
+### Added
+
+- `popweb-fence gate` runs `tsc --noEmit`, `oxlint`, `popweb-fence debt --check`, and `bun test` sharded across worker processes in parallel, stopping every running child as soon as any check fails. It reads `[test]` (`timeout`, `root`, `pathIgnorePatterns`) from `bunfig.toml` and passes `--timeout` explicitly (which `bun test` otherwise ignores when given explicit file arguments), packs shards with Longest Processing Time first using a local per-file timing cache in the temporary directory, and shares a machine-wide lock-file slot pool (`popweb-gate.slots`) so concurrent commits across worktrees do not starve `workerd`. Runs under Node and Bun alike, and is allowed by `commandPolicy` without triggering `startsProcess` prompts. Override concurrency with `--workers <n>` or `POPWEB_WORKERS`, or run tests alone with `--tests-only`. `docs/agent-fence.md` shows `.githooks/pre-commit` calling `bunx popweb-fence gate`.
+- `testD1`'s `reusable().empty(then?)` accepts an optional array of prepared statements (such as a fuzz case's seed) to run in the same batch and transaction once the tables are empty and the triggers are restored, cutting empty + seed from two `workerd` round trips to one.
+
+### Changed
+
+- `testD1`'s `fresh()` now reuses databases even when migrations insert seed rows: it snapshots non-empty regular tables once using SQLite's native `quote()` (preserving exact SQLite storage classes, blobs, `rowid`s, and `sqlite_sequence`, up to 1,000 rows / 256 KiB, skipping seeded virtual tables and NUL-byte text as safe fallbacks) and restores them inside the same single reset batch.
+- `testD1`'s `empty()` and `fresh()` reuse drop and recreate only the triggers that can fire during a reset — `DELETE` triggers, `UPDATE` triggers on tables whose foreign keys declare `ON DELETE SET NULL` or `ON DELETE SET DEFAULT`, `INSERT` triggers on migration-seeded tables being restored, and any trigger whose header cannot be classified — rather than every trigger in the schema, eliminating wasted DDL statements and `prepare()` IPC crossings on trigger-heavy schemas.
+- `docs/test-database.md`, `docs/fuzz-runs.md`, `docs/testing.md`, and `docs/agent-fence.md` document seed-preserving `testD1` reuse, `empty(seedRows)`, caching invariant fuzz `before` snapshots, avoiding repeated password hashing in feature tests, and `popweb-fence gate`.
+
 ## [1.17.0] - 2026-11-24
 
 This release makes test runs faster by default, measured on a 32-file application's suite and on the runs agents made of it in a day: `testD1` reuses a finished test's database, emptied, rather than migrating another, and `popweb-mutate` scores only the lines tests reach and shares the machine with the runs beside it. It asks no application to change. `UPGRADING.md`'s "From 1.16 to 1.17" lists what to look at.

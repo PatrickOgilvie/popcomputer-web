@@ -1,7 +1,7 @@
-# Upgrading to @popcomputer/web 1.17.0
+# Upgrading to @popcomputer/web 1.18.0
 
 This guide takes an application on any release before 1.0.0, or on the
-`honertia` package it was renamed from, to 1.17.0.
+`honertia` package it was renamed from, to 1.18.0.
 
 1.1.0, 1.2.0, 1.2.2, 1.2.3, 1.2.4 and 1.3.0 change nothing that an application
 written for 1.0.0 needs to change, and the `1.0.0-next` pre-releases were never
@@ -35,12 +35,15 @@ which can need a change, which [From 1.13 to 1.14](#from-113-to-114) lists,
 they are made, which [From 1.14 to 1.15](#from-114-to-115) lists, 1.16.0
 gives a fuzz property on D1 one database for its cases and has the lint
 rules fail a loosening nobody acknowledged, which
-[From 1.15 to 1.16](#from-115-to-116) lists, and 1.17.0 makes test runs
+[From 1.15 to 1.16](#from-115-to-116) lists, 1.17.0 makes test runs
 faster by default, reusing a finished test's D1 database and scoring
 `popweb-mutate` on the lines tests reach, which
-[From 1.16 to 1.17](#from-116-to-117) lists. So the
+[From 1.16 to 1.17](#from-116-to-117) lists, and 1.18.0 extends `testD1`
+reuse to migration-seeded tables, drops only triggers that can fire during
+resets, adds `empty(then)` for one-round-trip fuzz seeding, and ships
+`popweb-fence gate`, which [From 1.17 to 1.18](#from-117-to-118) lists. So the
 path is one jump: make the 1.0.0 changes below,
-install 1.17.0, give each binding its option as [From 1.3 to 1.4](#from-13-to-14)
+install 1.18.0, give each binding its option as [From 1.3 to 1.4](#from-13-to-14)
 shows, check the lists in [From 1.4 to 1.5](#from-14-to-15),
 [From 1.5 to 1.6](#from-15-to-16), [From 1.6 to 1.7](#from-16-to-17),
 [From 1.7 to 1.8](#from-17-to-18), [From 1.8 to 1.9](#from-18-to-19),
@@ -50,8 +53,9 @@ shows, check the lists in [From 1.4 to 1.5](#from-14-to-15),
 [From 1.12 to 1.13](#from-112-to-113),
 [From 1.13 to 1.14](#from-113-to-114),
 [From 1.14 to 1.15](#from-114-to-115),
-[From 1.15 to 1.16](#from-115-to-116) and
-[From 1.16 to 1.17](#from-116-to-117), and you are done.
+[From 1.15 to 1.16](#from-115-to-116),
+[From 1.16 to 1.17](#from-116-to-117) and
+[From 1.17 to 1.18](#from-117-to-118), and you are done.
 
 The framework's own documents back every step here. They ship in the package,
 so the installed copies in `node_modules/@popcomputer/web/` match the version
@@ -87,9 +91,10 @@ you installed:
 20. [From 1.14 to 1.15](#from-114-to-115)
 21. [From 1.15 to 1.16](#from-115-to-116)
 22. [From 1.16 to 1.17](#from-116-to-117)
-23. [Tooling after the upgrade](#tooling-after-the-upgrade)
-24. [Checklist](#checklist)
-25. [A worked example](#a-worked-example)
+23. [From 1.17 to 1.18](#from-117-to-118)
+24. [Tooling after the upgrade](#tooling-after-the-upgrade)
+25. [Checklist](#checklist)
+26. [A worked example](#a-worked-example)
 
 ## Before you start
 
@@ -103,7 +108,7 @@ you installed:
   your application's own Effect code moves at the same time as the framework.
   Work on a branch, and follow the order in
   [Together with the framework](#together-with-the-framework).
-- **Check the peer dependencies.** 1.17.0 needs:
+- **Check the peer dependencies.** 1.18.0 needs:
 
   | Package | Range | Needed when |
   | --- | --- | --- |
@@ -120,12 +125,12 @@ you installed:
   warning, so move each peer you use with it. Each floor is the first release with the security fixes for the parts the
   package uses. Hono 5 and Drizzle 1.0 are outside the ranges.
 
-- **Install 1.17.0** with the peers your application uses, removing `honertia`
+- **Install 1.18.0** with the peers your application uses, removing `honertia`
   if you are on it:
 
   ```bash
   bun remove honertia                    # if you are on honertia
-  bun add @popcomputer/web@^1.17.0 effect@^4.0.0
+  bun add @popcomputer/web@^1.18.0 effect@^4.0.0
   bun add 'better-auth@>=1.7.16 <1.8.0'  # if you use Better Auth
   bun add 'drizzle-orm@>=0.45.2 <1.0.0'  # if you use Drizzle
   ```
@@ -2088,6 +2093,31 @@ may need a look:
   every finish, since each takes minutes. An application whose `AGENTS.md`
   copied the old steps may do the same.
 
+## From 1.17 to 1.18
+
+Install the newest 1.18 release:
+
+```bash
+bun add @popcomputer/web@~1.18.0
+```
+
+1.18.0 needs no change to pass. What you can now simplify or speed up:
+
+- **Migration-seeded D1 tables.** `testD1`'s `fresh()` now reuses databases
+  even when migrations insert seed rows (restoring exact rows, SQLite types,
+  `rowid`s, and `sqlite_sequence` in the same reset batch), and drops only
+  triggers that can fire during resets. An application that kept a custom
+  pooling wrapper around `testD1({ migrations, reuse: false })` for seeded
+  tables can go back to `testD1({ migrations })`.
+- **One-round-trip fuzz resets.** Pass prepared seed statements directly to
+  `await empty(seedRows)` on `databases.reusable()` to empty and seed in one
+  `workerd` batch and transaction instead of two.
+- **Parallel commit gate.** Point `.githooks/pre-commit` and `package.json`'s
+  `check` script at `bunx popweb-fence gate` to run `tsc --noEmit`, `oxlint`,
+  `popweb-fence debt --check`, and sharded `bun test` in parallel with
+  `bunfig.toml`'s timeout, cached per-file weights, and machine-wide worker
+  slots.
+
 ## Tooling after the upgrade
 
 - **`tsconfig.json`** needs the DOM library and JSX for React pages, and
@@ -2164,8 +2194,8 @@ may need a look:
 
 ## Checklist
 
-- [ ] The peer dependencies are in range, and `@popcomputer/web` is `^1.17.0`.
-- [ ] Each item in [From 1.4 to 1.5](#from-14-to-15), [From 1.5 to 1.6](#from-15-to-16), [From 1.6 to 1.7](#from-16-to-17), [From 1.7 to 1.8](#from-17-to-18), [From 1.8 to 1.9](#from-18-to-19), [From 1.9 to 1.10](#from-19-to-110), [From 1.10 to 1.11](#from-110-to-111), [From 1.11 to 1.12](#from-111-to-112), [From 1.12 to 1.13](#from-112-to-113), [From 1.13 to 1.14](#from-113-to-114), [From 1.14 to 1.15](#from-114-to-115), [From 1.15 to 1.16](#from-115-to-116) and [From 1.16 to 1.17](#from-116-to-117) that applies to your application is done.
+- [ ] The peer dependencies are in range, and `@popcomputer/web` is `^1.18.0`.
+- [ ] Each item in [From 1.4 to 1.5](#from-14-to-15), [From 1.5 to 1.6](#from-15-to-16), [From 1.6 to 1.7](#from-16-to-17), [From 1.7 to 1.8](#from-17-to-18), [From 1.8 to 1.9](#from-18-to-19), [From 1.9 to 1.10](#from-19-to-110), [From 1.10 to 1.11](#from-110-to-111), [From 1.11 to 1.12](#from-111-to-112), [From 1.12 to 1.13](#from-112-to-113), [From 1.13 to 1.14](#from-113-to-114), [From 1.14 to 1.15](#from-114-to-115), [From 1.15 to 1.16](#from-115-to-116), [From 1.16 to 1.17](#from-116-to-117) and [From 1.17 to 1.18](#from-117-to-118) that applies to your application is done.
 - [ ] Each route binding says who may load its record: `bunx oxlint` reports no `require-binding-access`.
 - [ ] `bunx tsc --noEmit` passes.
 - [ ] `bunx oxlint` passes.
