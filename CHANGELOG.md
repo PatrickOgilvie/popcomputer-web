@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.18.1] - 2026-12-02
+
+### Fixed
+
+- `popweb-fence gate`'s `discoverTestFiles` skips hidden subdirectories (such as fixture `.app/` directories), matching `bun test`'s default test discovery so fixture files inside hidden folders are never executed.
+
+### Changed
+
+- The package's own `bun run test` (`prepublishOnly`) now builds once, runs all 147 test files through `popweb-fence gate --tests-only`, and batches unaugmented test files in `tests/typecheck-tests.ts` into a single `tsc` invocation (136 batched + 33 isolated), cutting the full verification suite from ~165 s to ~43 s.
+
 ## [1.18.0] - 2026-12-02
 
 This release extends 1.17.0's test speedups to applications with migration-seeded tables and trigger-heavy schemas, and ships a parallel commit gate runner in `popweb-fence`: `testD1` now preserves migration-seeded rows across reused databases, drops only triggers that can fire during resets, lets `reusable().empty(then)` combine emptying and seeding into one `workerd` round trip, and `popweb-fence gate` runs `tsc`, `oxlint`, `popweb-fence debt --check`, and sharded `bun test` in parallel with machine-wide worker slots. It asks no application to change. `UPGRADING.md`'s "From 1.17 to 1.18" lists what to look at.
