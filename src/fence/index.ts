@@ -13,4 +13,5 @@
  */
 export { commandPolicy, filePolicy, type CommandPolicyOptions, type FenceRule, type FenceVerdict } from './command-policy.js'
 export { compareDebt, debtLedger, describeDirective, disableDirectives, parseLedger, scanDebt, type DebtComparison, type DebtLedger, type DisableDirective } from './debt.js'
+export { discoverTestFiles, gateCommand, parseBunfigTest, parseTestCounts, parseTestFileTimings, shardTestFiles, type BunfigTestConfig, type GateAnswer, type GateOptions } from './gate.js'
 export { answerHook, type HookAnswer, type HookEnvironment } from './hook.js'

@@ -61,8 +61,11 @@ test to `workerd`, more than the SQL it runs: every `prepare`, every `bind`
 and every run is a round trip of its own, about 1.3, 0.75 and 1.8 ms on a
 busy laptop. There, Drizzle's `db.batch` of eleven deletes took 18 to 28 ms, and
 one `exec` of the same eleven, a statement to a line, 1.4 to 2.6 ms. So a
-case makes few statements: it seeds in one `batch`, and reads the rows its
-rules compare in one statement.
+case makes few statements: pass the prepared seed to `empty(seedRows)` so
+emptying and seeding share one round trip, cache the invariant `before`
+snapshot once (skipping `empty(seedRows)` whenever the previous non-auth case
+left every watched table unchanged), and read the rows its rules compare in
+one batch.
 
 On the landing template's request property, in the 2-vCPU, 4 GiB Cloudflare
 container where hosted applications are checked, a case took about 64 ms
@@ -72,13 +75,14 @@ not finish before and took 92.7 s after. On a laptop the 200 went from 2.9 s
 to 1.5 s, and the 5,000 from 66 s to 25 s.
 
 A database per case, `await databases.fresh()`, is still the one to use
-where `empty()` cannot give back what the migrations made. A migration may
-insert rows the application needs, which `empty()` deletes with the rest. A
-table may refuse a `DELETE`, as a full-text index that keeps no text of its
-own does. And rows may refer to others of their table more than ten deep
-with `ON DELETE CASCADE`: `workerd` runs foreign key actions ten deep and no
-deeper, so the first of them cannot be deleted, in a test or in production.
-`empty()` then rejects, saying why, and leaves the database as it was. A
-database from `fresh()` is finished when its case ends, and its Miniflare
-stops once all of its are, so a run of thousands holds one `workerd`. Keep
-none of those for a later case.
+where `empty()` cannot give back what the migrations made (`fresh()` itself
+reuses databases and restores small migration-seeded tables automatically,
+falling back to fresh migrations only when a virtual table or a large seed is
+inserted). A table may refuse a `DELETE`, as a full-text index that keeps no
+text of its own does. And rows may refer to others of their table more than
+ten deep with `ON DELETE CASCADE`: `workerd` runs foreign key actions ten
+deep and no deeper, so the first of them cannot be deleted, in a test or in
+production. `empty()` then rejects, saying why, and leaves the database as it
+was. A database from `fresh()` is finished when its case ends, and its
+Miniflare stops once all of its are, so a run of thousands holds one
+`workerd`. Keep none of those for a later case.

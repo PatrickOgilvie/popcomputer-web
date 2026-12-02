@@ -12,7 +12,11 @@ The layer is built once a request, so a fake that keeps state keeps one.
 `signedIn(user)` signs the request in without a session cookie. A user given
 only an `id` is named `Test User`; when the user table has columns of its
 own, the whole row is required, so pass the seeded row. Its session id is
-`test-session`; pass `{ user, session }` for another.
+`test-session`; pass `{ user, session }` for another. Keep end-to-end
+sign-up, email verification and password hashing in the auth tests, and have
+feature tests use `signedIn(...)` (or seed `user`/`account`/`session` rows
+with a password hash computed once per process) so they do not pay ~200 ms
+of scrypt per user across the suite.
 
 ```ts
 // src/routes.test.ts

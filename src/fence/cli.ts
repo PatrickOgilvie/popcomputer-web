@@ -11,6 +11,9 @@
  *   popweb-fence debt --update --allow-increase
  *                                      Write it with a higher count: the owner's step
  *   --ledger <path>                    Another ledger file
+ *   popweb-fence gate                  Run tsc, oxlint, debt --check and sharded bun test in parallel
+ *   popweb-fence gate --workers <n>    Override the number of parallel test shards (and machine slots)
+ *   popweb-fence gate --tests-only     Run only the sharded tests
  *
  * It runs under Node and Bun alike: the hook reads a command with tree-sitter's
  * bash grammar, in WebAssembly, and the debt report loads Oxc's parser when it
@@ -18,6 +21,7 @@
  */
 import { readFileSync, statSync } from 'node:fs'
 import { debtCommand } from './debt.js'
+import { gateCommand } from './gate.js'
 import { answerHook } from './hook.js'
 
 /** The hook reads a script a command runs up to this size. */
@@ -38,8 +42,13 @@ if (command === 'hook') {
   process.stdout.write(answer.stdout)
   process.stderr.write(answer.stderr)
   process.exitCode = answer.exitCode
+} else if (command === 'gate') {
+  const answer = await gateCommand(args)
+  process.stdout.write(answer.stdout)
+  process.stderr.write(answer.stderr)
+  process.exitCode = answer.exitCode
 } else {
-  console.error('Usage: popweb-fence hook | popweb-fence debt [--json | --check | --update [--allow-increase]] [--ledger <path>]')
+  console.error('Usage: popweb-fence hook | popweb-fence debt [--json | --check | --update [--allow-increase]] [--ledger <path>] | popweb-fence gate [--workers <n>] [--tests-only]')
   process.exitCode = command === undefined || command === '--help' || command === '-h' ? 0 : 1
 }
 

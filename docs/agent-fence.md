@@ -25,11 +25,16 @@ pre-commit hook. Commit it as `.githooks/pre-commit`:
 #!/bin/sh
 # The commit gate: the checks an agent runs before finishing, before every commit.
 set -e
-bunx tsc --noEmit
-bunx oxlint
-bun test
-bunx popweb-fence debt --check
+bunx popweb-fence gate
 ```
+
+`popweb-fence gate` runs `tsc --noEmit`, `oxlint`, `popweb-fence debt --check`
+and `bun test` (sharded across workers with `--timeout` read from `bunfig.toml`,
+cached per-file weights, and machine-wide worker slots so concurrent worktrees
+do not starve `workerd`) in parallel, stopping everything on the first failure.
+Override workers with `--workers <n>` or `POPWEB_WORKERS`, or run the four
+commands sequentially (`bunx tsc --noEmit`, `bunx oxlint`, `bun test`,
+`bunx popweb-fence debt --check`) if you prefer.
 
 Install it once, in your own terminal:
 
@@ -42,22 +47,9 @@ owner installs the gate, and every worktree of the repository shares it.
 The template does it on `bun install`: its `prepare` script runs
 `.githooks/install.ts`, which sets `core.hooksPath` to `.githooks` in a git
 repository where nothing else set it, so an install the agent runs only
-switches the gate on. A team on [Lefthook](https://lefthook.dev) commits
-the same checks as `lefthook.yml` instead, and runs `bunx lefthook install`:
-
-```yaml
-pre-commit:
-  parallel: false
-  commands:
-    types:
-      run: bunx tsc --noEmit
-    lint:
-      run: bunx oxlint
-    test:
-      run: bun test
-    debt:
-      run: bunx popweb-fence debt --check
-```
+switches the gate on. A team on [Lefthook](https://lefthook.dev) runs
+`bunx popweb-fence gate` from `lefthook.yml` (or each command under
+`pre-commit.commands`) and runs `bunx lefthook install`.
 
 When the gate fails, fix what it reports and commit again. `git commit
 --no-verify`, `git commit -n`, `HUSKY=0`, `LEFTHOOK=0` and a changed

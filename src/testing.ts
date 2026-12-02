@@ -171,14 +171,14 @@ export interface TestD1Options {
   readonly perMiniflare?: number
   /**
    * Hand a later `fresh()` the database of a test or `fuzz` case that has
-   * ended, emptied as `reusable()`'s `empty()` empties one, rather than
-   * migrate another: about 10 ms where a migration of an application's 35
-   * tables takes about 175. Default true. A pool whose migrations insert rows
-   * never reuses one, since emptying would delete them, nor does it hand out
-   * one whose schema a test changed, or that a table refuses to empty: each
-   * of those is finished and another migrated. A database waits for four
-   * others to end before it is handed out again, so work a finished test left
-   * running still writes where no test reads.
+   * ended, emptied and with any rows the migrations inserted restored, rather
+   * than migrate another: about 10 ms where a migration of an application's 35
+   * tables takes about 175. Default true. A pool whose migrations seed a
+   * virtual table or more rows than fit in one restore batch never reuses a
+   * database, nor does it hand out one whose schema a test changed, or that a
+   * table refuses to empty: each of those is finished and another migrated. A
+   * database waits for four others to end before it is handed out again, so
+   * work a finished test left running still writes where no test reads.
    */
   readonly reuse?: boolean
 }
@@ -194,16 +194,20 @@ export interface TestD1Reusable {
    * they were. Call it as a case starts, before the case seeds, so a case that
    * throws leaves the next nothing.
    *
+   * Pass prepared statements in `then`, such as the case's seed, to run them
+   * in the same batch and transaction after the tables are empty and the
+   * triggers are back: one round trip to `workerd` instead of two.
+   *
    * It is one batch, prepared when the database was made, so it crosses to
    * the database once, and Miniflare runs a batch as one transaction: the
    * database is emptied or, where a table refuses, left as it was, and the
    * call rejects with the reason. The transaction defers the foreign keys, so
-   * the tables' order does not matter, and no trigger fires, as none does for
-   * Postgres's TRUNCATE: one that refuses a delete, or records one in another
-   * table, would leave rows behind. A row a migration inserted is deleted
-   * with the rest.
+   * the tables' order does not matter, and no trigger fires during the
+   * deletes, as none does for Postgres's TRUNCATE: one that refuses a delete,
+   * or records one in another table, would leave rows behind. A row a
+   * migration inserted is deleted with the rest.
    */
-  readonly empty: () => Promise<void>
+  readonly empty: (then?: ReadonlyArray<unknown>) => Promise<void>
 }
 
 /** Fresh D1 databases for tests, each in a Miniflare that `dispose()` stops. */
@@ -359,8 +363,11 @@ async function loadMiniflare(): Promise<new (options: object) => MiniflareLike> 
 /** A name as SQLite reads it, whatever characters it holds. */
 const quoted = (name: string): string => `"${name.replaceAll('"', '""')}"`
 
+/** A string literal as SQLite reads it, for pragma arguments. */
+const sqlString = (value: string): string => `'${value.replaceAll("'", "''")}'`
+
 /**
- * What `reusable()` reads of a database's schema, in one batch.
+ * What `testD1` reads of a database's schema, in one batch.
  *
  * The tables to empty: every table and virtual table the migrations made,
  * which leaves out D1's own (`_cf_...`, which it lets no statement read) and
@@ -369,18 +376,33 @@ const quoted = (name: string): string => `"${name.replaceAll('"', '""')}"`
  * through it, and it goes first, since a full-text index over another
  * table's rows reads them to remove its entries.
  *
- * The triggers, with the SQL that made each.
+ * The tables' own DDL says which ones hold an `ON DELETE SET NULL` or
+ * `ON DELETE SET DEFAULT` foreign key, whose implicit update during a delete
+ * can fire an `UPDATE` trigger. The triggers follow in the order they were
+ * made, with the table each belongs to.
  */
 const SCHEMA_READS = [
-  String.raw`SELECT name FROM pragma_table_list WHERE schema = 'main' AND type IN ('table', 'virtual') AND name NOT LIKE '\_cf\_%' ESCAPE '\' AND (name = 'sqlite_sequence' OR name NOT LIKE 'sqlite\_%' ESCAPE '\') ORDER BY type DESC, name`,
-  `SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY rowid`,
+  String.raw`SELECT name, type, wr FROM pragma_table_list WHERE schema = 'main' AND type IN ('table', 'virtual') AND name NOT LIKE '\_cf\_%' ESCAPE '\' AND (name = 'sqlite_sequence' OR name NOT LIKE 'sqlite\_%' ESCAPE '\') ORDER BY type DESC, name`,
+  String.raw`SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\_cf\_%' ESCAPE '\'`,
+  `SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY rowid`,
 ] as const
 
 /** What Miniflare's D1 answers `SCHEMA_READS` with. */
 const SchemaRead = S.Tuple([
-  S.Struct({ results: S.Array(S.Struct({ name: S.String })) }),
-  S.Struct({ results: S.Array(S.Struct({ name: S.String, sql: S.String })) }),
+  S.Struct({ results: S.Array(S.Struct({ name: S.String, type: S.String, wr: S.Number })) }),
+  S.Struct({ results: S.Array(S.Struct({ name: S.String, sql: S.NullOr(S.String) })) }),
+  S.Struct({ results: S.Array(S.Struct({ name: S.String, tbl_name: S.String, sql: S.String })) }),
 ])
+
+/** What Miniflare's D1 answers a batch of `pragma_table_xinfo` calls with. */
+const TableColumns = S.Array(
+  S.Struct({ results: S.Array(S.Struct({ name: S.String, type: S.String, pk: S.Number, hidden: S.Number })) })
+)
+
+/** What Miniflare's D1 answers a batch of `quote(...)` seed reads with. */
+const SeedTuples = S.Array(
+  S.Struct({ results: S.Array(S.Struct({ tuple: S.String, nul: S.Number })) })
+)
 
 /**
  * A database's schema as one string, D1's own tables left out, so a database
@@ -401,26 +423,327 @@ const RowCounts = S.Array(S.Struct({ results: S.Array(S.Struct({ rows: S.Number 
  */
 const REUSE_AFTER = 4
 
+/** Bounds on migration-seeded rows restored in one reuse batch; larger seeds fall back to fresh migrations. */
+const MAX_SEED_ROWS = 1_000
+const MAX_SEED_BYTES = 256 * 1024
+const SEED_CHUNK_ROWS = 50
+const SEED_CHUNK_BYTES = 32 * 1024
+
+/** Strip SQL line and block comments outside quotes and bracketed identifiers. */
+function stripSqlComments(sql: string): string {
+  let out = ''
+  let i = 0
+
+  while (i < sql.length) {
+    const ch = sql[i] ?? ''
+    const next = sql[i + 1] ?? ''
+
+    if (ch === '-' && next === '-') {
+      i += 2
+      while (i < sql.length && sql[i] !== '\n') i += 1
+      out += ' '
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      i += 2
+      while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) i += 1
+      i += 2
+      out += ' '
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch
+      out += ch
+      i += 1
+      while (i < sql.length) {
+        const cur = sql[i] ?? ''
+        out += cur
+        i += 1
+        if (cur === quote) {
+          if (sql[i] === quote) {
+            out += sql[i] ?? ''
+            i += 1
+          } else {
+            break
+          }
+        }
+      }
+      continue
+    }
+    if (ch === '[') {
+      out += ch
+      i += 1
+      while (i < sql.length) {
+        const cur = sql[i] ?? ''
+        out += cur
+        i += 1
+        if (cur === ']') break
+      }
+      continue
+    }
+    out += ch
+    i += 1
+  }
+
+  return out
+}
+
+/**
+ * The event a SQLite `CREATE TRIGGER` fires on, parsed from its header:
+ * `'unknown'` when the header is anything unexpected, so the caller drops it
+ * conservatively rather than risking a trigger firing during reset.
+ */
+function triggerEvent(sql: string): 'delete' | 'insert' | 'update' | 'unknown' {
+  const cleaned = stripSqlComments(sql)
+  const tokens: string[] = []
+  let i = 0
+
+  while (i < cleaned.length && tokens.length < 12) {
+    const ch = cleaned[i] ?? ''
+
+    if (/\s/.test(ch)) {
+      i += 1
+      continue
+    }
+    if (ch === '"' || ch === '`' || ch === "'") {
+      const quote = ch
+      const start = i
+      i += 1
+      while (i < cleaned.length) {
+        if (cleaned[i] === quote) {
+          i += 1
+          if (cleaned[i] === quote) i += 1
+          else break
+        } else {
+          i += 1
+        }
+      }
+      tokens.push(cleaned.slice(start, i))
+      continue
+    }
+    if (ch === '[') {
+      const start = i
+      i += 1
+      while (i < cleaned.length && cleaned[i] !== ']') i += 1
+      if (i < cleaned.length) i += 1
+      tokens.push(cleaned.slice(start, i))
+      continue
+    }
+    if (ch === '.') {
+      tokens.push('.')
+      i += 1
+      continue
+    }
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      const start = i
+      while (i < cleaned.length && /[A-Za-z0-9_$]/.test(cleaned[i] ?? '')) i += 1
+      tokens.push(cleaned.slice(start, i))
+      continue
+    }
+    break
+  }
+
+  let k = 0
+  const upper = (index: number) => tokens[index]?.toUpperCase()
+
+  if (upper(k) !== 'CREATE') return 'unknown'
+  k += 1
+  if (upper(k) === 'TEMP' || upper(k) === 'TEMPORARY') k += 1
+  if (upper(k) !== 'TRIGGER') return 'unknown'
+  k += 1
+  if (upper(k) === 'IF' && upper(k + 1) === 'NOT' && upper(k + 2) === 'EXISTS') k += 3
+  // Trigger name, optionally schema-qualified (`main.trigger_name`).
+  if (tokens[k] === undefined) return 'unknown'
+  k += 1
+  if (tokens[k] === '.') k += 2
+  // Optional timing (`BEFORE`, `AFTER`, or `INSTEAD OF`).
+  if (upper(k) === 'BEFORE' || upper(k) === 'AFTER') k += 1
+  else if (upper(k) === 'INSTEAD' && upper(k + 1) === 'OF') k += 2
+
+  const event = upper(k)
+
+  if (event === 'DELETE') return 'delete'
+  if (event === 'INSERT') return 'insert'
+  if (event === 'UPDATE') return 'update'
+
+  return 'unknown'
+}
+
+/** Lowercased names of tables whose foreign keys can implicitly update them during a `DELETE`. */
+function tablesUpdatedOnDelete(tableDdls: ReadonlyArray<{ readonly name: string; readonly sql: string | null }>): ReadonlySet<string> {
+  const updated = new Set<string>()
+
+  for (const table of tableDdls) {
+    if (table.sql !== null && /\bON\s+DELETE\s+SET\s+(?:NULL|DEFAULT)\b/i.test(stripSqlComments(table.sql))) {
+      updated.add(table.name.toLowerCase())
+    }
+  }
+
+  return updated
+}
+
 /** What a pool that hands out emptied databases read from the first one it migrated. */
 interface Reuse {
-  readonly schema: typeof SchemaRead.Type
+  readonly statements: ReadonlyArray<string>
   readonly print: string
 }
 
 /**
- * The statements that empty a database, in the order one batch runs them.
- * The foreign keys are checked when the batch commits, by when no row is
- * left to break one, so the tables go in any order, and ON DELETE RESTRICT
- * waits with them. The triggers are dropped for the deletes and made again
- * after them, in the order they were made.
+ * The statements that empty a database (and optionally restore migration-seeded
+ * rows), in the order one batch runs them. Foreign keys are checked when the
+ * batch commits, by when no row is left to break one, so the tables go in any
+ * order, and ON DELETE RESTRICT waits with them. Only triggers that can fire
+ * during the batch are dropped and recreated (in original `rowid` order):
+ * every `DELETE` trigger, any `UPDATE` trigger on a table with an
+ * `ON DELETE SET NULL/DEFAULT` foreign key, any `INSERT` trigger on a seeded
+ * table being restored, and any trigger whose header cannot be classified.
  */
-function emptyingStatements([tables, triggers]: typeof SchemaRead.Type): ReadonlyArray<string> {
+function emptyingStatements(
+  [tables, tableDdls, triggers]: typeof SchemaRead.Type,
+  restore: ReadonlyArray<string> = [],
+  insertedTables: ReadonlySet<string> = new Set()
+): ReadonlyArray<string> {
+  const updatedOnDelete = tablesUpdatedOnDelete(tableDdls.results)
+  const toDrop = triggers.results.filter((trigger) => {
+    const event = triggerEvent(trigger.sql)
+
+    if (event === 'delete' || event === 'unknown') return true
+    if (event === 'update') return updatedOnDelete.has(trigger.tbl_name.toLowerCase())
+
+    return insertedTables.has(trigger.tbl_name.toLowerCase())
+  })
+
   return [
     'PRAGMA defer_foreign_keys = on',
-    ...triggers.results.map((trigger) => `DROP TRIGGER ${quoted(trigger.name)}`),
+    ...toDrop.map((trigger) => `DROP TRIGGER ${quoted(trigger.name)}`),
     ...tables.results.map((table) => `DELETE FROM ${quoted(table.name)}`),
-    ...triggers.results.map((trigger) => trigger.sql),
+    ...restore,
+    ...toDrop.map((trigger) => trigger.sql),
   ]
+}
+
+/**
+ * Snapshot migration-seeded rows as SQL `INSERT` statements using SQLite's
+ * native `quote()` so exact storage classes, blobs, rowids, and
+ * `sqlite_sequence` are restored in one batch. Returns `undefined` when any
+ * virtual table is seeded, any seeded text contains a NUL byte, or the seed
+ * exceeds `MAX_SEED_ROWS` / `MAX_SEED_BYTES`.
+ */
+async function readSeedRestores(
+  database: TestD1Database,
+  tables: typeof SchemaRead.Type[0]['results'],
+  counts: typeof RowCounts.Type
+): Promise<{ readonly restore: ReadonlyArray<string>; readonly insertedTables: ReadonlySet<string> } | undefined> {
+  const nonEmpty = tables.flatMap((table, index) => {
+    const rows = counts[index]?.results[0]?.rows ?? 0
+
+    return rows > 0 ? [{ ...table, rows }] : []
+  })
+
+  if (nonEmpty.length === 0) return { restore: [], insertedTables: new Set() }
+  if (nonEmpty.some((table) => table.type === 'virtual')) return undefined
+
+  const dataSeeded = nonEmpty.filter((table) => table.name !== 'sqlite_sequence')
+  const seqSeeded = nonEmpty.some((table) => table.name === 'sqlite_sequence')
+  const hasSequenceTable = tables.some((table) => table.name === 'sqlite_sequence')
+  const totalRows = dataSeeded.reduce((sum, table) => sum + table.rows, 0)
+
+  if (totalRows > MAX_SEED_ROWS) return undefined
+
+  const infos = dataSeeded.length === 0
+    ? []
+    : S.decodeUnknownSync(TableColumns)(
+        await database.batch(dataSeeded.map((table) => database.prepare(`SELECT name, type, pk, hidden FROM pragma_table_xinfo(${sqlString(table.name)})`)))
+      )
+
+  interface SeedPlan {
+    readonly table: string
+    readonly columns: ReadonlyArray<string>
+    readonly query: string
+  }
+
+  const plans: SeedPlan[] = []
+
+  for (const [index, table] of dataSeeded.entries()) {
+    const stored = (infos[index]?.results ?? []).filter((column) => column.hidden === 0)
+
+    if (stored.length === 0) return undefined
+
+    const pks = stored.filter((column) => column.pk > 0)
+    const hasRowidAlias = pks.length === 1 && pks[0]?.type.trim().toUpperCase() === 'INTEGER'
+    const lowerNames = new Set(stored.map((column) => column.name.toLowerCase()))
+    const rowidAlias = table.wr === 0 && !hasRowidAlias ? ['rowid', '_rowid_', 'oid'].find((alias) => !lowerNames.has(alias)) : undefined
+    const columns = rowidAlias === undefined ? stored.map((column) => column.name) : [rowidAlias, ...stored.map((column) => column.name)]
+    const tupleExpr = `'(' || ${columns.map((column) => `quote(${quoted(column)})`).join(" || ', ' || ")} || ')'`
+    const nulExpr = stored.map((column) => `(typeof(${quoted(column.name)}) = 'text' AND instr(${quoted(column.name)}, char(0)) > 0)`).join(' OR ')
+    const orderBy = table.wr === 0
+      ? ` ORDER BY ${quoted(rowidAlias ?? pks[0]?.name ?? 'rowid')}`
+      : pks.length > 0
+        ? ` ORDER BY ${pks.map((column) => quoted(column.name)).join(', ')}`
+        : ''
+
+    plans.push({
+      table: table.name,
+      columns,
+      query: `SELECT ${tupleExpr} AS tuple, CASE WHEN ${nulExpr} THEN 1 ELSE 0 END AS nul FROM ${quoted(table.name)}${orderBy}`,
+    })
+  }
+
+  if (seqSeeded) {
+    plans.push({
+      table: 'sqlite_sequence',
+      columns: ['name', 'seq'],
+      query: `SELECT '(' || quote("name") || ', ' || quote("seq") || ')' AS tuple, CASE WHEN typeof("name") = 'text' AND instr("name", char(0)) > 0 THEN 1 ELSE 0 END AS nul FROM "sqlite_sequence"`,
+    })
+  }
+
+  const read = S.decodeUnknownSync(SeedTuples)(await database.batch(plans.map((plan) => database.prepare(plan.query))))
+  const dataInserts: string[] = []
+  const seqInserts: string[] = []
+  let totalBytes = 0
+
+  for (const [index, plan] of plans.entries()) {
+    const rows = read[index]?.results ?? []
+
+    if (rows.some((row) => row.nul !== 0)) return undefined
+
+    const prefix = `INSERT INTO ${quoted(plan.table)} (${plan.columns.map(quoted).join(', ')}) VALUES `
+    const target = plan.table === 'sqlite_sequence' ? seqInserts : dataInserts
+    let chunk: string[] = []
+    let chunkBytes = prefix.length
+
+    const flush = () => {
+      if (chunk.length === 0) return
+      const stmt = `${prefix}${chunk.join(', ')}`
+      totalBytes += stmt.length
+      target.push(stmt)
+      chunk = []
+      chunkBytes = prefix.length
+    }
+
+    for (const row of rows) {
+      const added = row.tuple.length + (chunk.length > 0 ? 2 : 0)
+
+      if (chunk.length > 0 && (chunk.length >= SEED_CHUNK_ROWS || chunkBytes + added > SEED_CHUNK_BYTES)) flush()
+      chunk.push(row.tuple)
+      chunkBytes += added
+      if (totalBytes + chunkBytes > MAX_SEED_BYTES) return undefined
+    }
+    flush()
+    if (totalBytes > MAX_SEED_BYTES) return undefined
+  }
+
+  const restore = [
+    ...dataInserts,
+    // Inserting into AUTOINCREMENT seeded tables updates sqlite_sequence; reset it after data inserts so it matches migrations exactly.
+    ...(hasSequenceTable && dataInserts.length > 0 ? ['DELETE FROM "sqlite_sequence"'] : []),
+    ...seqInserts,
+  ]
+
+  return {
+    restore,
+    insertedTables: new Set(dataSeeded.map((table) => table.name.toLowerCase())),
+  }
 }
 
 /**
@@ -504,33 +827,38 @@ export function testD1(options: TestD1Options): TestD1 {
 
   /**
    * Whether a newly migrated database can stand for the next: unless `reuse`
-   * is off, or the migrations inserted rows, which emptying would delete, the
-   * tables and triggers to empty it by, and its schema to compare with.
+   * is off, or the migrations seeded a virtual table or more rows than fit in
+   * one restore batch, the statements to empty (and restore any seeded rows
+   * of) it, and its schema to compare with.
    */
   const readReuse = async (database: TestD1Database): Promise<Reuse | undefined> => {
     if (options.reuse === false) return undefined
 
-    const [tables, triggers, printed] = S.decodeUnknownSync(S.Tuple([S.Unknown, S.Unknown, SchemaPrint]))(
+    const [tables, tableDdls, triggers, printed] = S.decodeUnknownSync(S.Tuple([S.Unknown, S.Unknown, S.Unknown, SchemaPrint]))(
       await database.batch([...SCHEMA_READS, SCHEMA_PRINT].map((sql) => database.prepare(sql))),
     )
-    const schema = S.decodeUnknownSync(SchemaRead)([tables, triggers])
+    const schema = S.decodeUnknownSync(SchemaRead)([tables, tableDdls, triggers])
     const emptiable = schema[0].results.map((table) => table.name)
     const counts = emptiable.length === 0
       ? []
       : S.decodeUnknownSync(RowCounts)(await database.batch(emptiable.map((table) => database.prepare(`SELECT count(*) AS rows FROM ${quoted(table)}`))))
+    const seeded = await readSeedRestores(database, schema[0].results, counts)
 
-    if (counts.some((count) => (count.results[0]?.rows ?? 0) > 0)) return undefined
+    if (seeded === undefined) return undefined
 
-    return { schema, print: printed.results[0]?.schema ?? '' }
+    return {
+      statements: emptyingStatements(schema, seeded.restore, seeded.insertedTables),
+      print: printed.results[0]?.schema ?? '',
+    }
   }
 
-  /** Empty a spare, as `reusable()`'s `empty()` does, and whether it now stands for a new one: false when its schema changed, or a table refused. */
+  /** Empty a spare (restoring any migration-seeded rows), and whether it now stands for a new one: false when its schema changed, or a table refused. */
   const emptied = async (database: TestD1Database, reusing: Reuse): Promise<boolean> => {
     try {
       let batch = emptiers.get(database)
 
       if (batch === undefined) {
-        batch = [SCHEMA_PRINT, ...emptyingStatements(reusing.schema)].map((sql) => database.prepare(sql))
+        batch = [SCHEMA_PRINT, ...reusing.statements].map((sql) => database.prepare(sql))
         emptiers.set(database, batch)
       }
 
@@ -659,9 +987,9 @@ export function testD1(options: TestD1Options): TestD1 {
 
         return {
           database: asBinding(database),
-          empty: async () => {
+          empty: async (then = []) => {
             try {
-              await database.batch(emptying)
+              await database.batch(then.length === 0 ? emptying : [...emptying, ...then])
             } catch (cause) {
               throw new Error(`testD1's empty() left the database as it was: ${cause instanceof Error ? cause.message : String(cause)}. Where a table cannot be emptied, give each case a database of its own with fresh().`, { cause })
             }

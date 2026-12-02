@@ -31,12 +31,16 @@ and constraint errors behave the same:
   files, so an `afterAll` in the module that creates the databases stops them
   while other files still use them. A database a test or a `fuzz` case
   asked for with `fresh()` is the pool's again when it ends, and a later
-  `fresh()` gets it emptied, as `reusable()`'s `empty()` empties one, once
-  four others wait behind it: about 10 ms where migrating another took about
-  175 on an application's 35 tables, and a run of thousands of cases holds
-  five databases. A pool whose migrations insert rows reuses none, since
-  emptying would delete them, and one whose schema a test changed, or that a
-  table refuses to empty, is finished and another migrated. Turn reuse off
+  `fresh()` gets it emptied, with any rows the migrations inserted restored,
+  once four others wait behind it: about 10 ms where migrating another took
+  about 175 on an application's 35 tables, and a run of thousands of cases
+  holds five databases. Only triggers that can fire during the reset
+  (`DELETE` triggers, `UPDATE` triggers on tables with `ON DELETE SET NULL`
+  or `SET DEFAULT`, and `INSERT` triggers on restored seeded tables) are
+  dropped and recreated. A pool whose migrations seed a virtual table or
+  more rows than fit in one restore batch reuses none, and one whose schema
+  a test changed, or that a table refuses to empty, is finished and another
+  migrated. Turn reuse off
   with `testD1({ migrations, reuse: false })`: then a database a `fuzz` case
   asked for is finished when the case ends, a Miniflare stops once it has
   handed out all of its and they are finished, and one a plain test asked
@@ -161,10 +165,9 @@ const seedRows = [
   database.prepare(`INSERT INTO projects (id, user_id, name, slug) VALUES ('p-ada', 'ada', 'Apollo', 'apollo'), ('p-grace', 'grace', 'Gemini', 'gemini')`),
 ]
 
-// A case starts from the seed in two round trips: one empties, one seeds.
+// A case starts from the seed in one round trip: empty and seed share one batch and transaction.
 async function seed() {
-  await empty()
-  await database.batch(seedRows)
+  await empty(seedRows)
 }
 ```
 
@@ -172,16 +175,19 @@ Each case calls `seed()` as it starts, then sends its requests with
 `testEnv({ ...testBindings, DB: database })`, as
 [Fuzzing](fuzzing.md#requests-to-the-application) does with PGlite's.
 
-`empty()` deletes every row of every table the migrations made, those no
+`empty(then?)` deletes every row of every table the migrations made, those no
 rule watches too, and restarts their ids, AUTOINCREMENT's among them, so
-each case starts as a new database would. The tables, indexes and triggers
-stay as they were. It is one batch, prepared when the database was made, so
-it crosses to the database once, and Miniflare runs a batch as one
-transaction: the database is emptied or, where a table refuses, left as it
-was, and `empty()` rejects, saying why. The transaction defers the foreign
-keys, so the tables' order does not matter, and no trigger fires, as none
-does for `truncate` on Postgres. A row a migration inserted goes with the
-rest, so a seed that needs one writes it again.
+each case starts as a new database would. Pass prepared seed statements in
+`then` to run them in the same batch and transaction once the tables are
+empty and the triggers are back: one crossing to `workerd` instead of two.
+The tables, indexes and triggers stay as they were. It is one batch,
+prepared when the database was made, so it crosses to the database once, and
+Miniflare runs a batch as one transaction: the database is emptied or, where
+a table refuses, left as it was, and `empty()` rejects, saying why. The
+transaction defers the foreign keys, so the tables' order does not matter,
+and no trigger fires during the deletes, as none does for `truncate` on
+Postgres. A row a migration inserted goes with the rest, so a seed that
+needs one writes it again.
 
 On the D1 test database every `prepare`, every `bind` and every run is a
 round trip from the test to `workerd`, a millisecond or two each on a busy

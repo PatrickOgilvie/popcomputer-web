@@ -215,7 +215,7 @@ const pool = testD1({ migrations: ${JSON.stringify(migrations)}, perMiniflare: 2
 const database = await pool.fresh()
 
 await database.prepare('INSERT INTO notes (body) VALUES (?)').bind('note').run()
-console.log(JSON.stringify(readdirSync(tmpdir()).filter((name) => !before.has(name) && name.startsWith('popweb-test-d1-'))))
+console.log(JSON.stringify(readdirSync(tmpdir()).filter((name) => !before.has(name) && name.startsWith(\`popweb-test-d1-\${process.pid}-\`))))
 await new Promise(() => undefined)
 `
 
@@ -533,9 +533,57 @@ describe("testD1's reuse of a database whose test has ended", () => {
     await cases.dispose()
   })
 
-  test('a pool whose migrations insert rows hands out no database twice, as emptying would delete them', async () => {
+  test('a pool whose migrations insert rows reuses databases and restores seeded rows, types, rowids, and sqlite_sequence', async () => {
     const seeded = await mkdtemp(join(tmpdir(), 'seeded-migrations-'))
-    await writeFile(join(seeded, '0000_seeded.sql'), "CREATE TABLE notes (body TEXT NOT NULL UNIQUE);\n--> statement-breakpoint\nINSERT INTO notes (body) VALUES ('seeded');\n")
+    await writeFile(
+      join(seeded, '0000_seeded.sql'),
+      [
+        'CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL UNIQUE, raw BLOB, score REAL, extra TEXT);',
+        'CREATE TABLE audit (msg TEXT NOT NULL);',
+        "CREATE TRIGGER notes_inserted AFTER INSERT ON notes BEGIN INSERT INTO audit (msg) VALUES ('inserted:' || NEW.body); END;",
+        "INSERT INTO notes (body, raw, score, extra) VALUES ('seed''s\nline', X'0102FF', 3.5, NULL), ('second', NULL, 0, 'ok');",
+        "DELETE FROM notes WHERE body = 'second';",
+        'DELETE FROM audit;',
+      ].join('\n--> statement-breakpoint\n')
+    )
+    const cases = testD1({ migrations: seeded, perMiniflare: 8 })
+    const handed: D1[] = []
+
+    try {
+      const baseline = await contents(await cases.fresh())
+
+      await fuzz(everyCase, async () => {
+        const database = await cases.fresh()
+
+        expect(await contents(database)).toEqual(baseline)
+        // Mutate, delete, and insert so reuse must restore the exact seeded rows without firing INSERT triggers.
+        await database.exec("UPDATE notes SET body = 'changed', score = 9.9\nINSERT INTO notes (body) VALUES ('mine')\nDELETE FROM notes WHERE body = 'changed'")
+        handed.push(database)
+
+        return undefined
+      }, { runs: 7 })
+
+      // Reuse kicks in after four waiting spares: 7 cases reuse 5 databases.
+      expect(new Set(handed).size).toBe(5)
+      // And the INSERT trigger is back in place on a reused database.
+      const after = await cases.fresh()
+      await after.exec("INSERT INTO notes (body) VALUES ('after')")
+      expect(await read(after, 'SELECT msg FROM audit')).toEqual([{ msg: 'inserted:after' }])
+    } finally {
+      await cases.dispose()
+      await rm(seeded, { recursive: true, force: true })
+    }
+  })
+
+  test('a pool whose migrations seed a virtual table hands out no database twice', async () => {
+    const seeded = await mkdtemp(join(tmpdir(), 'seeded-fts-migrations-'))
+    await writeFile(
+      join(seeded, '0000_seeded_fts.sql'),
+      [
+        'CREATE VIRTUAL TABLE docs USING fts5(title);',
+        "INSERT INTO docs (title) VALUES ('seeded heading');",
+      ].join('\n--> statement-breakpoint\n')
+    )
     const cases = testD1({ migrations: seeded, perMiniflare: 8 })
     const handed: D1[] = []
 
@@ -543,8 +591,8 @@ describe("testD1's reuse of a database whose test has ended", () => {
       await fuzz(everyCase, async () => {
         const database = await cases.fresh()
 
-        expect(await notes(database)).toEqual([{ body: 'seeded' }])
-        await write(database, 'mine')
+        expect(await read(database, "SELECT title FROM docs WHERE docs MATCH 'seeded'")).toEqual([{ title: 'seeded heading' }])
+        await database.exec("INSERT INTO docs (title) VALUES ('extra')")
         handed.push(database)
 
         return undefined
@@ -707,5 +755,93 @@ describe("testD1's reusable()", () => {
 
     await pool.dispose()
     await rm(root, { recursive: true, force: true })
+  })
+
+  test('empty(then) empties and seeds in one crossing to workerd, with triggers active for the seed, and rolls back whole on failure', async () => {
+    const { database, empty } = await libraries.reusable()
+    const seed = [
+      database.prepare("INSERT INTO authors (name) VALUES ('Ada')"),
+      database.prepare("INSERT INTO books (author_id, title) VALUES (1, 'Analytical engine')"),
+    ]
+
+    await stock(database)
+
+    expect(await crossings(() => empty(seed))).toBe(1)
+    expect(await read(database, 'SELECT name FROM authors')).toEqual([{ name: 'Ada' }])
+    // `books_indexed` stayed intact and ran for `seed`, populating the full-text index.
+    expect(await read(database, "SELECT rowid AS book FROM titles WHERE titles MATCH 'analytical'")).toEqual([{ book: 1 }])
+
+    const brokenSeed = [database.prepare("INSERT INTO books (author_id, title) VALUES (999, 'Missing author')")]
+    await expect(empty(brokenSeed)).rejects.toThrow(/empty\(\) left the database as it was: .*FOREIGN KEY/)
+    // Transaction rolled back: previous rows remain intact.
+    expect(await read(database, 'SELECT name FROM authors')).toEqual([{ name: 'Ada' }])
+  })
+
+  test('empty() drops UPDATE triggers on tables with ON DELETE SET NULL so parent deletes never fire or abort them', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'popweb-set-null-'))
+
+    await writeFile(
+      join(root, '0000_set_null.sql'),
+      [
+        'CREATE TABLE deals (id TEXT PRIMARY KEY);',
+        'CREATE TABLE plans (id TEXT PRIMARY KEY, deal_id TEXT REFERENCES deals(id) ON DELETE SET NULL);',
+        'CREATE TABLE log (msg TEXT NOT NULL);',
+        // `deals` sorts before `plans`, so deleting `deals` triggers `ON DELETE SET NULL` on `plans`.
+        "CREATE TRIGGER plans_deal_fixed BEFORE UPDATE OF deal_id ON plans BEGIN SELECT RAISE(ABORT, 'deal_fixed'); END;",
+        "CREATE TRIGGER plans_audit AFTER UPDATE ON plans BEGIN INSERT INTO log (msg) VALUES ('updated'); END;",
+      ].join('\n--> statement-breakpoint\n')
+    )
+
+    const pool = testD1({ migrations: root, perMiniflare: 2 })
+    const { database, empty } = await pool.reusable()
+
+    try {
+      await database.exec("INSERT INTO deals (id) VALUES ('d1')\nINSERT INTO plans (id, deal_id) VALUES ('p1', 'd1')")
+      await empty()
+
+      expect(await read(database, 'SELECT (SELECT count(*) FROM deals) AS deals, (SELECT count(*) FROM plans) AS plans, (SELECT count(*) FROM log) AS log')).toEqual([
+        { deals: 0, plans: 0, log: 0 },
+      ])
+
+      // Both UPDATE triggers are back in place after empty().
+      await database.exec("INSERT INTO deals (id) VALUES ('d1')\nINSERT INTO plans (id, deal_id) VALUES ('p1', 'd1')")
+      await expect(database.exec("UPDATE plans SET deal_id = NULL WHERE id = 'p1'")).rejects.toThrow(/deal_fixed/)
+    } finally {
+      await pool.dispose()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('empty() skips dropping INSERT and unaffected UPDATE triggers, saving their prepare crossings', async () => {
+    const withMany = await mkdtemp(join(tmpdir(), 'popweb-many-triggers-'))
+    const withNone = await mkdtemp(join(tmpdir(), 'popweb-no-triggers-'))
+    const baseTable = 'CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);'
+    const insertTriggers = Array.from(
+      { length: 10 },
+      (_, i) => `CREATE TRIGGER items_ins_${i} BEFORE INSERT ON items WHEN NEW.name = 'bad_${i}' BEGIN SELECT RAISE(ABORT, 'bad_${i}'); END;`
+    )
+    await writeFile(join(withNone, '0000_base.sql'), baseTable)
+    await writeFile(join(withMany, '0000_base.sql'), [baseTable, ...insertTriggers].join('\n--> statement-breakpoint\n'))
+
+    const poolNone = testD1({ migrations: withNone, perMiniflare: 2 })
+    const poolMany = testD1({ migrations: withMany, perMiniflare: 2 })
+
+    try {
+      // Warm Miniflare startup before measuring crossings on reusable().
+      await poolNone.fresh()
+      await poolMany.fresh()
+
+      const crossingsNone = await crossings(() => poolNone.reusable())
+      const crossingsMany = await crossings(() => poolMany.reusable())
+
+      // Without selective trigger filtering, 10 INSERT triggers would add 20 extra prepare() crossings (DROP + CREATE) plus 10 migration statements.
+      // Migration itself adds 10 prepare() calls; emptying adds 0 extra prepare() calls for the 10 INSERT triggers.
+      expect(crossingsMany - crossingsNone).toBeLessThan(15)
+    } finally {
+      await poolNone.dispose()
+      await poolMany.dispose()
+      await rm(withNone, { recursive: true, force: true })
+      await rm(withMany, { recursive: true, force: true })
+    }
   })
 })
