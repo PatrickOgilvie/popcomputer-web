@@ -94,6 +94,8 @@ export const ErrorCodes = {
   SVC_702_CACHE_UNAVAILABLE: 'WEB_SVC_702_CACHE_UNAVAILABLE',
   SVC_703_CACHE_PURGE_FAILED: 'WEB_SVC_703_CACHE_PURGE_FAILED',
   SVC_704_QUEUE_SEND_FAILED: 'WEB_SVC_704_QUEUE_SEND_FAILED',
+  SVC_705_MAIL_SEND_FAILED: 'WEB_SVC_705_MAIL_SEND_FAILED',
+  SVC_706_AI_TASK_FAILED: 'WEB_SVC_706_AI_TASK_FAILED',
 
   // Internal Errors (INT)
   INT_800_UNEXPECTED: 'WEB_INT_800_UNEXPECTED',
@@ -525,6 +527,26 @@ export const ErrorCatalog = {
     category: 'service',
     title: 'Queue Send Failed',
     messageTemplate: 'The queue bound as {binding} did not take the message.',
+    httpStatus: 503,
+    defaultFixes: [],
+  },
+
+  [ErrorCodes.SVC_705_MAIL_SEND_FAILED]: {
+    code: ErrorCodes.SVC_705_MAIL_SEND_FAILED,
+    tag: 'MailSendError',
+    category: 'service',
+    title: 'Mail Send Failed',
+    messageTemplate: 'The mail bound as {binding} did not take the {kind} email.',
+    httpStatus: 503,
+    defaultFixes: [],
+  },
+
+  [ErrorCodes.SVC_706_AI_TASK_FAILED]: {
+    code: ErrorCodes.SVC_706_AI_TASK_FAILED,
+    tag: 'AiTaskError',
+    category: 'service',
+    title: 'AI Task Failed',
+    messageTemplate: 'The AI bound as {binding} gave the {task} task no answer of its shape: {reason}.',
     httpStatus: 503,
     defaultFixes: [],
   },

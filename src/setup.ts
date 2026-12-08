@@ -49,9 +49,11 @@ import { ForbiddenError, HttpError, NotFoundError } from './effect/errors.js'
 import { discardUnreadBody } from './effect/body-limit.js'
 import { assertBindingsConfig, type RouteBindingsConfig } from './effect/binding.js'
 import type { PageSchemas } from './effect/pages.js'
+import { getAppRouteRegistry } from './effect/route-registry.js'
 import { keptFrom } from './privacy.js'
 import { isFinished, replacingFinished } from './response-output.js'
 import { withoutSharedCaching } from './effect/response-cache.js'
+import { webJsonOf, type DeclaredAi, type DeclaredMail, type DeclaredQueue, type WebJson } from './web-json.js'
 
 /** Better Auth-compatible owner for deferred promise work. */
 export interface AuthBackgroundTasks {
@@ -265,6 +267,22 @@ export interface WebSetupConfig<
    * struct; the page's Inertia `flash` is typed from it.
    */
   readonly flash?: S.Struct<FlashFields>
+  /**
+   * The application's mail, as `defineMail` declares it. Declared here so
+   * `web.toJson()` includes its binding, sender var and each kind of email.
+   */
+  readonly mail?: DeclaredMail
+  /**
+   * The application's AI tasks, as `defineAi` declares them. Declared here so
+   * `web.toJson()` includes its binding, model var and each task.
+   */
+  readonly ai?: DeclaredAi
+  /**
+   * Queues the application sends to, as `queue(binding, Schema)` declares them.
+   * Declared here so `web.toJson()` includes producer-only queues alongside
+   * queues consumed via `routes.queue(...)`.
+   */
+  readonly queues?: ReadonlyArray<DeclaredQueue>
 }
 
 /** The types a setup declares, as its result carries them for registration. */
@@ -362,6 +380,12 @@ export interface WebApplication<
     readonly app: Hono<E>
     readonly routes: EffectRouteBuilder<E, Services | AppServices | RequestServices, Path>
   }
+  /**
+   * What the application declares, as JSON: its vars, paths, pages, shared
+   * props, flash values, mail, AI tasks, tables, queues, schedules, auth and
+   * its route table as it stands, with every schema as JSON Schema.
+   */
+  toJson(): WebJson
 }
 
 /**
@@ -448,6 +472,7 @@ export function setupWeb<
   return {
     app,
     routes: new EffectRouteBuilder(app),
+    toJson: () => webJsonOf(config, getAppRouteRegistry(app)),
     services: (given) => {
       if (servicesGiven) {
         throw new Error('web.services(...) was called twice: give every application service in one call.')

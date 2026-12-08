@@ -82,3 +82,8 @@ past the table, which holds what is declared. A review reads it for a write
 everyone `reaches` that should not, and `fuzzRequest` makes each such
 route's form from the same table, as [Fuzzing](fuzzing.md#requests-to-the-application)
 shows.
+
+`web.toJson()` combines the route table with the application's declared
+env, paths, pages, mail, AI tasks, Drizzle tables, auth settings, queues,
+and named Cron schedules (`routes.scheduled({ name: { cron, run } })`) in
+[The application as JSON](application-json.md).

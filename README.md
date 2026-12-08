@@ -83,6 +83,7 @@ Building:
 - [JSON endpoints](docs/endpoints.md): contracts, their actions, `routes.endpoint` and `openApi`
 - [Route model binding](docs/route-models.md): `bindings`, `bound()`, and models scoped to their parent
 - [The route table](docs/route-table.md): every route's facts in `routes.toJson()`, and who reaches each in `routes.access()`
+- [The application as JSON](docs/application-json.md): everything it declares in `web.toJson()`, with each schema as JSON Schema, for what sits outside it
 - [Application services](docs/services.md): `web.services`, `config`, and rules in services
 - [The database](docs/database.md): `dbQuery`, `dbMutation`, `dbTransaction`, `dbBatch`, migrations and cursors
 - [Constraints](docs/constraints.md): invariants concurrent requests would break, D1 batches and `rowOf`
@@ -103,6 +104,9 @@ Running:
 - [The data cache](docs/data-cache.md): `cache`, its tags, and an API that authenticates each request
 - [Page caching](docs/page-cache.md): the default page cache, Workers Cache and purges
 - [Background, scheduled and queued work](docs/background.md): `background`, Cron Triggers and Queues
+- [AI tasks](docs/ai.md): each task declared once with what it takes and gives back, run from actions and jobs, and an AI binding for tests
+- [Mail](docs/mail.md): each kind of email declared once, sent from actions, jobs and Better Auth's callbacks, and a mailbox for tests
+- [Workflows](docs/workflows.md): persisted state-machine workflows (`workflowSpec`, `implementWorkflow`, `routes.workflow`) with `testWorkflows` and `fuzzWorkflow`
 
 Testing and reference:
 

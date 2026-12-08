@@ -33,6 +33,8 @@ import {
   noRawRequestInput,
   noRawResponseInAction,
   noValidationInEndpoint,
+  noRawAiBinding,
+  noRawMailBinding,
   preferCheckedConfig,
   requireBackground,
 } from './actions.js'
@@ -49,6 +51,7 @@ import { requireDisableReason } from './directives.js'
 import { noFloatingEffect } from './effects.js'
 import { explainSecurityLoosening } from './security.js'
 import { noDroppedRouteBuilder } from './routes.js'
+import { noStubWorkflowHandler, noUnregisteredWorkflowStart } from './workflows.js'
 
 export type { LintRule } from './ast.js'
 
@@ -72,6 +75,8 @@ export const rules: Readonly<Record<string, LintRule>> = {
   'no-validation-in-endpoint': noValidationInEndpoint,
   'no-auth-api-in-action': noAuthApiInAction,
   'prefer-checked-config': preferCheckedConfig,
+  'no-raw-mail-binding': noRawMailBinding,
+  'no-raw-ai-binding': noRawAiBinding,
   'require-binding-access': requireBindingAccess,
   'no-floating-effect': noFloatingEffect,
   'no-dropped-route-builder': noDroppedRouteBuilder,
@@ -80,6 +85,8 @@ export const rules: Readonly<Record<string, LintRule>> = {
   'no-server-imports-in-pages': noServerImportsInPages,
   'require-disable-reason': requireDisableReason,
   'explain-security-loosening': explainSecurityLoosening,
+  'no-stub-workflow-handler': noStubWorkflowHandler,
+  'no-unregistered-workflow-start': noUnregisteredWorkflowStart,
 }
 
 /** The plugin Oxlint's `jsPlugins` or ESLint's `plugins` loads. */

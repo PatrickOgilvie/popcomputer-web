@@ -39,6 +39,8 @@ and the lint rules name it where an action reaches for something else.
 | Say who may load it | `ownedBy: 'userId'` for its owner, `publicWhen: { isPublic: true }`, `public: true`, or `guarded: true` when a guard decides | [Who may load a record](route-models.md#who-may-load-a-record) |
 | Guard a group of routes | `routes.provide(guard(effect))`, or `RequireAuthLayer` | [A guard guards a group of routes](guards.md#a-guard-guards-a-group-of-routes) |
 | List the routes, who may reach each and what it loads | `routes.toJson()` | [The route table](route-table.md) |
+| Read everything the application declares as JSON | `web.toJson()` | [The application as JSON](application-json.md) |
+| Mark a form or payload field as sensitive | `sensitive(Schema)` from `@popcomputer/web/schema` | [The application as JSON](application-json.md#a-routes-row) |
 | See who reaches each route: signed out, the owner, another member | `routes.access()` | [Who reaches each route](route-table.md#who-reaches-each-route) |
 | Check a role or a permission | `yield* can('members.role')` in the action, after a membership `guard(CurrentMember, ...)` | [Roles belong to memberships](guards.md#roles-belong-to-memberships-read-by-a-guard) |
 | Show the same props on every page | `shared` in `setupWeb`, computed by `shareProps(effect)` | [Props every page shows](pages.md#props-every-page-shows) |
@@ -88,8 +90,12 @@ and the lint rules name it where an action reaches for something else.
 | Check vars and secrets in a script, before a deploy | `checkEnv(env, values)` | [Vars and secrets](env.md#checking-them-before-a-deploy) |
 | Read a var or a secret | `yield* env.config.NAME`, decoded by its schema in `src/env.ts` | [Reading them](env.md#reading-them) |
 | Work after the response | `background('name', effect)` | [Work after the response](background.md#work-after-the-response) |
-| Run a Cron Trigger or a Queue consumer | `routes.scheduled(job)`, `routes.queue(queue, handle)` | [Scheduled and queued work](background.md#scheduled-and-queued-work) |
+| Run a Cron Trigger or a Queue consumer | `routes.scheduled(job)`, `routes.scheduled({ name: { cron, run } })`, `routes.queue(queue, handle)` | [Scheduled and queued work](background.md#scheduled-and-queued-work) |
 | Send a message to a queue | `queue('REMINDERS', Schema)` in `src/queues.ts`, then `yield* reminders.send(message)` | [Scheduled and queued work](background.md#scheduled-and-queued-work) |
+| Send an email | `defineMail(mailer, { welcome: mail(Schema, compose) })` in `src/mail.ts`, passed as `setupWeb`'s `mail`, then `yield* emails.send.welcome(to, input)` | [Mail](mail.md) |
+| Ask an AI model for a typed answer | `defineAi(gateway, { triage: task({ takes, gives }, prompt) })` in `src/ai.ts`, passed as `setupWeb`'s `ai`, then `yield* ai.run.triage(input)` | [AI tasks](ai.md) |
+| Run a durable multi-step workflow | `workflowSpec(name, { initial, states })`, `implementWorkflow(spec, handlers)`, `routes.workflow(flow)`, `routes.workflowHandler()`, `spec.start(...)` | [Workflows](workflows.md) |
+| Send an email from Better Auth's callbacks | `emails.sender(c.env).confirmAddress(to, input)` | [Sending](mail.md#sending) |
 | Cache computed data | `cache(key, effect, Schema, { ttl, tags })`, with `kvCache` in `web.services` | [The data cache](data-cache.md) |
 | Cache a public page for a time | the route's `cache` option | [Workers Cache](page-cache.md#time-based-caching-with-workers-cache) |
 | Refresh cached pages and data after a write | `purges: true`, `purgeCache(recordCacheTag(table, id))` | [Workers Cache](page-cache.md#time-based-caching-with-workers-cache) |
@@ -118,6 +124,10 @@ and the lint rules name it where an action reaches for something else.
 | Check that the tests catch a change's bugs (rule 12) | `bunx popweb-mutate`, or `--base main` for a branch | [Mutation testing](mutation.md) |
 | Sign in through an OAuth provider in a test | `testOAuthProvider({ ... })`, then `signIn(browser, path, person)` | [Signing in with an OAuth provider](auth-plugins.md#signing-in-with-an-oauth-provider) |
 | Run a Queue consumer, and see what was sent | `testBatch(bodies)`, `testQueue()` | [Scheduled and queued work](background.md#scheduled-and-queued-work) |
+| Keep sent emails and test mail failures | `testMailbox()` | [Testing mail](mail.md#testing) |
+| Keep AI tasks and return test answers | `testAi()` | [Testing AI](ai.md#testing) |
+| Record post-commit form, mail and AI events | `testObserver()` | [Testing](testing.md) |
+| Test and fuzz a workflow state machine | `testWorkflows(app, env)`, `fuzzWorkflow(spec, driver)` | [Workflows](workflows.md#4-test-and-fuzz) |
 
 **The agent fence**
 

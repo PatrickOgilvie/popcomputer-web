@@ -17,9 +17,11 @@ export const env = defineEnv({
   PAYMENT_WEBHOOK_SECRET: secret(S.String.check(S.isStartingWith('whsec_'))),
   APP_URL: variable(S.String),
   TIME_ZONE: variable(S.String, { optional: true }),
+  EMAIL_FROM: variable(S.String, { optional: true }),
+  AI_MODEL: variable(S.String, { optional: true }),
 })
 
-export type Bindings = EnvBindings<typeof env> & { KV: KVNamespace; SIGN_IN_LIMITER: RateLimit; REMINDERS: Queue; UPLOADS: R2Bucket }
+export type Bindings = EnvBindings<typeof env> & { KV: KVNamespace; SIGN_IN_LIMITER: RateLimit; REMINDERS: Queue; UPLOADS: R2Bucket; EMAIL?: SendEmail; AI?: import('@popcomputer/web/effect').AiBinding; WORKFLOWS?: import('@popcomputer/web/effect').WorkflowBinding }
 
 export type Env = { Bindings: Bindings }
 ```
@@ -117,6 +119,7 @@ application reads its types from:
 | `pages` | `render`, `jsonOrRender`, `WebPage`, `readPage` |
 | `paths` | the paths `routes.get(...)` and the other registrations accept |
 | `shared`, `flash` | `shareProps(effect)`, `share(key, value)`, `flash(key, value)`, `SharedProps`, `FlashData` |
+| `mail`, `ai`, `queues` | [`web.toJson()`](application-json.md) lists each declared email kind, AI task and queue |
 
 Each value reaches the browser encoded through its schema, so a field the
 schema does not name, such as the user's email, never leaves the server.
@@ -242,8 +245,6 @@ Each file of the application declares one thing, and the rest reads it:
 | `src/actions/**` | one action per route | the route modules |
 | `src/pages/**`, `src/main.tsx` | the React pages and the page map | the browser bundle |
 
-The browser bundle may import `src/paths.ts`, `src/forms.ts` and
-`src/endpoints.ts`, which import only `effect`, the validators and the paths.
-Everything else is server code: a React page reads its props through
-`WebPage`, which takes them from the registration, never by importing
-`src/pages.ts`, which reads the tables.
+The browser bundle may import `src/paths.ts`, `src/forms.ts` and `src/endpoints.ts`,
+which import only `effect`, the validators and the paths. Everything else is
+server code: React pages read props via `WebPage`, never `src/pages.ts`.

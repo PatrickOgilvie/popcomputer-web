@@ -82,6 +82,56 @@ describe('prefixMiddleware', () => {
     expect(res.headers.get('X-Policy')).toBeNull()
   })
 
+  test('runs once for each request, the prefix itself included', async () => {
+    const app = createApp()
+    let runs = 0
+    const countRuns: MiddlewareHandler = async (_c, next) => {
+      runs += 1
+      await next()
+    }
+
+    effectRoutes(app)
+      .prefix('/api')
+      .prefixMiddleware(countRuns)
+      .group((route) => {
+        route.get('/', Effect.succeed(new Response('root')))
+        route.get('/status', Effect.succeed(new Response('ok')))
+      })
+
+    for (const path of ['/api', '/api/', '/api/status', '/api/does-not-exist']) {
+      runs = 0
+      await app.request(path, { headers: { Accept: 'application/json' } })
+      expect({ path, runs }).toEqual({ path, runs: 1 })
+    }
+
+    runs = 0
+    await app.request('/apiary', { headers: { Accept: 'application/json' } })
+    expect(runs).toBe(0)
+  })
+
+  test('runs once at a prefix with a placeholder', async () => {
+    const app = createApp()
+    let runs = 0
+    const countRuns: MiddlewareHandler = async (_c, next) => {
+      runs += 1
+      await next()
+    }
+
+    effectRoutes(app)
+      .prefix('/orgs/{org}')
+      .prefixMiddleware(countRuns)
+      .group((route) => {
+        route.get('/', Effect.succeed(new Response('org')))
+        route.get('/members', Effect.succeed(new Response('members')))
+      })
+
+    for (const path of ['/orgs/acme', '/orgs/acme/members']) {
+      runs = 0
+      await app.request(path)
+      expect({ path, runs }).toEqual({ path, runs: 1 })
+    }
+  })
+
   test('documents the gap: route middleware() does not run on unmatched paths', async () => {
     const app = createApp()
 

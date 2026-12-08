@@ -47,3 +47,8 @@ interface R2Bucket {
   ): Promise<R2Object>
   delete(keys: string | string[]): Promise<void>
 }
+
+// Cloudflare Email Sending binding, as `send_email` in wrangler.jsonc declares it.
+interface SendEmail {
+  send(message: unknown): Promise<unknown>
+}

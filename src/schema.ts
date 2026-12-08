@@ -84,6 +84,7 @@ export {
   nullable,
   filled,
   excludeIf,
+  sensitive,
 } from './effect/schema.js'
 
 // Schemas of Drizzle tables' rows

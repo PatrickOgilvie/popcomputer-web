@@ -10,8 +10,10 @@ import { createDb } from './db'
 import { pages, ProjectSummary, Task } from './pages'
 import { paths } from './paths'
 import { projects } from './schema'
+import { ai } from './ai'
+import { emails } from './mail'
 
-export { createAuth, createDb, createStatelessAuth, manifest, projects }
+export { ai, createAuth, createDb, createStatelessAuth, emails, manifest, projects }
 
 export const version = createVersion(manifest)
 export const template = createTemplate({ title: 'Projects' })
@@ -53,6 +55,8 @@ export { updateProject } from './actions/projects/update'
 export { ClockLive, auditLogFor } from './services'
 export { Uploads, uploadsFor } from './uploads'
 export { showCover, uploadCover } from './actions/projects/cover'
+export { emailFlowSpec } from './workflows/email.spec'
+export { emailFlow } from './workflows/email'
 export const showProjectBySlug = json({ page: 'Projects/Show' })
 export const showTask = json({ page: 'Tasks/Show' })
 export const showPricing = json({ page: 'Pricing' })

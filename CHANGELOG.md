@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `web.toJson()` (`WebJson` format `1`) exporting declared `framework` version, `env`, `paths`, `pages`, `shared`, `flash`, `mail`, `ai`, Drizzle SQLite/Postgres `tables` (with `ownedBy` and Better Auth `role`), `queues`, named `schedules`, `auth`, reserved `workflows`, and `routes` (with `id`, `access`, JSON Schemas, `sensitiveFields`, and endpoint `contract`).
+- `defineMail`, `mail`, and `MAIL_KIND_HEADER` for declared outbound emails (`MailSendError` 503 boundary), plus `defineAi`, `task`, and `AiBinding` for declared AI tasks (`AiTaskError` 503 boundary).
+- `sensitive(schema)` in `@popcomputer/web/schema` (automatically applied to `password(...)` and `currentPassword`, and counting any `S.Redacted` or `S.RedactedFromValue` field), propagating across schema wrappers, records and rest signatures, and stripping sensitive fields before optional `POPCOMPUTER_OBSERVER` hooks (`formCommitted`, `mailSent`, `aiCompleted`, whose `output` is stripped by the task's `gives`).
+- `formCommitted` is emitted only for a request whose method is not GET, HEAD or OPTIONS, whose action answered success without leaving through `redirectNow`, and only when the bindings carry an observer: without one a form's input is neither kept nor encoded. Its payload is encoded when it is emitted and never fails the request, even for a schema that cannot encode, and a file is `{ name, type, size }`, never its contents.
+- `spec.start(input, { idempotencyKey })` names the instance `wf-` and the hex SHA-256 of the workflow's name and the key, and passes it to the `WORKFLOWS` binding as `instanceId`, inside a transaction and out, so the id it returns is the instance's.
+- Named schedule declarations in `routes.scheduled({ name: { cron, run } })` with per-entry `RunCheck`, alongside the existing callback overload.
+- `testMailbox()`, `testAi()`, and `testObserver()` in `@popcomputer/web/testing`, and `no-raw-mail-binding` / `no-raw-ai-binding` in `@popcomputer/web/lint`.
+- Persisted state-machine workflows (`workflowSpec`, `state.action` / `state.wait` / `state.starts` / `state.terminal`, `implementWorkflow`, `routes.workflow`, `routes.workflowHandler`, `WebJson.workflows`), `testWorkflows()`, `fuzzWorkflow()`, and workflow lint rules (`no-stub-workflow-handler`, `no-unregistered-workflow-start`).
+
+### Fixed
+
+- `prefixMiddleware(...)` runs its handlers once for a request to the prefix itself (`/api`, `/orgs/acme`), where it ran them twice: it registered both `/api` and `/api/*`, and Hono's `/api/*` matches `/api` too. A handler with side effects, such as a counter, a rate limit or an appended header, now acts once there, as it does under the prefix.
+
 ## [1.18.1] - 2026-12-02
 
 ### Fixed

@@ -66,6 +66,8 @@ export {
   RouteConfigurationError,
   ConfigurationError,
   QueueSendError,
+  MailSendError,
+  AiTaskError,
   Redirect,
   type AppError,
 } from './errors.js'
@@ -96,7 +98,57 @@ export { effectBridge, type EffectBridgeConfig } from './bridge.js'
 // Actions
 export { action, form, type FormInputDeclaration, type FormOptions } from './action.js'
 export { queue, type QueueBindingName, type QueueDeclaration, type QueueSendOptions } from './queue.js'
+export {
+  defineMail,
+  mail,
+  MAIL_KIND_HEADER,
+  type MailContent,
+  type MailDeclaration,
+  type MailInput,
+  type MailKind,
+  type MailKinds,
+  type Mailer,
+} from './mail.js'
+export {
+  defineAi,
+  task,
+  type AiBinding,
+  type AiDeclaration,
+  type AiGateway,
+  type AiInput,
+  type AiOutput,
+  type AiTask,
+  type AiTasks,
+} from './ai.js'
 export type { EndpointAction } from './endpoint-action.js'
+export {
+  state,
+  workflowSpec,
+  implementWorkflow,
+  WORKFLOWS_BINDING,
+  type WorkflowSchema,
+  type WorkflowStateKind,
+  type ActionStateConfig,
+  type ActionStateDef,
+  type WaitSignalConfig,
+  type WaitAfterDef,
+  type WaitStateDef,
+  type StartsStateDef,
+  type TerminalStateDef,
+  type WorkflowStateDef,
+  type WaitBuilder,
+  type WorkflowStates,
+  type WorkflowStartOptions,
+  type WorkflowBinding,
+  type WorkflowStepCall,
+  type WorkflowStepResult,
+  type AnyWorkflowSpec,
+  type WorkflowSpec,
+  type WorkflowHandlers,
+  type ImplementedWorkflow,
+  type WorkflowSignalName,
+  type WorkflowSignalPayload,
+} from './workflow.js'
 
 // Database operations
 export {
@@ -169,6 +221,8 @@ export {
   type EffectRouteOptions,
   type EffectRoutesConfig,
   type ScheduledEvent,
+  type ScheduleEntry,
+  type NamedSchedules,
   type QueueBatch,
   type QueueMessage,
   type QueueMessageInfo,

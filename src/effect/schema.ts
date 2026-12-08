@@ -6,15 +6,37 @@
 
 import {
   Effect,
+  Exit,
   Predicate,
   Schema as S,
   SchemaIssue,
   SchemaParser,
   SchemaTransformation,
 } from 'effect'
-import type { Filter, ParseOptions } from 'effect/SchemaAST'
+import type { AST, Filter, ParseOptions } from 'effect/SchemaAST'
+import { isAST, isArrays, isNull, isObjects, isSuspend, isUndefined, isUnion } from 'effect/SchemaAST'
 import { webUrl } from '../locations.js'
 import { formatBytes } from './body-limit.js'
+
+const SENSITIVE_ANNOTATION = Symbol.for('@popcomputer/web/sensitive')
+
+/**
+ * Mark a schema as carrying sensitive input (such as a password, secret or
+ * token). Returns a new schema carrying the annotation without mutating shared
+ * singletons like `S.String`. `web.toJson()` lists sensitive field names under
+ * `input.sensitiveFields`, and runtime observers strip their values before
+ * anything leaves the framework.
+ *
+ * @example
+ * const ConnectForm = S.Struct({
+ *   name: requiredString,
+ *   apiKey: sensitive(requiredString),
+ * })
+ */
+export function sensitive<Schema extends S.Top>(schema: Schema): Schema {
+  // SAFETY: annotate returns a copy of the same schema type carrying the annotation.
+  return schema.annotate({ [SENSITIVE_ANNOTATION]: true }) as Schema
+}
 
 // =============================================================================
 // String Types
@@ -1023,8 +1045,10 @@ export const maxItems = <InputSchema extends S.Constraint>(
  * matches the password `password(...)` accepted when it was chosen.
  * `requiredString` trims, which would refuse a password with outer spaces.
  */
-export const currentPassword = S.String.check(
-  S.makeFilter((value: string) => value !== '', { message: 'This field is required' })
+export const currentPassword = sensitive(
+  S.String.check(
+    S.makeFilter((value: string) => value !== '', { message: 'This field is required' })
+  )
 )
 
 /**
@@ -1093,7 +1117,7 @@ export function password(options: {
     )
   }
 
-  return schema
+  return sensitive(schema)
 }
 
 // =============================================================================
@@ -1375,4 +1399,476 @@ export const filled = <InputSchema extends S.Constraint>(
   )
 
   return field.pipe(S.withDecodingDefaultTypeKey<typeof field>(Effect.succeed(defaultValue)))
+}
+
+// =============================================================================
+// Sensitive Fields & Redaction
+// =============================================================================
+
+function astOfSchema(value: unknown): AST | undefined {
+  if (S.isSchema(value)) return value.ast
+  if (isAST(value)) return value
+
+  return undefined
+}
+
+function isNullishAst(ast: AST): boolean {
+  return isNull(ast) || isUndefined(ast)
+}
+
+function hasSensitiveCheck(checks: AST['checks']): boolean {
+  if (checks === undefined) return false
+
+  for (const check of checks) {
+    if (check.annotations !== undefined && Reflect.get(check.annotations, SENSITIVE_ANNOTATION) === true) return true
+    if (check._tag === 'FilterGroup' && hasSensitiveCheck(check.checks)) return true
+  }
+
+  return false
+}
+
+/** Whether `ast` is Effect's `Redacted` declaration, which `S.Redacted(...)` and `S.RedactedFromValue(...)` make. */
+function isRedactedAst(ast: AST): boolean {
+  if (ast._tag !== 'Declaration' || ast.annotations === undefined) return false
+
+  const representation: unknown = Reflect.get(ast.annotations, 'representation')
+
+  return Predicate.hasProperty(representation, 'id') && representation.id === 'effect/schema/Redacted'
+}
+
+function isSensitiveAst(ast: AST | undefined, seen: Set<AST> = new Set()): boolean {
+  if (ast === undefined || seen.has(ast)) return false
+  seen.add(ast)
+
+  // A value the application keeps Redacted is one it already treats as a secret.
+  if (isRedactedAst(ast)) return true
+
+  if ((ast.annotations !== undefined && Reflect.get(ast.annotations, SENSITIVE_ANNOTATION) === true) || hasSensitiveCheck(ast.checks)) return true
+
+  if (ast.encoding !== undefined && ast.encoding.some((link) => isSensitiveAst(link.to, seen))) {
+    return true
+  }
+
+  if (isSuspend(ast)) return isSensitiveAst(ast.thunk(), seen)
+
+  if (isUnion(ast)) {
+    const nonNullish = ast.types.filter((member) => !isNullishAst(member))
+
+    return nonNullish.length > 0 && nonNullish.every((member) => isSensitiveAst(member, seen))
+  }
+
+  if (isArrays(ast)) {
+    if (ast.elements.length === 0 && ast.rest.length > 0) {
+      return ast.rest.every((element) => isSensitiveAst(element, seen))
+    }
+
+    if (ast.elements.length > 0) {
+      return (
+        ast.elements.every((element) => isSensitiveAst(element, seen)) &&
+        ast.rest.every((element) => isSensitiveAst(element, seen))
+      )
+    }
+  }
+
+  return false
+}
+
+/** Whether `schema` (or its wrapped inner schema) is marked sensitive. */
+export function isSensitiveSchema(schema: unknown): boolean {
+  const ast = astOfSchema(schema)
+
+  return ast === undefined ? false : isSensitiveAst(ast)
+}
+
+/**
+ * Collect dot-separated sensitive field paths across structs, nested structs,
+ * arrays, unions and records: an array's items share its path, and a
+ * record's values, or a struct's rest signature's, are named `*`
+ * (`accounts.*.password`).
+ */
+export function sensitiveFieldNamesOf(schema: unknown): ReadonlyArray<string> {
+  const ast = astOfSchema(schema)
+
+  if (ast === undefined) return []
+
+  const names: string[] = []
+  const seen = new Set<string>()
+
+  const addName = (name: string) => {
+    if (!seen.has(name)) {
+      seen.add(name)
+      names.push(name)
+    }
+  }
+
+  const walk = (node: AST | undefined, prefix: string, visited: Set<AST>) => {
+    if (node === undefined || visited.has(node)) return
+    visited.add(node)
+
+    if (isSuspend(node)) {
+      walk(node.thunk(), prefix, visited)
+      return
+    }
+
+    if (isObjects(node)) {
+      for (const property of node.propertySignatures) {
+        const key = String(property.name)
+        const path = prefix === '' ? key : `${prefix}.${key}`
+
+        if (isSensitiveAst(property.type)) {
+          addName(path)
+        } else {
+          walk(property.type, path, new Set(visited))
+        }
+      }
+
+      for (const index of node.indexSignatures) {
+        const path = prefix === '' ? '*' : `${prefix}.*`
+
+        if (isSensitiveAst(index.type)) {
+          addName(path)
+        } else {
+          walk(index.type, path, new Set(visited))
+        }
+      }
+
+      if (node.encoding !== undefined) {
+        for (const link of node.encoding) walk(link.to, prefix, new Set(visited))
+      }
+
+      return
+    }
+
+    if (isArrays(node)) {
+      for (const element of node.elements) {
+        if (isSensitiveAst(element)) {
+          if (prefix !== '') addName(prefix)
+        } else {
+          walk(element, prefix, new Set(visited))
+        }
+      }
+
+      for (const rest of node.rest) {
+        if (isSensitiveAst(rest)) {
+          if (prefix !== '') addName(prefix)
+        } else {
+          walk(rest, prefix, new Set(visited))
+        }
+      }
+
+      if (node.encoding !== undefined) {
+        for (const link of node.encoding) walk(link.to, prefix, new Set(visited))
+      }
+
+      return
+    }
+
+    if (isUnion(node)) {
+      for (const member of node.types) {
+        if (isNullishAst(member)) continue
+
+        if (isSensitiveAst(member)) {
+          if (prefix !== '') addName(prefix)
+        } else {
+          walk(member, prefix, new Set(visited))
+        }
+      }
+
+      if (node.encoding !== undefined) {
+        for (const link of node.encoding) walk(link.to, prefix, new Set(visited))
+      }
+
+      return
+    }
+
+    if (node.encoding !== undefined) {
+      for (const link of node.encoding) walk(link.to, prefix, new Set(visited))
+    }
+  }
+
+  walk(ast, '', new Set())
+
+  return names
+}
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+function clonePlain(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(clonePlain)
+
+  if (isPlainObject(value)) {
+    const copy: Record<string, unknown> = {}
+
+    for (const [key, item] of Object.entries(value)) {
+      if (key === '__proto__') continue
+      copy[key] = clonePlain(item)
+    }
+
+    return copy
+  }
+
+  return value
+}
+
+function collectObjectAsts(ast: AST, out: Array<Extract<AST, { _tag: 'Objects' }>>, seen: Set<AST>): void {
+  if (seen.has(ast)) return
+  seen.add(ast)
+
+  if (isObjects(ast)) {
+    out.push(ast)
+    if (ast.encoding !== undefined) {
+      for (const link of ast.encoding) collectObjectAsts(link.to, out, seen)
+    }
+    return
+  }
+
+  if (isSuspend(ast)) {
+    collectObjectAsts(ast.thunk(), out, seen)
+    return
+  }
+
+  if (isUnion(ast)) {
+    for (const member of ast.types) {
+      if (!isNullishAst(member)) collectObjectAsts(member, out, seen)
+    }
+    if (ast.encoding !== undefined) {
+      for (const link of ast.encoding) collectObjectAsts(link.to, out, seen)
+    }
+    return
+  }
+
+  if (ast.encoding !== undefined) {
+    for (const link of ast.encoding) collectObjectAsts(link.to, out, seen)
+  }
+}
+
+function collectArrayShapeAsts(ast: AST, out: Array<Extract<AST, { _tag: 'Arrays' }>>, seen: Set<AST>): void {
+  if (seen.has(ast)) return
+  seen.add(ast)
+
+  if (isArrays(ast)) {
+    out.push(ast)
+    if (ast.encoding !== undefined) {
+      for (const link of ast.encoding) collectArrayShapeAsts(link.to, out, seen)
+    }
+    return
+  }
+
+  if (isSuspend(ast)) {
+    collectArrayShapeAsts(ast.thunk(), out, seen)
+    return
+  }
+
+  if (isUnion(ast)) {
+    for (const member of ast.types) {
+      if (!isNullishAst(member)) collectArrayShapeAsts(member, out, seen)
+    }
+    if (ast.encoding !== undefined) {
+      for (const link of ast.encoding) collectArrayShapeAsts(link.to, out, seen)
+    }
+    return
+  }
+
+  if (ast.encoding !== undefined) {
+    for (const link of ast.encoding) collectArrayShapeAsts(link.to, out, seen)
+  }
+}
+
+function astMatchesValue(ast: AST, value: unknown): boolean {
+  try {
+    const schema = S.make(ast) as S.Codec<unknown, unknown, never, never>
+
+    if (S.is(schema)(value)) return true
+
+    const jsonExit = S.decodeUnknownExit(S.toCodecJson(schema))(value)
+
+    return Exit.isSuccess(jsonExit)
+  } catch {
+    return false
+  }
+}
+
+function isSpecificLiteralAst(ast: AST, seen: Set<AST> = new Set()): boolean {
+  if (seen.has(ast)) return false
+  seen.add(ast)
+
+  if (ast._tag === 'Literal' || ast._tag === 'Enum' || ast._tag === 'UniqueSymbol') return true
+  if (isSuspend(ast)) return isSpecificLiteralAst(ast.thunk(), seen)
+  if (isUnion(ast)) return ast.types.length > 0 && ast.types.every((member) => isSpecificLiteralAst(member, seen))
+  if (ast.encoding !== undefined) return ast.encoding.some((link) => isSpecificLiteralAst(link.to, seen))
+
+  return false
+}
+
+function isSensitiveForValue(ast: AST | undefined, value: unknown, seen: Set<AST> = new Set()): boolean {
+  if (ast === undefined || seen.has(ast)) return false
+  seen.add(ast)
+
+  if (isSensitiveAst(ast)) return true
+  if (value === null || value === undefined) return false
+
+  if (isSuspend(ast)) return isSensitiveForValue(ast.thunk(), value, seen)
+
+  if (isUnion(ast)) {
+    const nonNullish = ast.types.filter((member) => !isNullishAst(member))
+    const matched = nonNullish.filter((member) => astMatchesValue(member, value))
+
+    if (matched.length === 0) return false
+
+    const sensitiveMatches = matched.filter((member) => isSensitiveForValue(member, value, new Set(seen)))
+
+    if (sensitiveMatches.length === 0) return false
+
+    const safeMatches = matched.filter((member) => !isSensitiveForValue(member, value, new Set(seen)))
+
+    if (safeMatches.length === 0) return true
+
+    // Prefer specific literal/enum safe branches over broad sensitive branches (e.g. S.Literal('') vs sensitive(S.String)).
+    if (safeMatches.some((member) => isSpecificLiteralAst(member)) && !sensitiveMatches.some((member) => isSpecificLiteralAst(member))) {
+      return false
+    }
+
+    return true
+  }
+
+  if (ast.encoding !== undefined && !isObjects(ast) && !isArrays(ast)) {
+    return ast.encoding.some((link) => isSensitiveForValue(link.to, value, new Set(seen)))
+  }
+
+  return false
+}
+
+/** Whether a key schema can only ever match string keys: a string, a template literal, a string literal, or a union of them. */
+function namesStringKeysOnly(ast: AST): boolean {
+  if (ast._tag === 'String' || ast._tag === 'TemplateLiteral') return true
+  if (ast._tag === 'Literal') return typeof ast.literal === 'string'
+  if (isUnion(ast)) return ast.types.every(namesStringKeysOnly)
+
+  return false
+}
+
+/**
+ * Whether a record's or a rest signature's key schema covers `key`. A key
+ * schema that names other than strings, such as numbers, is taken to cover
+ * every key, so a sensitive value under it is never kept.
+ */
+function indexCoversKey(parameter: AST, key: string): boolean {
+  if (!namesStringKeysOnly(parameter)) return true
+
+  try {
+    return S.is(S.make(parameter))(key)
+  } catch {
+    return true
+  }
+}
+
+function unionMatches(ast: AST, value: unknown): AST | undefined {
+  if (!isUnion(ast)) return ast
+
+  const nonNullish = ast.types.filter((member) => !isNullishAst(member))
+  const matched: AST[] = []
+
+  for (const member of nonNullish) {
+    if (astMatchesValue(member, value)) {
+      matched.push(member)
+    }
+  }
+
+  return matched.length === 1 ? matched[0] : undefined
+}
+
+function stripWithAsts(asts: ReadonlyArray<AST>, value: unknown): unknown {
+  if (asts.length === 0) return clonePlain(value)
+  if (asts.length === 1) return stripValue(asts[0], value)
+
+  let current = value
+
+  for (const candidate of asts) current = stripValue(candidate, current)
+
+  return current
+}
+
+function stripValue(ast: AST | undefined, value: unknown): unknown {
+  if (ast === undefined) return clonePlain(value)
+  if (value === null || value === undefined || typeof value !== 'object') return value
+
+  if (Array.isArray(value)) {
+    const resolved = unionMatches(ast, value) ?? ast
+    const arrayAsts: Array<Extract<AST, { _tag: 'Arrays' }>> = []
+    collectArrayShapeAsts(resolved, arrayAsts, new Set())
+
+    if (arrayAsts.length === 0) return value.map(clonePlain)
+
+    const out: unknown[] = []
+
+    for (let index = 0; index < value.length; index += 1) {
+      const item = value[index]
+      const itemAsts: AST[] = []
+
+      for (const arr of arrayAsts) {
+        if (index < arr.elements.length) {
+          const el = arr.elements[index]
+          if (el !== undefined) itemAsts.push(el)
+        } else if (arr.rest.length > 0) {
+          const restEl = arr.rest[0]
+          if (restEl !== undefined) itemAsts.push(restEl)
+        }
+      }
+
+      if (itemAsts.some((itemAst) => isSensitiveForValue(itemAst, item))) continue
+
+      out.push(stripWithAsts(itemAsts, item))
+    }
+
+    return out
+  }
+
+  if (!isPlainObject(value)) return value
+
+  const resolved = unionMatches(ast, value) ?? ast
+  const objectAsts: Array<Extract<AST, { _tag: 'Objects' }>> = []
+
+  collectObjectAsts(resolved, objectAsts, new Set())
+
+  if (objectAsts.length === 0) return clonePlain(value)
+
+  const result: Record<string, unknown> = {}
+
+  for (const [key, item] of Object.entries(value)) {
+    if (key === '__proto__') continue
+
+    // A key a rest or record signature covers is decoded by it too, declared or not.
+    const propertyAsts = [
+      ...objectAsts
+        .flatMap((obj) => obj.propertySignatures)
+        .filter((ps) => String(ps.name) === key)
+        .map((ps) => ps.type),
+      ...objectAsts
+        .flatMap((obj) => obj.indexSignatures)
+        .filter((index) => indexCoversKey(index.parameter, key))
+        .map((index) => index.type),
+    ]
+
+    if (propertyAsts.some((propAst) => isSensitiveForValue(propAst, item))) continue
+
+    result[key] = stripWithAsts(propertyAsts, item)
+  }
+
+  return result
+}
+
+/**
+ * Return a fresh copy of `payload` with every sensitive field declared in
+ * `schema` omitted recursively across `S.Struct`, `S.Array`, `S.Union`,
+ * `S.Record` and `S.StructWithRest`. A `S.Redacted` or `S.RedactedFromValue`
+ * field is sensitive, as a `sensitive(...)` one is. Never mutates `payload`.
+ */
+export function stripSensitiveFields(schema: unknown, payload: unknown): Record<string, unknown> {
+  if (!isPlainObject(payload)) return {}
+
+  const ast = astOfSchema(schema)
+  const stripped = stripValue(ast, payload)
+
+  return isPlainObject(stripped) ? stripped : {}
 }

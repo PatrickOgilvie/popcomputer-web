@@ -163,6 +163,8 @@ const ANSWERS = {
   CacheError: 'error-page',
   ResponseCachePurgeError: 'error-page',
   QueueSendError: 'error-page',
+  MailSendError: 'error-page',
+  AiTaskError: 'error-page',
   ConfigError: 'error-page',
 } satisfies { readonly [Tag in AppError['_tag']]: Answer }
 

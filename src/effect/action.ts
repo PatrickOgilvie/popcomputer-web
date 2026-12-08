@@ -9,6 +9,7 @@ import { Effect, type Schema as S } from 'effect'
 import type { Endpoint, EndpointError, EndpointInput, EndpointSuccess } from '../endpoint.js'
 import { endpointAction, type EndpointAction } from './endpoint-action.js'
 import type { Redirect, UnauthorizedError, ValidationError } from './errors.js'
+import { ObservedFormHolder } from './observer.js'
 import type { RequestService, ResponseFactoryService } from './services.js'
 import { validateRequest, type ValidateOptions } from './validation.js'
 import type { DeclaredPath } from '../paths.js'
@@ -160,7 +161,17 @@ export function action(
   if (isFormInput(first)) {
     // SAFETY: the overload above typed the handler by this schema's decoded input.
     const handle = handler as (input: unknown) => Effect.Effect<Response | Redirect, unknown, unknown>
-    const declared = Effect.flatMap(validateRequest(first.schema, first.options), handle)
+    const declared = Effect.flatMap(validateRequest(first.schema, first.options), (decoded) =>
+      Effect.gen(function* () {
+        // Only a request an observer would see has a holder: the input is
+        // encoded when the route emits it, never on the way in.
+        const holder = yield* ObservedFormHolder
+
+        if (holder !== undefined) holder.recorded = { schema: first.schema, input: decoded }
+
+        return yield* handle(decoded)
+      })
+    )
 
     actionInputs.set(declared, first)
 

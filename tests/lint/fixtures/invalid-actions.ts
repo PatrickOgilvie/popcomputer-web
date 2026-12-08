@@ -57,3 +57,18 @@ export const signsInAround = action(Effect.gen(function* () {
 export const readsConfig = Effect.gen(function* () {
   return yield* Config.Redacted('STRIPE_KEY') // expect: prefer-checked-config
 })
+
+declare const rawBindings: {
+  readonly EMAIL: { send(message: unknown): Promise<void> }
+  readonly AI: { run(model: string, input: unknown): Promise<unknown> }
+}
+
+export const sendsRawMail = action(Effect.gen(function* () {
+  yield* Effect.promise(() => rawBindings.EMAIL.send({ to: 'a@example.com' })) // expect: no-raw-mail-binding
+  return yield* json({ ok: true })
+}))
+
+export const runsRawAi = action(Effect.gen(function* () {
+  yield* Effect.promise(() => rawBindings.AI.run('@cf/meta/llama-3.3-70b-instruct-fp8-fast', {})) // expect: no-raw-ai-binding
+  return yield* json({ ok: true })
+}))

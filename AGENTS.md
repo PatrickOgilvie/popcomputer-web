@@ -219,12 +219,27 @@ here, as the demo's does.
    `bound`.
 10. **Run work that outlives the response with `background('name', effect)`.**
     Give the Worker's `scheduled` and `queue` handlers as
-    `routes.scheduled((event) => effect)` and
-    `routes.queue(reminders, (message) => effect)`, which run the work with
+    `routes.scheduled((event) => effect)` or named schedules
+    `routes.scheduled({ dailySweep: { cron: '0 3 * * *', run: (event) => effect } })`
+    and `routes.queue(reminders, (message) => effect)`, which run the work with
     the application's services, never through a hidden route. Declare each
     queue once, `queue('REMINDERS', MessageSchema)` in `src/queues.ts`, and
     send through it, `yield* reminders.send(message)`, never through the
-    binding; test them with `testQueue`, `testBatch` and `testEnv`.
+    binding; test them with `testQueue`, `testBatch` and `testEnv`. Declare
+    mail once with `defineMail` and `mail` in `src/mail.ts` (`yield*
+    emails.send.welcome(to, input)`, `emails.sender(c.env)` outside actions),
+    AI tasks once with `defineAi` and `task` in `src/ai.ts` (`yield*
+    ai.run.triage(input)`), pass `mail`, `ai`, and producer `queues` to
+    `setupWeb` so `web.toJson()` exports them, mark sensitive form/payload
+    fields with `sensitive(Schema)`, and test mail, AI, and observer hooks
+    with `testMailbox()`, `testAi()`, and `testObserver()`. Declare multi-step
+    persisted workflows with `workflowSpec` and `state.*` in
+    `src/workflows/*.spec.ts` (importing only `effect` and
+    `@popcomputer/web/effect`), implement them exhaustively with
+    `implementWorkflow`, register with `routes.workflow(flow)`, export `export
+    const stepWorkflow = routes.workflowHandler()`, start and signal via
+    `yield* spec.start(...)` and `yield* spec.signal(...)`, and test with
+    `testWorkflows()` and `fuzzWorkflow()`.
 11. **Give `cache: 'private'` to routes whose page reads something the framework
     cannot see,** such as an external `fetch()` or the current time, and
     `cache: 'no-store'` to one no cache may keep, such as a signed preview. Pages that

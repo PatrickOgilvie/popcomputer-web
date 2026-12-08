@@ -41,6 +41,11 @@ const NOT_EFFECTS = new Set([
 /** A cookie declaration's members that are Effects: `cart.read` and `cart.clear`, and `cart.set(value)`'s result. */
 const COOKIE_EFFECTS = new Set(['read', 'clear'])
 
+/** A workflow spec's members that return Effects: `spec.start(...)` and `spec.signal(...)`. */
+const WORKFLOW_EFFECTS = new Set(['start', 'signal'])
+
+const SPEC_SOURCE = /\.spec(?:\.[cm]?[jt]sx?)?$/
+
 interface ExpressionStatement extends AstNode {
   readonly type: 'ExpressionStatement'
   readonly expression: AstNode
@@ -59,8 +64,10 @@ export const noFloatingEffect: LintRule = {
   },
   create(context) {
     const imports = new Imports()
-    // Cookies the file declares, and statements to check once every declaration is known.
+    // Cookies and workflow specs the file declares, and statements to check once every declaration is known.
     const cookies = new Set<string>()
+    const workflowSpecs = new Set<string>()
+    const importedFromSpec = new Set<string>()
     const statements: ExpressionStatement[] = []
 
     const isCookie = (node: AstNode): boolean => {
@@ -77,6 +84,25 @@ export const noFloatingEffect: LintRule = {
       const value = unwrap(node)
 
       return isIdentifier(value) ? value.name : 'cookie(...)'
+    }
+
+    const isWorkflowSpecTarget = (node: AstNode): boolean => {
+      const value = unwrap(node)
+
+      if (isCall(value)) return imports.calledName(value, WEB_EFFECT) === 'workflowSpec'
+      if (!isIdentifier(value)) return false
+
+      return (
+        workflowSpecs.has(value.name) ||
+        importedFromSpec.has(value.name) ||
+        (imports.isImported(value.name) && /Spec$/.test(value.name))
+      )
+    }
+
+    const workflowSpecName = (node: AstNode): string => {
+      const value = unwrap(node)
+
+      return isIdentifier(value) ? value.name : 'workflowSpec(...)'
     }
 
     /** The call a node builds an Effect with, named as the message shows it. */
@@ -116,7 +142,15 @@ export const noFloatingEffect: LintRule = {
         return piped === undefined ? undefined : `${piped}.pipe(...)`
       }
 
-      return method === 'set' && isCookie(callee.object) ? `${cookieName(callee.object)}.set(...)` : undefined
+      if (method === 'set' && isCookie(callee.object)) {
+        return `${cookieName(callee.object)}.set(...)`
+      }
+
+      if (method !== undefined && WORKFLOW_EFFECTS.has(method) && isWorkflowSpecTarget(callee.object)) {
+        return `${workflowSpecName(callee.object)}.${method}(...)`
+      }
+
+      return undefined
     }
 
     /** The Effect a statement's expression builds and drops, through `void`, `&&`, `?:` and commas. */
@@ -149,9 +183,20 @@ export const noFloatingEffect: LintRule = {
     }
 
     return {
-      ImportDeclaration: (node: ImportDeclaration) => imports.add(node),
+      ImportDeclaration(node: ImportDeclaration) {
+        imports.add(node)
+        if (SPEC_SOURCE.test(node.source.value)) {
+          for (const spec of node.specifiers) {
+            importedFromSpec.add(spec.local.name)
+          }
+        }
+      },
       VariableDeclarator(node: VariableDeclarator) {
-        if (isIdentifier(node.id) && node.init !== null && isCall(unwrap(node.init)) && isCookie(node.init)) cookies.add(node.id.name)
+        if (!isIdentifier(node.id) || node.init === null) return
+        const init = unwrap(node.init)
+        if (!isCall(init)) return
+        if (isCookie(init)) cookies.add(node.id.name)
+        if (imports.calledName(init, WEB_EFFECT) === 'workflowSpec') workflowSpecs.add(node.id.name)
       },
       ExpressionStatement: (node: ExpressionStatement) => statements.push(node),
       YieldExpression(node: YieldExpression) {

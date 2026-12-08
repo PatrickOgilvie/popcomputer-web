@@ -10,39 +10,66 @@
  * @example
  * const res = await app.request('/projects', {}, testEnv(signedIn({ id: 'user-1' })))
  */
-import { Clock, DateTime, Duration, Effect, Layer, Option, Redacted, Schema as S, Scope } from 'effect'
+import { Clock, DateTime, Duration, Effect, Layer, Option, Predicate, Redacted, Schema as S, Scope } from 'effect'
 import type { Cookie } from './effect/cookies.js'
 import { TestClock } from 'effect/testing'
 import { AuthUserService, type AuthUser, type DatabaseType, type DefaultAuthUser } from './effect/services.js'
 import type { Registered } from './effect/register.js'
-import { attachTestDatabase, attachTestLayer } from './effect/test-env.js'
+import { attachTestDatabase, attachTestLayer, readTestLayer } from './effect/test-env.js'
 import { whenTestCaseEnds, whenTestEnds } from './test-case.js'
 import { held, receive, sent, type CookieJar } from './cookie-jar.js'
 import { hostTag, POOL_DIRECTORY, removePoolDirectory, sweepAbandonedPools } from './test-pools.js'
 import type { PageName } from './effect/pages.js'
 import type { ErrorPageProps, FlashData, PagePropsFor } from './react.js'
 import { ErrorResponse, errorResponseWith, type ErrorResponseBody } from './effect/error-response.js'
+import type { AiBinding } from './effect/ai.js'
+import { MAIL_KIND_HEADER } from './effect/mail.js'
+import type { PopcomputerObserverBinding } from './effect/observer.js'
+import { getAppWorkflowRegistry, type RouteRegistry } from './effect/route-registry.js'
+import { workflowStepHandlerForApp } from './effect/routing.js'
+import {
+  isWorkflowSpec,
+  workflowInstanceIdFor,
+  WORKFLOWS_BINDING,
+  type AnyWorkflowSpec,
+  type WorkflowBinding,
+  type WorkflowSpec,
+  type WorkflowStartOptions,
+  type WorkflowStates,
+  type WorkflowStepCall,
+  type WorkflowStepResult,
+} from './effect/workflow.js'
 
 export { testOAuthProvider, type TestOAuthPerson, type TestOAuthProvider, type TestOAuthProviderOptions } from './test-oauth.js'
 
 type RegisteredBindings = Registered<'bindings', never>
 
 /**
- * The bindings a test passes to `testEnv`: any of the application's
- * registered bindings, each with its declared type.
+ * The bindings Popcomputer's host gives a hosted Worker, which an
+ * application never declares in `src/env.ts`: the observer `testObserver()`
+ * stands in for, and the workflow driver `testWorkflows()` gives.
  */
-export type TestBindings = [RegisteredBindings] extends [never] ? object : Partial<RegisteredBindings>
+export interface PlatformBindings {
+  readonly POPCOMPUTER_OBSERVER?: PopcomputerObserverBinding
+  readonly WORKFLOWS?: WorkflowBinding
+}
 
 /**
- * A binding a test passes that the application does not declare, such as a
- * misspelled one, typed so that passing it is an error naming the declared
- * bindings.
+ * The bindings a test passes to `testEnv`: any of the application's
+ * registered bindings, each with its declared type, and the platform's.
  */
-type UndeclaredBindings<Given> = [Exclude<keyof Given, keyof RegisteredBindings>] extends [never]
+export type TestBindings = [RegisteredBindings] extends [never] ? object : Partial<RegisteredBindings> & PlatformBindings
+
+/**
+ * A binding a test passes that neither the application nor the platform
+ * declares, such as a misspelled one, typed so that passing it is an error
+ * naming the declared bindings.
+ */
+type UndeclaredBindings<Given> = [Exclude<keyof Given, keyof RegisteredBindings | keyof PlatformBindings>] extends [never]
   ? unknown
   : {
       // Written out rather than named, so the compiler's message shows it.
-      readonly [Name in Exclude<keyof Given, keyof RegisteredBindings>]: {
+      readonly [Name in Exclude<keyof Given, keyof RegisteredBindings | keyof PlatformBindings>]: {
         readonly __error: "Not one of the application's bindings: declare it in src/env.ts, or correct its name."
         readonly declaredBindings: keyof RegisteredBindings
       }
@@ -1490,6 +1517,9 @@ export interface TestTime {
  * await time.advance('8 days')
  * const res = await app.request('/invites/abc', {}, env)
  */
+const testTimeByLayer = new WeakMap<object, TestTime>()
+const testTimeByClock = new WeakMap<object, TestTime>()
+
 export async function testClock(start: Date | number = Date.UTC(2026, 0, 1)): Promise<TestTime> {
   // The clock lives as long as the test process: tests share it across requests.
   const scope = Effect.runSync(Scope.make())
@@ -1520,8 +1550,9 @@ export async function testClock(start: Date | number = Date.UTC(2026, 0, 1)): Pr
 
   await set(start)
 
-  return {
-    layer: Layer.succeed(Clock.Clock, tracked),
+  const layer = Layer.succeed(Clock.Clock, tracked)
+  const testTime: TestTime = {
+    layer,
     now: () => new Date(clock.currentTimeMillisUnsafe()),
     set,
     advance: (duration) => Effect.runPromise(clock.adjust(duration)),
@@ -1575,6 +1606,11 @@ export async function testClock(start: Date | number = Date.UTC(2026, 0, 1)): Pr
       return observed
     },
   }
+
+  testTimeByLayer.set(layer, testTime)
+  testTimeByClock.set(tracked, testTime)
+
+  return testTime
 }
 
 /** A queue message a test sends, recording whether the handler acknowledged it or left it to retry. */
@@ -1747,4 +1783,796 @@ export class TestQueue {
 /** A Cloudflare Queues producer binding for tests: see {@link TestQueue}. */
 export function testQueue(): TestQueue {
   return new TestQueue()
+}
+
+/** The fields of an email a mail binding is given, as far as a test mailbox keeps them. */
+const SentEmailFields = S.Struct({
+  to: S.String,
+  from: S.Union([S.String, S.Struct({ email: S.String, name: S.String })]),
+  subject: S.String,
+  text: S.String,
+  headers: S.optional(S.Record(S.String, S.String)),
+})
+
+/** An email a test mailbox was asked to send. */
+export interface SentEmail {
+  /** The declared kind it is, from the header `defineMail`'s sends give each email. */
+  readonly kind: string | undefined
+  readonly to: string
+  /** The sender's address, and the name beside it when the declaration gives one. */
+  readonly from: string
+  readonly fromName: string | undefined
+  readonly subject: string
+  readonly text: string
+}
+
+/**
+ * A Cloudflare Email Sending binding for tests: it keeps each email it is
+ * asked to send and sends none. Give it in the test's bindings under the
+ * binding's name, with a value for the sender's var; `fail()` makes the
+ * sends after it reject, as a provider that is unavailable does.
+ *
+ * @example
+ * const mailbox = testMailbox()
+ * await app.request('/register', post, testEnv({ ...testBindings, EMAIL: mailbox, EMAIL_FROM: 'hello@example.com' }))
+ * expect(mailbox.sent().map((email) => email.kind)).toEqual(['confirmAddress'])
+ */
+export class TestMailbox {
+  readonly #sent: SentEmail[] = []
+  #failure: unknown = undefined
+
+  async send(message: unknown): Promise<{ readonly messageId: string }> {
+    if (this.#failure !== undefined) throw this.#failure
+
+    const { to, from, subject, text, headers } = S.decodeUnknownSync(SentEmailFields)(message)
+
+    this.#sent.push({
+      kind: headers?.[MAIL_KIND_HEADER],
+      to,
+      from: typeof from === 'string' ? from : from.email,
+      fromName: typeof from === 'string' ? undefined : from.name,
+      subject,
+      text,
+    })
+
+    return { messageId: `test-${this.#sent.length}` }
+  }
+
+  /** The emails it was asked to send, oldest first. */
+  sent(): ReadonlyArray<SentEmail> {
+    return [...this.#sent]
+  }
+
+  /** Reject every later send with `error`, as a provider that is unavailable does. */
+  fail(error: unknown = new Error('The mail provider is unavailable.')): void {
+    this.#failure = error
+  }
+}
+
+/** A Cloudflare Email Sending binding for tests: see {@link TestMailbox}. */
+export function testMailbox(): TestMailbox {
+  return new TestMailbox()
+}
+
+/** What a task's run gives an AI binding, as far as a test AI keeps it. */
+const AskedTaskFields = S.Tuple([
+  S.String,
+  S.Struct({
+    messages: S.Array(S.Struct({ role: S.String, content: S.String })),
+    response_format: S.Struct({ json_schema: S.Unknown }),
+  }),
+  S.Struct({ gateway: S.Struct({ id: S.String, metadata: S.Struct({ task: S.String }) }) }),
+])
+
+/** A task a test AI was asked: the declared task, the model, what the model was asked and the shape it had to answer in. */
+export interface AskedTask {
+  readonly task: string
+  readonly model: string
+  readonly prompt: string
+  /** The AI Gateway the task went through. */
+  readonly gateway: string
+  /** The JSON Schema the answer had to match: the task's `gives`. */
+  readonly schema: unknown
+}
+
+/**
+ * A Cloudflare AI binding for tests: it asks no model, keeps each task it is
+ * asked, and answers a task with what the test gave for it. Give it in the
+ * test's bindings under the binding's name, with a value for the model's
+ * var; `fail()` makes the tasks after it reject, as a provider that is
+ * unavailable does.
+ *
+ * @example
+ * const ai = testAi().answer('triage', { summary: 'Asks for a refund', urgent: true })
+ * await app.request('/enquiries', post, testEnv({ ...testBindings, AI: ai, AI_MODEL: 'test-model' }))
+ * expect(ai.asked().map((asked) => asked.task)).toEqual(['triage'])
+ */
+export class TestAi implements AiBinding {
+  readonly #answers = new Map<string, unknown>()
+  readonly #asked: AskedTask[] = []
+  #failure: unknown = undefined
+
+  async run(...given: ReadonlyArray<unknown>): Promise<{ readonly response: unknown }> {
+    if (this.#failure !== undefined) throw this.#failure
+
+    const [model, input, options] = S.decodeUnknownSync(AskedTaskFields)(given)
+    const task = options.gateway.metadata.task
+
+    this.#asked.push({
+      task,
+      model,
+      prompt: input.messages.map((message) => message.content).join('\n'),
+      gateway: options.gateway.id,
+      schema: input.response_format.json_schema,
+    })
+
+    if (!this.#answers.has(task)) {
+      throw new Error(`The test gave no answer for the task ${task}: testAi().answer('${task}', value).`)
+    }
+
+    return { response: this.#answers.get(task) }
+  }
+
+  /** What a task is answered with, as the model's JSON: the task's `gives` decodes it. */
+  answer(task: string, value: unknown): this {
+    this.#answers.set(task, value)
+
+    return this
+  }
+
+  /** The tasks it was asked, oldest first. */
+  asked(): ReadonlyArray<AskedTask> {
+    return [...this.#asked]
+  }
+
+  /** Reject every later task with `error`, as a provider that is unavailable does. */
+  fail(error: unknown = new Error('The AI provider is unavailable.')): void {
+    this.#failure = error
+  }
+}
+
+/** A Cloudflare AI binding for tests: see {@link TestAi}. */
+export function testAi(): TestAi {
+  return new TestAi()
+}
+
+/** A committed form submission recorded by `testObserver()`. */
+export interface ObservedForm {
+  readonly routeId: string
+  readonly path: string
+  readonly method: string
+  readonly payload: Readonly<Record<string, unknown>>
+  readonly occurredAt: string
+}
+
+/** A sent email recorded by `testObserver()`. */
+export interface ObservedEmail {
+  readonly kind: string
+  readonly to: string
+  readonly input: Readonly<Record<string, unknown>>
+  readonly subject: string
+  readonly occurredAt: string
+}
+
+/** A completed AI task recorded by `testObserver()`. */
+export interface ObservedAiCall {
+  readonly task: string
+  readonly model: string
+  readonly input: Readonly<Record<string, unknown>>
+  readonly output: Readonly<Record<string, unknown>>
+  readonly occurredAt: string
+}
+
+/**
+ * A `POPCOMPUTER_OBSERVER` binding for tests: keeps committed forms, sent
+ * emails, and completed AI tasks in memory so tests can verify event payloads,
+ * sensitive-field redaction, and non-blocking error behavior.
+ *
+ * @example
+ * const observer = testObserver()
+ * await app.request('/projects', post, testEnv(signedIn(ada), { ...testBindings, POPCOMPUTER_OBSERVER: observer }))
+ * expect(observer.forms()).toHaveLength(1)
+ */
+export class TestObserver implements PopcomputerObserverBinding {
+  #forms: ObservedForm[] = []
+  #emails: ObservedEmail[] = []
+  #aiCalls: ObservedAiCall[] = []
+  #failure: unknown = undefined
+
+  async formCommitted(event: ObservedForm): Promise<void> {
+    if (this.#failure !== undefined) throw this.#failure
+
+    this.#forms.push(JSON.parse(JSON.stringify(event)) as ObservedForm)
+  }
+
+  async mailSent(event: ObservedEmail): Promise<void> {
+    if (this.#failure !== undefined) throw this.#failure
+
+    this.#emails.push(JSON.parse(JSON.stringify(event)) as ObservedEmail)
+  }
+
+  async aiCompleted(event: ObservedAiCall): Promise<void> {
+    if (this.#failure !== undefined) throw this.#failure
+
+    this.#aiCalls.push(JSON.parse(JSON.stringify(event)) as ObservedAiCall)
+  }
+
+  /** Committed form observations, oldest first. */
+  forms(): ReadonlyArray<ObservedForm> {
+    return [...this.#forms]
+  }
+
+  /** Sent email observations, oldest first. */
+  emails(): ReadonlyArray<ObservedEmail> {
+    return [...this.#emails]
+  }
+
+  /** Completed AI task observations, oldest first. */
+  aiCalls(): ReadonlyArray<ObservedAiCall> {
+    return [...this.#aiCalls]
+  }
+
+  /** Clear recorded observations and reset any injected failure. */
+  clear(): void {
+    this.#forms = []
+    this.#emails = []
+    this.#aiCalls = []
+    this.#failure = undefined
+  }
+
+  /** Reject every later observer call with `error`, to verify requests still succeed. */
+  fail(error: unknown = new Error('The observer is unavailable.')): void {
+    this.#failure = error
+  }
+}
+
+/** A `POPCOMPUTER_OBSERVER` binding for tests: see {@link TestObserver}. */
+export function testObserver(): TestObserver {
+  return new TestObserver()
+}
+
+/** A single recorded step transition inside `testWorkflows`. */
+export interface TestWorkflowHistoryEntry {
+  readonly from: string
+  readonly to: string
+  readonly kind: 'action' | 'timeout' | 'signal'
+  readonly eventName?: string
+  readonly stateJson: unknown
+  readonly at: string
+}
+
+/** Snapshot of one workflow instance managed by `testWorkflows`. */
+export interface TestWorkflowInstance {
+  readonly instanceId: string
+  readonly workflow: string
+  readonly stateTag: string
+  readonly stateJson: unknown
+  readonly status: 'running' | 'waiting' | 'completed' | 'failed'
+  readonly alarmAt?: number
+  readonly history: ReadonlyArray<TestWorkflowHistoryEntry>
+  readonly children: ReadonlyArray<string>
+  readonly error?: { readonly retryable: boolean; readonly message: string }
+}
+
+/** A step handler function returned by `routes.workflowHandler()`. */
+export type TestWorkflowStepHandler = (
+  call: WorkflowStepCall,
+  env: Record<string, unknown>
+) => Promise<WorkflowStepResult>
+
+/** Target accepted by `testWorkflows(target, env)`: Hono `app`, `web`, `routes`, or a `{ routes, handler }` / `{ stepWorkflow }` object. */
+export type TestWorkflowTarget =
+  | { readonly stepWorkflow: TestWorkflowStepHandler }
+  | { readonly handler: TestWorkflowStepHandler; readonly routes?: { readonly getRegistry: () => RouteRegistry } }
+  | { readonly routes: { readonly workflowHandler: () => TestWorkflowStepHandler; readonly getRegistry?: () => RouteRegistry } }
+  | { readonly workflowHandler: () => TestWorkflowStepHandler; readonly getRegistry?: () => RouteRegistry }
+  | { readonly app: object; readonly routes?: { readonly getRegistry: () => RouteRegistry } }
+  | object
+
+export interface TestWorkflowsOptions {
+  readonly clock?: TestTime
+  readonly specs?: ReadonlyArray<AnyWorkflowSpec>
+}
+
+export interface TestWorkflows<Env extends object = TestBindings> {
+  /** The test env carrying the injected `WORKFLOWS` binding. */
+  readonly env: Env & { readonly WORKFLOWS: WorkflowBinding }
+  /** Start a workflow instance and advance until it waits, completes, or fails. */
+  start<Name extends string, Initial extends string, States extends WorkflowStates>(
+    spec: WorkflowSpec<Name, Initial, States>,
+    input: States[Initial]['data']['Type'],
+    options?: WorkflowStartOptions
+  ): Promise<TestWorkflowInstance>
+  start(workflow: string, inputJson: unknown, options?: WorkflowStartOptions): Promise<TestWorkflowInstance>
+  /** Advance `testClock()` by `duration` and deterministically fire all due `after` alarms. */
+  advance(duration: Duration.Input): Promise<void>
+  /** Deliver an external signal event to an existing workflow instance and step it forward. */
+  signal(
+    instance: string | { readonly instanceId: string },
+    eventName: string,
+    payload: unknown
+  ): Promise<TestWorkflowInstance>
+  /** Inspect the current persisted state, history, and spawned child instances of a workflow. */
+  inspect(instance: string | { readonly instanceId: string }): TestWorkflowInstance
+  /** List all workflow instances started in this driver, oldest first. */
+  instances(): ReadonlyArray<TestWorkflowInstance>
+}
+
+interface MutableWorkflowInstance {
+  readonly instanceId: string
+  readonly workflow: string
+  stateTag: string
+  stateJson: unknown
+  status: 'running' | 'waiting' | 'completed' | 'failed'
+  alarmAt: number | undefined
+  readonly history: TestWorkflowHistoryEntry[]
+  readonly children: string[]
+  error: { readonly retryable: boolean; readonly message: string } | undefined
+}
+
+const MAX_STEPS_PER_TURN = 100
+
+/**
+ * In-memory persisted workflow driver integrated with `testClock()`.
+ *
+ * Injects a `WORKFLOWS` binding into `env` so `spec.start(...)` and
+ * `spec.signal(...)` inside HTTP actions or jobs drive workflows end to end,
+ * and exposes `start`, `advance`, `signal`, `inspect`, and `instances`.
+ */
+export function testWorkflows<Env extends object = TestBindings>(
+  target: TestWorkflowTarget,
+  env: Env = testEnv({}) as Env,
+  options: TestWorkflowsOptions = {}
+): TestWorkflows<Env> {
+  const specsByName = new Map<string, AnyWorkflowSpec>()
+  for (const spec of options.specs ?? []) {
+    specsByName.set(spec.name, spec)
+  }
+
+  const indexRegistry = (registry: RouteRegistry | undefined): void => {
+    if (registry === undefined) return
+    for (const entry of registry.workflows()) {
+      specsByName.set(entry.implemented.spec.name, entry.implemented.spec)
+    }
+  }
+
+  const resolveRunner = (): {
+    readonly step: TestWorkflowStepHandler
+    readonly refreshSpecs: () => void
+  } => {
+    if (Predicate.hasProperty(target, 'stepWorkflow') && Predicate.isFunction(target.stepWorkflow)) {
+      return { step: target.stepWorkflow as TestWorkflowStepHandler, refreshSpecs: () => {} }
+    }
+
+    if (Predicate.hasProperty(target, 'handler') && Predicate.isFunction(target.handler)) {
+      const routesObj = Predicate.hasProperty(target, 'routes') && Predicate.isObject(target.routes) ? target.routes : undefined
+      return {
+        step: target.handler as TestWorkflowStepHandler,
+        refreshSpecs: () => {
+          if (routesObj && Predicate.hasProperty(routesObj, 'getRegistry') && Predicate.isFunction(routesObj.getRegistry)) {
+            indexRegistry((routesObj.getRegistry as () => RouteRegistry)())
+          }
+        },
+      }
+    }
+
+    if (Predicate.hasProperty(target, 'workflowHandler') && Predicate.isFunction(target.workflowHandler)) {
+      const step = (target.workflowHandler as () => TestWorkflowStepHandler)()
+      return {
+        step,
+        refreshSpecs: () => {
+          if (Predicate.hasProperty(target, 'getRegistry') && Predicate.isFunction(target.getRegistry)) {
+            indexRegistry((target.getRegistry as () => RouteRegistry)())
+          }
+        },
+      }
+    }
+
+    if (Predicate.hasProperty(target, 'routes') && Predicate.isObject(target.routes)) {
+      const routesObj = target.routes
+      if (Predicate.hasProperty(routesObj, 'workflowHandler') && Predicate.isFunction(routesObj.workflowHandler)) {
+        const step = (routesObj.workflowHandler as () => TestWorkflowStepHandler)()
+        return {
+          step,
+          refreshSpecs: () => {
+            if (Predicate.hasProperty(routesObj, 'getRegistry') && Predicate.isFunction(routesObj.getRegistry)) {
+              indexRegistry((routesObj.getRegistry as () => RouteRegistry)())
+            }
+          },
+        }
+      }
+    }
+
+    const appObj = Predicate.hasProperty(target, 'app') && Predicate.isObject(target.app) ? target.app : target
+    const step = workflowStepHandlerForApp(appObj) as TestWorkflowStepHandler
+    return {
+      step,
+      refreshSpecs: () => {
+        for (const entry of getAppWorkflowRegistry(appObj).all()) {
+          specsByName.set(entry.implemented.spec.name, entry.implemented.spec)
+        }
+      },
+    }
+  }
+
+  const { step: runStep, refreshSpecs } = resolveRunner()
+  refreshSpecs()
+
+  let resolvedClock: TestTime | undefined = options.clock
+
+  // oxlint-disable-next-line effecttsgo/async-function -- Extracts or initializes TestClock from the test env once outside Effect.
+  const ensureClock = async (): Promise<TestTime> => {
+    if (resolvedClock !== undefined) return resolvedClock
+
+    const existingLayer = readTestLayer(env)
+
+    if (existingLayer !== undefined) {
+      const fromMap = testTimeByLayer.get(existingLayer)
+
+      if (fromMap !== undefined) {
+        resolvedClock = fromMap
+        return fromMap
+      }
+
+      const maybeClock = await Effect.runPromise(
+        Effect.scoped(
+          Effect.serviceOption(Clock.Clock).pipe(Effect.provide(existingLayer as Layer.Layer<never>))
+        )
+      )
+
+      if (Option.isSome(maybeClock)) {
+        const trackedTime = testTimeByClock.get(maybeClock.value)
+
+        if (trackedTime !== undefined) {
+          resolvedClock = trackedTime
+          return trackedTime
+        }
+      }
+    }
+
+    const created = await testClock()
+    resolvedClock = created
+    attachTestLayer(env, existingLayer === undefined ? created.layer : Layer.merge(existingLayer, created.layer))
+    return created
+  }
+
+  const instanceOrder: string[] = []
+  const instanceMap = new Map<string, MutableWorkflowInstance>()
+  const idempotencyMap = new Map<string, string>()
+  let nextSeq = 0
+
+  const cloneJson = (value: unknown): unknown =>
+    value === undefined ? undefined : JSON.parse(JSON.stringify(value)) as unknown
+
+  const snapshotOf = (inst: MutableWorkflowInstance): TestWorkflowInstance => ({
+    instanceId: inst.instanceId,
+    workflow: inst.workflow,
+    stateTag: inst.stateTag,
+    stateJson: cloneJson(inst.stateJson),
+    status: inst.status,
+    ...(inst.alarmAt !== undefined && { alarmAt: inst.alarmAt }),
+    history: inst.history.map((entry) => ({ ...entry, stateJson: cloneJson(entry.stateJson) })),
+    children: [...inst.children],
+    ...(inst.error !== undefined && { error: { ...inst.error } }),
+  })
+
+  // oxlint-disable-next-line effecttsgo/async-function -- Drives in-memory persisted workflow steps sequentially against the test clock.
+  const applyTransition = async (
+    inst: MutableWorkflowInstance,
+    stepKind: 'action' | 'timeout' | 'signal',
+    result: WorkflowStepResult,
+    nowMs: number,
+    eventName?: string
+  ): Promise<boolean> => {
+    if (result.outcome === 'terminal') {
+      inst.status = 'completed'
+      inst.alarmAt = undefined
+      return false
+    }
+
+    if (result.outcome === 'ignored') {
+      return false
+    }
+
+    if (result.outcome === 'error') {
+      inst.status = 'failed'
+      inst.alarmAt = undefined
+      inst.error = { retryable: result.retryable, message: result.message }
+      return false
+    }
+
+    const fromTag = inst.stateTag
+    inst.stateTag = result.nextStateTag
+    inst.stateJson = cloneJson(result.nextStateJson)
+    inst.history.push({
+      from: fromTag,
+      to: result.nextStateTag,
+      kind: stepKind,
+      ...(eventName !== undefined && { eventName }),
+      stateJson: cloneJson(result.nextStateJson),
+      at: new Date(nowMs).toISOString(),
+    })
+
+    if (result.startedChild !== undefined) {
+      const child = await startInstance({
+        workflow: result.startedChild.workflow,
+        inputJson: result.startedChild.inputJson,
+        instanceId: result.startedChild.instanceId,
+      })
+      inst.children.push(child.instanceId)
+    }
+
+    if (result.nextKind === 'terminal') {
+      inst.status = 'completed'
+      inst.alarmAt = undefined
+      return false
+    }
+
+    if (result.nextKind === 'wait') {
+      inst.status = 'waiting'
+      inst.alarmAt = result.alarmDelayMs !== undefined ? nowMs + result.alarmDelayMs : undefined
+      return false
+    }
+
+    inst.status = 'running'
+    inst.alarmAt = undefined
+    return true
+  }
+
+  // oxlint-disable-next-line effecttsgo/async-function -- Steps an active instance until it waits, completes, or errors.
+  const advanceInstance = async (instanceId: string): Promise<void> => {
+    const clock = await ensureClock()
+    const inst = instanceMap.get(instanceId)
+
+    if (inst === undefined) return
+
+    for (let stepCount = 0; stepCount < MAX_STEPS_PER_TURN; stepCount += 1) {
+      if (inst.status !== 'running') break
+
+      const result = await runStep(
+        {
+          kind: 'action',
+          workflow: inst.workflow,
+          stateTag: inst.stateTag,
+          stateJson: cloneJson(inst.stateJson),
+          instanceId: inst.instanceId,
+        },
+        env as Record<string, unknown>
+      )
+
+      const shouldContinue = await applyTransition(inst, 'action', result, clock.now().getTime())
+      if (!shouldContinue) break
+    }
+  }
+
+  // oxlint-disable-next-line effecttsgo/async-function -- Starts and advances a workflow instance from initial state.
+  const startInstance = async (startOpts: {
+    readonly workflow: string
+    readonly inputJson: unknown
+    readonly instanceId?: string
+    readonly idempotencyKey?: string
+  }): Promise<TestWorkflowInstance> => {
+    refreshSpecs()
+    await ensureClock()
+
+    if (startOpts.idempotencyKey !== undefined) {
+      const dedupKey = `${startOpts.workflow}:${startOpts.idempotencyKey}`
+      const existingId = idempotencyMap.get(dedupKey)
+      const existing = existingId === undefined ? undefined : instanceMap.get(existingId)
+      if (existing !== undefined) return snapshotOf(existing)
+    }
+
+    const spec = specsByName.get(startOpts.workflow)
+    const initialTag = spec?.initial ?? 'initial'
+    // A keyed start is named from its key, as spec.start names it, so a test
+    // that starts it here and an action that starts it agree on its id.
+    const instanceId = startOpts.instanceId ?? (
+      startOpts.idempotencyKey === undefined
+        ? `wf-${++nextSeq}`
+        : await Effect.runPromise(workflowInstanceIdFor(startOpts.workflow, startOpts.idempotencyKey))
+    )
+
+    if (instanceMap.has(instanceId)) {
+      throw new Error(`Workflow instance '${instanceId}' already exists.`)
+    }
+
+    const inst: MutableWorkflowInstance = {
+      instanceId,
+      workflow: startOpts.workflow,
+      stateTag: initialTag,
+      stateJson: cloneJson(startOpts.inputJson),
+      status: 'running',
+      alarmAt: undefined,
+      history: [],
+      children: [],
+      error: undefined,
+    }
+
+    instanceOrder.push(instanceId)
+    instanceMap.set(instanceId, inst)
+
+    if (startOpts.idempotencyKey !== undefined) {
+      idempotencyMap.set(`${startOpts.workflow}:${startOpts.idempotencyKey}`, instanceId)
+    }
+
+    if (spec !== undefined && spec.states[initialTag]?.kind === 'terminal') {
+      inst.status = 'completed'
+      return snapshotOf(inst)
+    }
+
+    if (spec !== undefined && spec.states[initialTag]?.kind === 'wait') {
+      const waitDef = spec.states[initialTag]
+      const clock = await ensureClock()
+      inst.status = 'waiting'
+      inst.alarmAt = waitDef.kind === 'wait' && waitDef.after !== undefined
+        ? clock.now().getTime() + waitDef.after.durationMs
+        : undefined
+      return snapshotOf(inst)
+    }
+
+    await advanceInstance(instanceId)
+
+    return snapshotOf(inst)
+  }
+
+  // oxlint-disable-next-line effecttsgo/async-function -- Delivers a signal to an instance and steps forward.
+  const deliverSignal = async (
+    targetInstance: string | { readonly instanceId: string },
+    eventName: string,
+    payload: unknown
+  ): Promise<TestWorkflowInstance> => {
+    refreshSpecs()
+    const clock = await ensureClock()
+    const instanceId = typeof targetInstance === 'string' ? targetInstance : targetInstance.instanceId
+    const inst = instanceMap.get(instanceId)
+
+    if (inst === undefined) {
+      throw new Error(`Unknown workflow instance '${instanceId}'.`)
+    }
+
+    const spec = specsByName.get(inst.workflow)
+    const stateDef = spec?.states[inst.stateTag]
+    let payloadJson: unknown = payload
+
+    if (stateDef?.kind === 'wait' && stateDef.on?.[eventName] !== undefined) {
+      const sigSchema = stateDef.on[eventName].schema
+      if (S.is(sigSchema)(payload)) {
+        payloadJson = S.encodeUnknownSync(S.toCodecJson(sigSchema))(payload)
+      } else {
+        payloadJson = cloneJson(payload)
+      }
+    } else {
+      payloadJson = cloneJson(payload)
+    }
+
+    const result = await runStep(
+      {
+        kind: 'signal',
+        workflow: inst.workflow,
+        stateTag: inst.stateTag,
+        stateJson: cloneJson(inst.stateJson),
+        instanceId,
+        eventName,
+        payload: payloadJson,
+      },
+      env as Record<string, unknown>
+    )
+
+    const shouldContinue = await applyTransition(inst, 'signal', result, clock.now().getTime(), eventName)
+    if (shouldContinue) {
+      await advanceInstance(instanceId)
+    }
+
+    return snapshotOf(inst)
+  }
+
+  const binding: WorkflowBinding = {
+    start: async (opts) => {
+      const started = await startInstance(opts)
+      return { instanceId: started.instanceId }
+    },
+    signal: async (opts) => {
+      await deliverSignal(opts.instanceId, opts.eventName, opts.payloadJson)
+    },
+  }
+
+  Object.assign(env, { [WORKFLOWS_BINDING]: binding })
+
+  const findEarliestDueAlarm = (upToMs: number): MutableWorkflowInstance | undefined => {
+    let earliest: MutableWorkflowInstance | undefined
+
+    for (const id of instanceOrder) {
+      const inst = instanceMap.get(id)
+      if (inst === undefined || inst.status !== 'waiting' || inst.alarmAt === undefined) continue
+      if (inst.alarmAt > upToMs) continue
+      if (earliest === undefined || inst.alarmAt < (earliest.alarmAt ?? Infinity)) {
+        earliest = inst
+      }
+    }
+
+    return earliest
+  }
+
+  return {
+    env: env as Env & { readonly WORKFLOWS: WorkflowBinding },
+
+    // oxlint-disable-next-line effecttsgo/async-function -- Public test helper returns a Promise over startInstance.
+    start: async (specOrName: AnyWorkflowSpec | string, input: unknown, startOpts?: WorkflowStartOptions) => {
+      if (isWorkflowSpec(specOrName)) {
+        specsByName.set(specOrName.name, specOrName)
+        const initialSchema = specOrName.states[specOrName.initial].data
+        const inputJson = S.encodeUnknownSync(S.toCodecJson(initialSchema))(input)
+        return startInstance({
+          workflow: specOrName.name,
+          inputJson,
+          instanceId: startOpts?.instanceId,
+          idempotencyKey: startOpts?.idempotencyKey,
+        })
+      }
+
+      return startInstance({
+        workflow: specOrName,
+        inputJson: cloneJson(input),
+        instanceId: startOpts?.instanceId,
+        idempotencyKey: startOpts?.idempotencyKey,
+      })
+    },
+
+    // oxlint-disable-next-line effecttsgo/async-function -- Advances the test clock and fires due alarms deterministically.
+    advance: async (duration) => {
+      const clock = await ensureClock()
+      const startMs = clock.now().getTime()
+      const targetMs = startMs + Duration.toMillis(Duration.fromInputUnsafe(duration))
+
+      for (;;) {
+        const due = findEarliestDueAlarm(targetMs)
+        if (due === undefined || due.alarmAt === undefined) break
+
+        if (due.alarmAt > clock.now().getTime()) {
+          await clock.set(due.alarmAt)
+        }
+
+        const fireAt = due.alarmAt
+        due.alarmAt = undefined
+
+        const result = await runStep(
+          {
+            kind: 'timeout',
+            workflow: due.workflow,
+            stateTag: due.stateTag,
+            stateJson: cloneJson(due.stateJson),
+            instanceId: due.instanceId,
+          },
+          env as Record<string, unknown>
+        )
+
+        const shouldContinue = await applyTransition(due, 'timeout', result, fireAt)
+        if (shouldContinue) {
+          await advanceInstance(due.instanceId)
+        }
+      }
+
+      if (targetMs > clock.now().getTime()) {
+        await clock.set(targetMs)
+      }
+    },
+
+    signal: deliverSignal,
+
+    inspect: (targetInstance) => {
+      const instanceId = typeof targetInstance === 'string' ? targetInstance : targetInstance.instanceId
+      const inst = instanceMap.get(instanceId)
+
+      if (inst === undefined) {
+        throw new Error(`Unknown workflow instance '${instanceId}'.`)
+      }
+
+      return snapshotOf(inst)
+    },
+
+    instances: () => instanceOrder.flatMap((id) => {
+      const inst = instanceMap.get(id)
+      return inst === undefined ? [] : [snapshotOf(inst)]
+    }),
+  }
 }

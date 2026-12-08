@@ -1000,6 +1000,24 @@ export class RouteConfigurationError extends Schema.TaggedError<RouteConfigurati
       code: ErrorCodes.RTE_604_BOUND_ROW_INVALID,
     })
   }
+
+  /** Create an error when two workflows with the same name are registered on one app. */
+  static duplicateWorkflow(name: string): RouteConfigurationError {
+    return new RouteConfigurationError({
+      message: `Workflow "${name}" is already registered on this application.`,
+      hint: 'Give each workflowSpec a unique name and register each workflow once with routes.workflow(flow).',
+      code: ErrorCodes.CFG_305_INVALID_CONFIG,
+    })
+  }
+
+  /** Create an error when a workflow's `state.starts` target workflow is not registered on the app. */
+  static missingWorkflowTarget(workflow: string, state: string, target: string): RouteConfigurationError {
+    return new RouteConfigurationError({
+      message: `Workflow "${workflow}" state "${state}" starts child workflow "${target}", which is not registered on this application.`,
+      hint: `Register the child workflow implementation with routes.workflow(...) before calling web.toJson() or routes.workflowHandler().`,
+      code: ErrorCodes.CFG_305_INVALID_CONFIG,
+    })
+  }
 }
 
 /**
@@ -1053,6 +1071,46 @@ export class ConfigurationError extends Schema.TaggedError<ConfigurationError>()
     return new ConfigurationError({
       message: `The queue is declared on the binding ${binding}, which the Worker does not have.`,
       hint: `Add a producer for the queue to wrangler.jsonc's "queues", with "binding": "${binding}", or give testEnv one in a test, such as testQueue().`,
+      service: binding,
+      code: ErrorCodes.CFG_305_INVALID_CONFIG,
+    })
+  }
+
+  /** Create an error for mail declared on a binding the Worker does not have, while its sender's var has a value. */
+  static mailBindingMissing(binding: string, from: string): ConfigurationError {
+    return new ConfigurationError({
+      message: `The mail is declared on the binding ${binding}, which the Worker does not have, though ${from} names a sender.`,
+      hint: `Add { "name": "${binding}" } to wrangler.jsonc's "send_email", or give testEnv one in a test, such as testMailbox().`,
+      service: binding,
+      code: ErrorCodes.CFG_305_INVALID_CONFIG,
+    })
+  }
+
+  /** Create an error for AI tasks declared on a binding the Worker does not have. */
+  static aiBindingMissing(binding: string): ConfigurationError {
+    return new ConfigurationError({
+      message: `The AI tasks are declared on the binding ${binding}, which the Worker does not have.`,
+      hint: `Add "ai": { "binding": "${binding}" } to wrangler.jsonc, or give testEnv one in a test, such as testAi().`,
+      service: binding,
+      code: ErrorCodes.CFG_305_INVALID_CONFIG,
+    })
+  }
+
+  /** Create an error for AI tasks whose model var has no value. */
+  static aiModelMissing(variable: string): ConfigurationError {
+    return new ConfigurationError({
+      message: `The AI tasks ask the model ${variable} names, and ${variable} has no value.`,
+      hint: `Give ${variable} the model's name, as the AI binding takes it, in wrangler.jsonc's vars, or in testEnv's bindings in a test.`,
+      service: variable,
+      code: ErrorCodes.CFG_305_INVALID_CONFIG,
+    })
+  }
+
+  /** Create an error for starting or signaling a workflow without a `WORKFLOWS` binding. */
+  static workflowBindingMissing(binding = 'WORKFLOWS'): ConfigurationError {
+    return new ConfigurationError({
+      message: `Starting or signaling a workflow requires the ${binding} binding, which the Worker does not have.`,
+      hint: `Run workflows inside Popcomputer or give testEnv one in a test with testWorkflows(app, env).`,
       service: binding,
       code: ErrorCodes.CFG_305_INVALID_CONFIG,
     })
@@ -1126,6 +1184,8 @@ export type AppError =
   | CacheError
   | ResponseCachePurgeError
   | QueueSendError
+  | MailSendError
+  | AiTaskError
   | Config.ConfigError
 
 /**
@@ -1171,6 +1231,66 @@ export class QueueSendError extends Schema.TaggedError<QueueSendError>()('QueueS
     return structured(ErrorCodes.SVC_704_QUEUE_SEND_FAILED, { binding: this.binding }, context, {
       message: cause ? `${message} ${cause}` : message,
     })
+  }
+}
+
+/**
+ * Mail Send Error - the mail binding refused an email a declared kind's
+ * send gave it, as when the provider is unavailable or does not accept the
+ * sender. The boundary answers it with the error page and a 503, as another
+ * service's failure, and the error observer sees it. It names the kind and
+ * never the recipient; the provider's words reach only development pages and
+ * logs.
+ */
+export class MailSendError extends Schema.TaggedError<MailSendError>()('MailSendError', {
+  binding: Schema.String,
+  kind: Schema.String,
+  cause: Schema.Unknown,
+}) implements StructuredErrorCapable {
+  get httpStatus(): number {
+    return 503
+  }
+
+  toStructured(context: ErrorContext = emptyContext()): StructuredError {
+    const cause = describeCause(this.cause)
+    const message = `The mail bound as ${this.binding} did not take the ${this.kind} email.`
+
+    return structured(ErrorCodes.SVC_705_MAIL_SEND_FAILED, { binding: this.binding, kind: this.kind }, context, {
+      message: cause ? `${message} ${cause}` : message,
+    })
+  }
+}
+
+/**
+ * AI Task Error - a declared task got no answer of its shape: the provider
+ * failed or refused (`unavailable`), or the model answered something the
+ * task's `gives` schema refuses (`invalid-answer`). An action may handle
+ * it, since a model can always answer badly; unhandled, the boundary
+ * answers it with the error page and a 503, and the error observer sees
+ * it. It names the task and never what the task was given.
+ */
+export class AiTaskError extends Schema.TaggedError<AiTaskError>()('AiTaskError', {
+  binding: Schema.String,
+  task: Schema.String,
+  reason: Schema.Literals(['unavailable', 'invalid-answer']),
+  cause: Schema.Unknown,
+}) implements StructuredErrorCapable {
+  get httpStatus(): number {
+    return 503
+  }
+
+  toStructured(context: ErrorContext = emptyContext()): StructuredError {
+    const cause = describeCause(this.cause)
+    const message = this.reason === 'unavailable'
+      ? `The AI bound as ${this.binding} did not answer the ${this.task} task.`
+      : `The AI bound as ${this.binding} answered the ${this.task} task with something other than what it gives.`
+
+    return structured(
+      ErrorCodes.SVC_706_AI_TASK_FAILED,
+      { binding: this.binding, task: this.task, reason: this.reason },
+      context,
+      { message: cause ? `${message} ${cause}` : message }
+    )
   }
 }
 

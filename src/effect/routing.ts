@@ -79,16 +79,27 @@ import type { RouteRegistry } from './route-registry.js'
 import {
   accessOf,
   getAppRouteRegistry,
+  getAppWorkflowRegistry,
   routeRowOf,
   type RouteAccess,
   type HttpMethod,
   type RouteMetadataJson,
   type RouteRow,
   type RouteVisitors,
+  type WorkflowRegistry,
 } from './route-registry.js'
+import {
+  executeWorkflowStep,
+  type AnyWorkflowSpec,
+  type ImplementedWorkflow,
+  type WorkflowEffectRunner,
+  type WorkflowStepCall,
+  type WorkflowStepResult,
+} from './workflow.js'
 import { layerFactOf } from './layer-facts.js'
 import { actionInputOf } from './action.js'
 import { isQueueDeclaration, type QueueDeclaration } from './queue.js'
+import { ObservedFormHolder, type ObservedFormHolderCell, observeFormCommitted, observesForms } from './observer.js'
 
 /**
  * Type for Effect-based route handlers.
@@ -175,6 +186,29 @@ export interface ScheduledEvent {
   readonly cron: string
   /** When the run was scheduled, in milliseconds since the epoch. */
   readonly scheduledTime: number
+}
+
+/** One named Cron Trigger entry for `routes.scheduled({ ... })`. */
+export interface ScheduleEntry<R = unknown, Err = unknown> {
+  readonly cron: string
+  readonly run: (event: ScheduledEvent) => Effect.Effect<unknown, Err, R>
+}
+
+/** Validates each named schedule entry individually against the builder's services. */
+export type NamedSchedules<
+  T extends Readonly<Record<string, ScheduleEntry>>,
+  Services,
+  Needs = never,
+> = {
+  readonly [K in keyof T]: T[K] extends {
+    readonly cron: string
+    readonly run: (event: ScheduledEvent) => Effect.Effect<unknown, infer Err, infer R>
+  }
+    ? {
+        readonly cron: string
+        readonly run: (event: ScheduledEvent) => Effect.Effect<unknown, Err, R> & RunCheck<R | Needs, Services>
+      }
+    : never
 }
 
 /** What a queue handler knows of the message it handles. */
@@ -641,6 +675,9 @@ export interface EffectRouteOptions {
 
 const BODYLESS_METHODS = new Set(['GET', 'HEAD'])
 
+/** Methods that read and change nothing, whose forms, a search's, an observer is never told of. */
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+
 /**
  * The action, and once a page it answers succeeds, the records its route read
  * and the tags it added with tagCache, handed to `record` for the page's
@@ -812,10 +849,19 @@ export class EffectRouteBuilder<
   ): Promise<A> {
     this.markUsed()
 
+    return this.runWithLayers(effect, env, executionCtx, this.layers)
+  }
+
+  private async runWithLayers<A, Err, R>(
+    effect: Effect.Effect<A, Err, R>,
+    env: Partial<E['Bindings']>,
+    executionCtx: ExecutionContext | undefined,
+    layers: ReadonlyArray<Layer.Layer<never, AppError, never>>
+  ): Promise<A> {
     // SAFETY: setupWeb declared it for this app, whose Env this builder has.
     const prepare = appJobs.get(this.app) as JobPreparer<E> | undefined
 
-    if (prepare === undefined) return this.runThroughRequest(effect, env, executionCtx)
+    if (prepare === undefined) return this.runThroughRequest(effect, env, executionCtx, layers)
 
     // A job has no request. Its context carries the bindings and the Worker's
     // execution context to the factories setupWeb builds services with.
@@ -832,7 +878,7 @@ export class EffectRouteBuilder<
       workBeganLayer(openWebContext(c).testServices)
     )
 
-    for (const layer of this.layers) {
+    for (const layer of layers) {
       fullLayer = Layer.provideMerge(layer, fullLayer)
     }
 
@@ -873,11 +919,12 @@ export class EffectRouteBuilder<
   private async runThroughRequest<A, Err, R>(
     effect: Effect.Effect<A, Err, R>,
     env: Partial<E['Bindings']>,
-    executionCtx?: ExecutionContext
+    executionCtx?: ExecutionContext,
+    layers: ReadonlyArray<Layer.Layer<never, AppError, never>> = this.layers
   ): Promise<A> {
     let provided: Layer.Layer<never, AppError, never> = Layer.empty
 
-    for (const layer of this.layers) {
+    for (const layer of layers) {
       provided = Layer.provideMerge(layer, provided)
     }
 
@@ -933,11 +980,45 @@ export class EffectRouteBuilder<
    */
   scheduled<Err, R>(
     job: (event: ScheduledEvent) => Effect.Effect<unknown, Err, R> & RunCheck<R | Needs, Services>
+  ): (event: ScheduledEvent, env: Partial<E['Bindings']>, executionCtx?: ExecutionContext) => Promise<void>
+  scheduled<const Schedules extends Readonly<Record<string, ScheduleEntry>>>(
+    schedules: Schedules & NamedSchedules<Schedules, Services, Needs>
+  ): (event: ScheduledEvent, env: Partial<E['Bindings']>, executionCtx?: ExecutionContext) => Promise<void>
+  scheduled(
+    jobOrSchedules:
+      | ((event: ScheduledEvent) => Effect.Effect<unknown, unknown, unknown>)
+      | Readonly<Record<string, ScheduleEntry>>
   ): (event: ScheduledEvent, env: Partial<E['Bindings']>, executionCtx?: ExecutionContext) => Promise<void> {
     this.markUsed()
 
+    if (typeof jobOrSchedules === 'function') {
+      return async (event, env, executionCtx) => {
+        // SAFETY: the callback overload verified RunCheck<R | Needs, Services>.
+        await this.run(
+          jobOrSchedules(event) as Effect.Effect<unknown, unknown, never> & RunCheck<Needs, Services>,
+          env,
+          executionCtx
+        )
+      }
+    }
+
+    const entries = Object.entries(jobOrSchedules)
+
+    for (const [name, entry] of entries) {
+      this.registry.recordSchedule({ name, cron: entry.cron })
+    }
+
     return async (event, env, executionCtx) => {
-      await this.run(job(event), env, executionCtx)
+      for (const [, entry] of entries) {
+        if (entry.cron !== event.cron) continue
+
+        // SAFETY: the named-schedules overload verified RunCheck<R | Needs, Services> on each entry.
+        await this.run(
+          entry.run(event) as Effect.Effect<unknown, unknown, never> & RunCheck<Needs, Services>,
+          env,
+          executionCtx
+        )
+      }
     }
   }
 
@@ -970,6 +1051,14 @@ export class EffectRouteBuilder<
     handle: (body: A, message: QueueMessageInfo) => Effect.Effect<unknown, Err, R> & RunCheck<R | Needs, Services>
   ): (batch: QueueBatch, env: Partial<E['Bindings']>, executionCtx?: ExecutionContext) => Promise<void> {
     this.markUsed()
+
+    if (isQueueDeclaration(source)) {
+      this.registry.recordQueue({
+        binding: source.binding,
+        schema: source.schema as S.Top,
+        consumed: true,
+      })
+    }
 
     // A declared queue's messages left as JSON, encoded by its schema.
     const decode = isQueueDeclaration(source) ? S.decodeUnknownEffect(S.toCodecJson(source.schema)) : S.decodeUnknownEffect(source)
@@ -1011,6 +1100,97 @@ export class EffectRouteBuilder<
 
         message.retry()
       }
+    }
+  }
+
+  /**
+   * Register an implemented workflow state machine on this application.
+   * Validates that all handler requirements are satisfied by the builder's
+   * services (forbidding request-only services) and refuses duplicate names.
+   */
+  workflow<Spec extends AnyWorkflowSpec, Err, R>(
+    implemented: ImplementedWorkflow<Spec, Err, R> & RunCheck<R | Needs, Services>
+  ): this {
+    this.markUsed()
+
+    const workflowRegistry = getAppWorkflowRegistry(this.app)
+    const layers = [...this.layers]
+    const runEffect: WorkflowEffectRunner = (effect, env, executionCtx) =>
+      this.runWithLayers(
+        effect,
+        env as Partial<E['Bindings']>,
+        executionCtx as ExecutionContext | undefined,
+        layers
+      )
+
+    workflowRegistry.register({
+      // SAFETY: RunCheck verified the handler requirements against Services.
+      implemented: implemented as ImplementedWorkflow,
+      layers,
+      runEffect,
+    })
+
+    return this
+  }
+
+  /**
+   * Export the Worker's `stepWorkflow` handler that executes one workflow
+   * step inside the application's Effect runtime.
+   *
+   * @example
+   * export const stepWorkflow = routes.workflowHandler()
+   */
+  workflowHandler(): (
+    call: WorkflowStepCall,
+    env: Partial<E['Bindings']>,
+    executionCtx?: ExecutionContext
+  ) => Promise<WorkflowStepResult> {
+    this.markUsed()
+
+    const workflowRegistry = getAppWorkflowRegistry(this.app)
+    workflowRegistry.validateDependencies()
+
+    let validatedCount = workflowRegistry.all().length
+    const handlerLayers = [...this.layers]
+
+    return async (call, env, executionCtx) => {
+      const current = workflowRegistry.all()
+
+      if (current.length !== validatedCount) {
+        workflowRegistry.validateDependencies()
+        validatedCount = current.length
+      }
+
+      const entry = workflowRegistry.get(call.workflow)
+
+      if (entry === undefined) {
+        return {
+          outcome: 'error',
+          retryable: false,
+          message: `Workflow "${call.workflow}" is not registered.`,
+        }
+      }
+
+      const runEffect: WorkflowEffectRunner =
+        handlerLayers.length === 0
+          ? entry.runEffect
+          : (effect, stepEnv, stepCtx) => {
+              const merged = [...new Set([...(entry.layers as Layer.Layer<never, AppError, never>[]), ...handlerLayers])]
+              return this.runWithLayers(
+                effect,
+                stepEnv as Partial<E['Bindings']>,
+                stepCtx as ExecutionContext | undefined,
+                merged
+              )
+            }
+
+      return executeWorkflowStep(
+        entry.implemented,
+        call,
+        runEffect,
+        (env ?? {}) as Record<string, unknown>,
+        executionCtx
+      )
     }
   }
 
@@ -1130,11 +1310,9 @@ export class EffectRouteBuilder<
     })
 
     if (this.pathPrefix) {
-      const prefix = toHonoPath(this.pathPrefix)
-
-      // Two patterns: '/api/*' does not match '/api' itself in Hono
-      this.app.use(prefix, ...checked)
-      this.app.use(`${prefix}/*`, ...checked)
+      // One pattern: Hono's '/api/*' matches '/api' itself too, so a second
+      // pattern for the prefix would run each handler twice there.
+      this.app.use(`${toHonoPath(this.pathPrefix)}/*`, ...checked)
     } else {
       this.app.use('/*', ...checked)
     }
@@ -1302,6 +1480,9 @@ export class EffectRouteBuilder<
         )
       }
 
+      // Whether the action left with redirectNow rather than answering.
+      let leftEarly = false
+
       let handlerEffect: Effect.Effect<
         Response | Redirect,
         AppError | ResponseCachePurgeError,
@@ -1319,10 +1500,16 @@ export class EffectRouteBuilder<
         // redirectNow leaves the action with a Redirect failure. It ends the
         // action as redirect() does and keeps what the action wrote, so the
         // route answers it as the Redirect value: its purges run below, and
-        // the boundary answers with the same redirect.
+        // the boundary answers with the same redirect. The form it left was
+        // not accepted, so no observer is told of it.
         Effect.catchIf(
           (error): error is Redirect => error instanceof Redirect,
-          (redirect) => Effect.succeed(redirect)
+          (redirect) =>
+            Effect.sync(() => {
+              leftEarly = true
+
+              return redirect
+            })
         )
       )
 
@@ -1340,6 +1527,13 @@ export class EffectRouteBuilder<
         })
       }
 
+      // A form's input is kept for an observer's formCommitted only when the
+      // bindings have one and the request may change something: a search's
+      // GET form is never reported, and without an observer nothing is
+      // kept or encoded.
+      const observedForm: ObservedFormHolderCell | undefined =
+        !SAFE_METHODS.has(c.req.method) && observesForms(c.env) ? {} : undefined
+
       // The route's purges and any the action asked for with purgeCache run
       // once, after the action succeeds, so a failed purge fails it, and
       // after it fails only once a write has committed. A job that
@@ -1348,7 +1542,14 @@ export class EffectRouteBuilder<
         succeeded: answeredWithSuccess,
         declared: routePurgesOf(route.purges, routeModels),
         onPurgeFailure: (error) => failRun(c.req.raw, error),
-      })
+      }).pipe(
+        Effect.provideService(ObservedFormHolder, observedForm),
+        Effect.tap((result) =>
+          !leftEarly && answeredWithSuccess(result) && observedForm?.recorded !== undefined
+            ? observeFormCommitted(route, observedForm.recorded)
+            : Effect.void
+        )
+      )
 
       // The route runtime owns every provided Layer until background work has
       // settled, including scoped services added with route.provide().
@@ -1708,4 +1909,41 @@ export function effectRoutes<E extends Env, CustomServices = never>(
   const registry = config?.registry ?? getAppRouteRegistry(app)
 
   return new EffectRouteBuilder<E, BaseServices | CustomServices>(app, [], '', config, registry)
+}
+
+/**
+ * Build a `stepWorkflow` handler directly from a Hono app's registered workflow
+ * registry, used by `testWorkflows(app, env)`.
+ * @internal
+ */
+export function workflowStepHandlerForApp(app: object): (
+  call: WorkflowStepCall,
+  env: Record<string, unknown>,
+  executionCtx?: ExecutionContext
+) => Promise<WorkflowStepResult> {
+  const workflowRegistry: WorkflowRegistry = getAppWorkflowRegistry(app)
+  workflowRegistry.validateDependencies()
+
+  let validatedCount = workflowRegistry.all().length
+
+  return async (call, env, executionCtx) => {
+    const current = workflowRegistry.all()
+
+    if (current.length !== validatedCount) {
+      workflowRegistry.validateDependencies()
+      validatedCount = current.length
+    }
+
+    const entry = workflowRegistry.get(call.workflow)
+
+    if (entry === undefined) {
+      return {
+        outcome: 'error',
+        retryable: false,
+        message: `Workflow "${call.workflow}" is not registered.`,
+      }
+    }
+
+    return executeWorkflowStep(entry.implemented, call, entry.runEffect, env ?? {}, executionCtx)
+  }
 }

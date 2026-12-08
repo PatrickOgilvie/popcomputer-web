@@ -185,6 +185,15 @@ const RecordPurges = Layer.succeed(ResponseCacheService, {
 const env = testEnv(Layer.merge(signedIn({ id: 'user-1' }), RecordPurges), testBindings)
 ```
 
+`testObserver()` stands in for the observer Popcomputer's host binds: its
+`forms()` are the non-GET forms whose actions answered success, without
+sensitive fields or file contents, and `emails()` and `aiCalls()` the rest.
+
+```ts
+const observer = testObserver()
+const env = testEnv(signedIn({ id: 'user-1' }), { ...testBindings, POPCOMPUTER_OBSERVER: observer })
+```
+
 The layers given to `web.services` are still built, so the test bindings
 include the vars and secrets those layers read even when a fake replaces
 them. Effect `Config` reads the request's bindings, so a test sets a var or

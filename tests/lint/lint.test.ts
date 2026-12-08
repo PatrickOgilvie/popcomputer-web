@@ -138,6 +138,10 @@ describe('@popcomputer/web/lint', () => {
     expect(found(lint('invalid-effects.ts'))).toEqual(expected('invalid-effects.ts').sort())
   })
 
+  test('reports stubbed workflow handlers', () => {
+    expect(found(lint('invalid-workflows.ts'))).toEqual(expected('invalid-workflows.ts').sort())
+  })
+
   test("reports by where a file sits: shared state in the Worker's modules", () => {
     expect(appFiles).toContain('.app/src/routes.test.ts')
     expect(foundInApp(lint(...appFiles))).toEqual(expectedInApp())

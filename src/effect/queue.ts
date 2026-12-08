@@ -81,7 +81,7 @@ const isQueueBinding = (value: unknown): value is QueueBinding =>
  *
  * yield* reminders.send({ orderId: order.id, dueAt }, { delaySeconds: 3600 })
  */
-export function queue<A, I>(binding: QueueBindingName, schema: S.Codec<A, I, never, never>): QueueDeclaration<A, I> {
+export function queue<A, I>(binding: string, schema: S.Codec<A, I, never, never>): QueueDeclaration<A, I> {
   const json = S.toCodecJson(schema)
   // A value of the schema's type that its checks refuse is a bug, not a failure to answer.
   const encode = (message: A) => S.encodeEffect(json)(message).pipe(Effect.orDie)

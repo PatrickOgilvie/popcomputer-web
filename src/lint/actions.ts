@@ -27,6 +27,7 @@ import {
   type NewExpression,
   type VariableDeclarator,
 } from './ast.js'
+import { isTestFile, projectPath } from './files.js'
 
 const isActionModule = (imports: Imports) => imports.has(WEB_EFFECT, 'action')
 
@@ -462,3 +463,86 @@ export const preferCheckedConfig: LintRule = {
 }
 
 const EFFECT_CONFIG = new Set(['effect', 'effect/Config'])
+
+const WEB_IMPORTS = new Set(['@popcomputer/web', '@popcomputer/web/effect', '@popcomputer/web/auth', '@popcomputer/web/cache'])
+
+function bindingTargetName(node: AstNode, binding: 'EMAIL' | 'AI'): string | undefined {
+  const target = unwrap(node)
+
+  if (isIdentifier(target) && target.name === binding) return binding
+  if (isMember(target) && propertyName(target) === binding) return binding
+
+  return undefined
+}
+
+export const noRawMailBinding: LintRule = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Applications send emails through defineMail instead of calling EMAIL.send directly.' },
+    messages: {
+      mail:
+        "Use defineMail and call mail.send.<kind>(to, input) instead of calling {{target}}.send(...) directly, so every email uses a declared schema, respects sender configuration, and emits lifecycle events.",
+    },
+  },
+  create(context) {
+    const skip = isTestFile(context, projectPath(context))
+    const imports = new Imports()
+
+    return {
+      ImportDeclaration: (node: ImportDeclaration) => imports.add(node),
+      CallExpression(node: CallExpression) {
+        if (skip) return
+
+        const callee = unwrap(node.callee)
+
+        if (!isMember(callee) || propertyName(callee) !== 'send') return
+
+        const usesWeb = [...WEB_IMPORTS].some((source) => imports.importsFrom(source))
+
+        if (!usesWeb) return
+
+        const target = bindingTargetName(callee.object, 'EMAIL')
+
+        if (target !== undefined) {
+          context.report({ node, messageId: 'mail', data: { target } })
+        }
+      },
+    }
+  },
+}
+
+export const noRawAiBinding: LintRule = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Applications run AI tasks through defineAi instead of calling AI.run directly.' },
+    messages: {
+      ai:
+        "Use defineAi and call ai.run.<task>(input) instead of calling {{target}}.run(...) directly, so prompts, models, gateway metadata, and output schemas stay declared.",
+    },
+  },
+  create(context) {
+    const skip = isTestFile(context, projectPath(context))
+    const imports = new Imports()
+
+    return {
+      ImportDeclaration: (node: ImportDeclaration) => imports.add(node),
+      CallExpression(node: CallExpression) {
+        if (skip) return
+
+        const callee = unwrap(node.callee)
+
+        if (!isMember(callee) || propertyName(callee) !== 'run') return
+
+        const usesWeb = [...WEB_IMPORTS].some((source) => imports.importsFrom(source))
+
+        if (!usesWeb) return
+
+        const target = bindingTargetName(callee.object, 'AI')
+
+        if (target !== undefined) {
+          context.report({ node, messageId: 'ai', data: { target } })
+        }
+      },
+    }
+  },
+}

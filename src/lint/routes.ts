@@ -8,8 +8,9 @@
 
 import { Imports, isCall, isMember, propertyName, rootOf, unwrap, type AstNode, type ImportDeclaration, type LintRule } from './ast.js'
 
-/** The builder methods that derive a new builder. */
+/** The builder methods that derive a new builder or return a standalone Worker handler. */
 const DERIVING = new Set(['provide', 'middleware', 'prefix', 'jsonApi'])
+const HANDLER_RETURNING = new Set(['workflowHandler'])
 
 interface ExpressionStatement extends AstNode {
   readonly type: 'ExpressionStatement'
@@ -31,10 +32,12 @@ function droppedValue(node: AstNode): AstNode {
 export const noDroppedRouteBuilder: LintRule = {
   meta: {
     type: 'problem',
-    docs: { description: "A route builder's provide, middleware, prefix or jsonApi is registered on or kept, not dropped." },
+    docs: { description: "A route builder's provide, middleware, prefix, jsonApi, or workflowHandler is registered on or kept, not dropped." },
     messages: {
       dropped:
         '{{name}}(...) returns a new builder and changes nothing on the one it is called on: as a statement its result is dropped, so the routes registered after it have none of what it adds. Register on what it returns, as {{name}}(...).get(path, action), or keep it in a const and register on that.',
+      droppedHandler:
+        '{{name}}() returns the Worker handler function without registering anything on its own: export and use it, as export const stepWorkflow = routes.{{name}}().',
     },
   },
   create(context) {
@@ -53,7 +56,14 @@ export const noDroppedRouteBuilder: LintRule = {
 
         const name = propertyName(callee)
 
-        if (name === undefined || !DERIVING.has(name)) return
+        if (name === undefined) return
+
+        if (HANDLER_RETURNING.has(name)) {
+          context.report({ node, messageId: 'droppedHandler', data: { name } })
+          return
+        }
+
+        if (!DERIVING.has(name)) return
 
         // Effect's own Layer.provide or Effect.provide is no route builder.
         const root = rootOf(callee.object)

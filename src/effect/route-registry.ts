@@ -11,7 +11,13 @@ import { Predicate, type Schema as S } from 'effect'
 import type { FormInputDeclaration } from './action.js'
 import type { ParsedBinding } from './binding.js'
 import type { Endpoint } from '../endpoint.js'
+import { RouteConfigurationError } from './errors.js'
 import type { RouteCacheOptions } from './response-cache.js'
+import {
+  validateWorkflowDependencies,
+  type ImplementedWorkflow,
+  type WorkflowEffectRunner,
+} from './workflow.js'
 
 /**
  * HTTP methods supported by the router.
@@ -258,8 +264,141 @@ export interface FindRouteOptions {
  * routes.findByName('projects.show')
  * ```
  */
+export interface RecordedQueue {
+  readonly binding: string
+  readonly schema: S.Top
+  readonly consumed: boolean
+}
+
+export interface RecordedSchedule {
+  readonly name: string
+  readonly cron: string
+}
+
+/** A workflow registered via `routes.workflow(...)` on an application. */
+export interface RecordedWorkflow {
+  readonly implemented: ImplementedWorkflow
+  readonly layers: ReadonlyArray<unknown>
+  readonly runEffect: WorkflowEffectRunner
+}
+
+/**
+ * Per-application registry of workflow implementations, keyed by the Hono app
+ * instance so chained `routes.provide(...)` builders share one registry.
+ */
+export class WorkflowRegistry {
+  private readonly entries = new Map<string, RecordedWorkflow>()
+
+  register(entry: RecordedWorkflow): void {
+    const name = entry.implemented.spec.name
+
+    if (this.entries.has(name)) {
+      throw RouteConfigurationError.duplicateWorkflow(name).atStartup()
+    }
+
+    this.entries.set(name, entry)
+  }
+
+  get(name: string): RecordedWorkflow | undefined {
+    return this.entries.get(name)
+  }
+
+  has(name: string): boolean {
+    return this.entries.has(name)
+  }
+
+  all(): ReadonlyArray<RecordedWorkflow> {
+    return Array.from(this.entries.values())
+  }
+
+  validateDependencies(): void {
+    validateWorkflowDependencies(this.all())
+  }
+}
+
+const appWorkflows = new WeakMap<object, WorkflowRegistry>()
+
+/** Get the workflow registry owned by one Hono application. */
+export function getAppWorkflowRegistry<App extends object>(app: App): WorkflowRegistry {
+  const existing = appWorkflows.get(app)
+
+  if (existing) return existing
+
+  const registry = new WorkflowRegistry()
+  appWorkflows.set(app, registry)
+
+  return registry
+}
+
 export class RouteRegistry {
   private routes: RouteRow[] = []
+  private readonly recordedQueues = new Map<string, RecordedQueue>()
+  private readonly recordedSchedules = new Map<string, RecordedSchedule>()
+  private readonly workflowRegistry: WorkflowRegistry
+
+  constructor(workflowRegistry: WorkflowRegistry = new WorkflowRegistry()) {
+    this.workflowRegistry = workflowRegistry
+  }
+
+  /**
+   * Record a workflow registered via `routes.workflow(implementedFlow)`.
+   * @internal
+   */
+  recordWorkflow(entry: RecordedWorkflow): void {
+    this.workflowRegistry.register(entry)
+  }
+
+  /**
+   * Workflows registered on this application.
+   * @internal
+   */
+  workflows(): ReadonlyArray<RecordedWorkflow> {
+    return this.workflowRegistry.all()
+  }
+
+  /**
+   * Validate that every `starts.target` referenced by registered workflows is registered.
+   * @internal
+   */
+  validateWorkflows(): void {
+    this.workflowRegistry.validateDependencies()
+  }
+
+  /**
+   * Record a queue consumer registered via `routes.queue(declaration, handle)`.
+   * @internal
+   */
+  recordQueue(entry: RecordedQueue): void {
+    const existing = this.recordedQueues.get(entry.binding)
+
+    if (existing !== undefined && existing.consumed) return
+
+    this.recordedQueues.set(entry.binding, entry)
+  }
+
+  /**
+   * Queues registered on this application's route builder.
+   * @internal
+   */
+  queues(): ReadonlyArray<RecordedQueue> {
+    return Array.from(this.recordedQueues.values())
+  }
+
+  /**
+   * Record a named cron schedule registered via `routes.scheduled({ ... })`.
+   * @internal
+   */
+  recordSchedule(entry: RecordedSchedule): void {
+    this.recordedSchedules.set(entry.name, entry)
+  }
+
+  /**
+   * Named cron schedules registered on this application's route builder.
+   * @internal
+   */
+  schedules(): ReadonlyArray<RecordedSchedule> {
+    return Array.from(this.recordedSchedules.values())
+  }
 
   /**
    * Register a new route.
@@ -424,7 +563,7 @@ export function getAppRouteRegistry<App extends object>(app: App): RouteRegistry
 
   if (existing) return existing
 
-  const registry = new RouteRegistry()
+  const registry = new RouteRegistry(getAppWorkflowRegistry(app))
   appRegistries.set(app, registry)
 
   return registry

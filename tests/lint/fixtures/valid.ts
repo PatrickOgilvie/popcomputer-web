@@ -12,13 +12,20 @@ import {
   dbMutation,
   dbQuery,
   dbTransaction,
+  defineAi,
+  defineMail,
   file,
   flash,
   form,
+  implementWorkflow,
   json,
+  mail,
   RequestService,
   routeBinding,
+  state,
+  task,
   validateRequest,
+  workflowSpec,
 } from '@popcomputer/web/effect'
 import { endpoint } from '@popcomputer/web/endpoint'
 import { kvCache, type KVNamespaceLike } from '@popcomputer/web/cache'
@@ -101,3 +108,47 @@ export const web = setupWeb(new Hono(), {
     ...shared,
   },
 })
+
+export const appMail = defineMail({ binding: 'EMAIL', from: 'EMAIL_FROM' }, {
+  welcome: mail(S.Struct({ name: S.String }), ({ name }) => ({ subject: 'Welcome', text: `Hello ${name}` })),
+})
+
+export const appAi = defineAi({ binding: 'AI', model: 'AI_MODEL' }, {
+  triage: task(
+    { takes: S.Struct({ message: S.String }), gives: S.Struct({ summary: S.String }) },
+    ({ message }) => message
+  ),
+})
+
+export const validSendAndAsk = action(Effect.gen(function* () {
+  yield* appMail.send.welcome('ada@example.com', { name: 'Ada' })
+  const out = yield* appAi.run.triage({ message: 'Hello' })
+  yield* validFlowSpec.start({ id: '1' })
+  yield* validFlowSpec.signal('wf-1', 'done', { ok: true })
+  return yield* json(out)
+}))
+
+export const validFlowSpec = workflowSpec('valid lint workflow', {
+  initial: 'step',
+  states: {
+    step: state.action({ label: 'step', data: S.Struct({ id: S.String }), next: 'wait' }),
+    wait: state.wait({
+      label: 'wait',
+      data: S.Struct({ id: S.String }),
+      after: { duration: '1 hour', to: 'done' },
+      on: { done: { schema: S.Struct({ ok: S.Boolean }), to: 'done' } },
+    }),
+    done: state.terminal({ label: 'done', data: S.Struct({ id: S.String }) }),
+  },
+})
+
+export const validFlow = implementWorkflow(validFlowSpec, {
+  step: (data) => Effect.succeed(data),
+})
+
+export const validStepWorkflow = (() => {
+  const app = new Hono()
+  const built = setupWeb(app, { version: '1', render: (page) => JSON.stringify(page) })
+  built.routes.workflow(validFlow)
+  return built.routes.workflowHandler()
+})()

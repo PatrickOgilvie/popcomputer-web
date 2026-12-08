@@ -72,3 +72,36 @@ export {
   TEMPLATE_SCRIPT_HASH,
   type ViteDevServer,
 } from './helpers.js'
+
+// Application manifest (web.toJson()) and optional host observer binding types
+export type {
+  JsonSchema,
+  WebEnvJson,
+  WebMailKindJson,
+  WebMailJson,
+  WebAiTaskJson,
+  WebAiJson,
+  WebTableColumnJson,
+  WebTableRole,
+  WebTableJson,
+  WebQueueJson,
+  WebScheduleJson,
+  WebAuthJson,
+  WebWorkflowJson,
+  WebPageJson,
+  WebFailureJson,
+  WebContractJson,
+  WebRouteJson,
+  WebJson,
+  DeclaredMail,
+  DeclaredAi,
+  DeclaredQueue,
+  DeclaredAuth,
+} from './web-json.js'
+
+export type { PopcomputerObserverBinding } from './effect/observer.js'
+export type {
+  WorkflowBinding,
+  WorkflowStepCall,
+  WorkflowStepResult,
+} from './effect/workflow.js'

@@ -22,6 +22,7 @@ import {
 import { betterAuthCall } from '@popcomputer/web/auth'
 import { cacheSet } from '@popcomputer/web/cache'
 import { sessionCookie } from './cookies'
+import { entryFlowSpec } from './entry.spec'
 import { audit, projects } from './schema'
 
 const cart = cookie('cart', S.String, { path: '/' })
@@ -61,5 +62,7 @@ export const forgets = action(Effect.gen(function* () {
 
 export const answers = Effect.gen(function* () {
   json({ ok: false }) // expect: no-floating-effect
+  entryFlowSpec.start({ id: '1' }) // expect: no-floating-effect
+  entryFlowSpec.signal('wf-1', 'done', {}) // expect: no-floating-effect
   return yield* json({ ok: true })
 })

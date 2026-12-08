@@ -7,6 +7,7 @@ routes.provide(RequireAuthLayer) // expect: no-dropped-route-builder
 routes.middleware(async (_c, next) => next()) // expect: no-dropped-route-builder
 routes.prefix('/api') // expect: no-dropped-route-builder
 routes.jsonApi() // expect: no-dropped-route-builder
+routes.workflowHandler() // expect: no-dropped-route-builder
 void routes.provide(RequireAuthLayer).prefix('/admin') // expect: no-dropped-route-builder
 
 routes.group((route) => {

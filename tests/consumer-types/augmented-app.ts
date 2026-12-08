@@ -18,8 +18,8 @@ import { Hono } from 'hono'
 import type { Queue } from '@cloudflare/workers-types'
 import { bigint, boolean, integer, pgTable, text, timestamp } from 'drizzle-orm/pg-core'
 import { betterAuthLogoutAction, betterAuthSession } from '@popcomputer/web/auth'
-import { tableSchema } from '@popcomputer/web/schema'
-import { setupWeb } from '@popcomputer/web'
+import { sensitive, tableSchema } from '@popcomputer/web/schema'
+import { setupWeb, type PopcomputerObserverBinding, type WebJson } from '@popcomputer/web'
 import type { FlashData, SharedProps, WebPage } from '@popcomputer/web/react'
 import {
   action,
@@ -32,13 +32,22 @@ import {
   dbBatch,
   dbQuery,
   dbTransaction,
+  defineAi,
+  defineMail,
   flash,
   form,
+  implementWorkflow,
   json,
+  mail,
   back,
   purgeCache,
   recordCacheTag,
   redirect,
+  RequestService,
+  state,
+  task,
+  workflowSpec,
+  type AiBinding,
   type DatabaseError,
   type DatabaseService,
   type FormOptions,
@@ -48,7 +57,7 @@ import {
   share,
   shareProps,
 } from '@popcomputer/web/effect'
-import { readPage, signedIn, testEnv, testQueue } from '@popcomputer/web/testing'
+import { readPage, signedIn, testAi, testEnv, testMailbox, testObserver, testQueue } from '@popcomputer/web/testing'
 import { href } from '@popcomputer/web/paths'
 import { call, endpoint } from '@popcomputer/web/endpoint'
 
@@ -142,6 +151,29 @@ class Audit extends Context.Service<
 // routes.provide is outside setupWeb's type, so its layer needs no annotation.
 const AuditLive = Layer.succeed(Audit, Audit.of({ latest: dbQuery((db) => db.findProject('latest')) }))
 
+// Mail, AI, and Queue declarations passed directly to setupWeb cause zero TS7022 cycle.
+export const appMail = defineMail(
+  { binding: 'EMAIL', from: 'EMAIL_FROM' },
+  {
+    welcome: mail(S.Struct({ name: S.String, token: sensitive(S.String) }), ({ name }) => ({
+      subject: `Welcome ${name}`,
+      text: `Hello ${name}`,
+    })),
+  }
+)
+
+export const appAi = defineAi(
+  { binding: 'AI', model: 'AI_MODEL' },
+  {
+    triage: task(
+      { takes: S.Struct({ message: S.String }), gives: S.Struct({ urgent: S.Boolean }) },
+      ({ message }) => message
+    ),
+  }
+)
+
+export const appReminders = queue('REMINDERS', S.Struct({ orderId: S.String }))
+
 // Every type the application uses is declared here, once.
 export const web = setupWeb(new Hono<Env>(), {
   version: '1',
@@ -154,6 +186,9 @@ export const web = setupWeb(new Hono<Env>(), {
   auth: { session: MemberSession, share: PublicMember, signInLimits: { limiter: 'SIGN_IN_LIMITER', table: rateLimit } },
   shared: S.Struct({ locale: S.String }),
   flash: S.Struct({ success: S.String }),
+  mail: appMail,
+  ai: appAi,
+  queues: [appReminders],
 })
 
 // ...and registered, once.
@@ -352,6 +387,16 @@ testEnv(signedIn({ id: 'user-1', role: 'owner', teamId: 'team-1' }), { REGIO: 'w
 testEnv({ REGION: 'weur', REGIO: 'weur' })
 // @ts-expect-error REGION is a string
 testEnv({ REGION: 1 })
+// The platform's bindings, which the host gives and an application never
+// declares, are accepted beside the application's, with their own types.
+testEnv(signedIn({ id: 'user-1', role: 'owner', teamId: 'team-1' }), { REGION: 'weur', POPCOMPUTER_OBSERVER: testObserver() })
+testEnv({ WORKFLOWS: { start: async () => ({ instanceId: 'wf-1' }), signal: async () => {} } })
+// @ts-expect-error POPCOMPUTER_OBSERVR is not a binding
+testEnv({ POPCOMPUTER_OBSERVR: testObserver() })
+// @ts-expect-error POPCOMPUTER_OBSERVER is an observer, not a string
+testEnv({ POPCOMPUTER_OBSERVER: 'observer' })
+// @ts-expect-error WORKFLOWS is the workflow binding
+testEnv({ WORKFLOWS: { start: () => 'wf-1' } })
 // The env it returns has each binding passed to it, and may have the others.
 const regional = testEnv(signedIn({ id: 'user-1', role: 'owner', teamId: 'team-1' }), { REGION: 'weur' })
 expectType<Equals<typeof regional.REGION, string>>()
@@ -381,3 +426,82 @@ testEnv(signedIn({ id: 'user-1', role: 'owner', teamId: 'team-1' }), { REMINDERS
 signedIn({ id: 'user-1', role: 'owner', teamId: 'team-1' })
 // @ts-expect-error role and teamId are required
 signedIn({ id: 'user-1' })
+
+// web.toJson(), sensitive(), mail, ai, observer, and named schedules typecheck cleanly.
+export const manifest: WebJson = web.toJson()
+export const SensitiveToken = sensitive(S.String)
+expectType<Equals<typeof SensitiveToken.Type, string>>()
+
+export const namedScheduled = web.routes.scheduled({
+  nightly: {
+    cron: '0 3 * * *',
+    run: () => dbQuery((db) => db.findProject('p1')),
+  },
+  mailer: {
+    cron: '0 4 * * *',
+    run: () => appMail.send.welcome('ada@example.com', { name: 'Ada', token: 'tok' }),
+  },
+})
+
+web.routes.scheduled({
+  badService: {
+    cron: '0 5 * * *',
+    // @ts-expect-error Unprovided is not provided by setupWeb
+    run: () => Effect.gen(function* () { return (yield* Unprovided).value }),
+  },
+})
+
+web.routes.scheduled({
+  badRequest: {
+    cron: '0 6 * * *',
+    // @ts-expect-error RequestService is a request-only service
+    run: () => Effect.gen(function* () { yield* RequestService }),
+  },
+})
+
+web.routes.scheduled({
+  badModel: {
+    cron: '0 7 * * *',
+    // @ts-expect-error scheduled jobs have no route path models
+    run: () => bound('project'),
+  },
+})
+
+export const observerCheck: PopcomputerObserverBinding = testObserver()
+export const mailboxCheck = testMailbox()
+export const aiCheck: AiBinding = testAi()
+
+// Zero TS7022 cycle when workflowSpec + implementWorkflow uses dbQuery, appMail.send, appAi.run, and Projects service.
+export const projectFlowSpec = workflowSpec('augmented project flow', {
+  initial: 'load',
+  states: {
+    load: state.action({
+      label: 'load project',
+      data: S.Struct({ projectId: S.String, email: S.String }),
+      next: 'done',
+      mailKind: 'welcome',
+      aiTask: 'triage',
+    }),
+    done: state.terminal({
+      label: 'done',
+      data: S.Struct({ projectId: S.String, urgent: S.Boolean }),
+    }),
+  },
+})
+
+export const projectFlow = implementWorkflow(projectFlowSpec, {
+  load: (data) =>
+    Effect.gen(function* () {
+      const projects = yield* Projects
+      const found = yield* projects.find(data.projectId)
+      const row = yield* dbQuery((db) => db.findProject(found.id))
+      yield* appMail.send.welcome(data.email, { name: row.id, token: 'tok' })
+      const { urgent } = yield* appAi.run.triage({ message: row.id })
+      return { projectId: row.id, urgent }
+    }),
+})
+
+routes.workflow(projectFlow)
+// @ts-expect-error web.routes from before web.services does not provide Projects
+web.routes.workflow(projectFlow)
+export const stepWorkflow = routes.workflowHandler()
