@@ -1,6 +1,6 @@
 ---
 name: verify-state-machines
-description: "Check a change to @popcomputer/web's stateful code against its TLA+ models: the sign-in limits, Inertia's history clear and page version, the data cache's tag purges, the template's magic link, and the flash cookie. Use before committing any change to src/effect/sign-in-limits.ts, src/middleware.ts, src/page-version.ts, src/flash.ts, src/page-cache.ts's version check, src/cache.ts, render in src/effect/responses.ts, the magic link in docs/auth-plugins.md or tests/better-auth/app.ts, or to the models in docs/state-machines/, and after upgrading @inertiajs/core or better-auth."
+description: "Check a change to @popcomputer/web's stateful code against its TLA+ models: the sign-in limits, Inertia's history clear and page version, the data cache's tag purges, the template's magic link, and the flash cookie. Use before committing any change to src/effect/sign-in-limits.ts or its callers in src/effect/auth.ts, src/middleware.ts, src/response-output.ts, src/session-cookies.ts, src/page-version.ts, src/flash.ts, src/page-cache.ts's version check, src/cache.ts, src/effect/work-began.ts, render in src/effect/responses.ts, the magic link in docs/auth-plugins.md or tests/better-auth/app.ts, or to the models in docs/state-machines/, and after upgrading @inertiajs/core or better-auth."
 ---
 
 # Verify the state machines
@@ -32,33 +32,17 @@ Also count as touching a model: a new function that writes the same state
 generation), code that moved or was renamed, and an upgrade of
 `@inertiajs/core` or `better-auth`.
 
-The models were last confirmed to describe the code at commit `197689c`
-(2026-10-29). Run `git diff 197689c -- <the files above>` to see what changed
-since. `HistoryClear.tla` was confirmed again on 2026-11-01, after
-`endsSession`, `startsSession` and `expiresTheCookie` moved from
-`src/middleware.ts` to `src/session-cookies.ts` (`911d7b2`), and once more
-when `web()` came to read the session cookie's names from setupWeb's
-settings (step 2 of `plans/request-pipeline.md`). `HistoryClear.tla` and
-`Flash.tla` were confirmed on 2026-11-01 when the clear's raise and the
-flash cookie moved into `src/response-output.ts`'s `finishResponse`
-(step 4). `SignInLimits.tla` was confirmed on 2026-11-01 when its
-statements came to run through `dbQuery` and `dbMutation` (step 7), each
-still one statement. `MagicLink.tla` was confirmed on 2026-11-03 against
-better-auth 1.7.16, whose magic-link plugin changed only in form (its
-`createSession` moved to line 198), and every config gave what step 2 says.
-`SignInLimits.tla` was confirmed on 2026-11-04 when `withinSignInLimits`
-came to refuse a counted call beside a Better Auth whose options it cannot
-read, a check before any count that adds no step to the model; its line
-references moved to the code (the success's delete, cited as line 452, is
-586), and its three configs gave what step 2 says. `DataCache.tla` was
-brought to the code on 2026-11-12: a purge writes a new generation whether
-or not the store shows one (since `0bf0833`), and `cacheSet` given a value
-stores nothing once a tag's generation was made after its request or job
-began, so `DataCache.code.value.cfg` now holds; its three configs gave what
-step 2 says, and the value config also held at `Steps = 10`. `Flash.tla` was
-rewritten on 2026-11-13, when the cookie came to name the page its errors are
-for: it gained `OtherAt` and a `1.15` design, and its three configs gave what
-step 2 says.
+Each model was last confirmed to describe the code, every config giving
+what step 2 says, at the commit beside it. Run
+`git diff <commit> -- <its files above>` to see what changed since:
+
+- `SignInLimits.tla`: `0c5e7cd` (2026-11-04)
+- `HistoryClear.tla`: `c280e26` (2026-11-07)
+- `MagicLink.tla`: `b7bb76b` (2026-11-03), against better-auth 1.7.16
+- `DataCache.tla`: `034e842` (2026-11-13)
+- `Flash.tla`: `f3e55c1` (2026-11-13)
+
+Each commit's message and its change to this file say what was confirmed.
 
 ## Run the check
 
@@ -89,7 +73,7 @@ step 2 says.
    A `1.6` config whose rule stops breaking means the model lost the ability
    to fail: find out why before trusting a pass.
 3. Run the replay tests, which drive each bug path through the real app:
-   `bun test tests/effect/sign-in-limits.test.ts tests/security/history.test.ts tests/render-options.test.ts tests/cache.test.ts tests/better-auth/seam.test.ts`.
+   `bun test tests/effect/sign-in-limits.test.ts tests/security/history.test.ts tests/render-options.test.ts tests/cache.test.ts tests/better-auth/seam.test.ts tests/state-machines/browser-session.test.ts`.
 
 ## When the change touches a model
 
@@ -111,9 +95,9 @@ policy, changes the rule only with the evidence for it, in the change's
 docs and CHANGELOG entry: write the rule's old and new wording in the
 commit, and update `docs/state-machines.md`.
 
-Once the models describe the code at a new commit and every config gives
-what step 2 says, move the commit in "Does the change touch a model?" to
-it, in the same change. For drift across many commits that skipped this
+Once a model describes the code at a new commit and every config gives
+what step 2 says, set that model's commit in "Does the change touch a
+model?" to it, in the same change. For drift across many commits that skipped this
 check, use pstack's `/maintain-formal-verification-skill`.
 
 ## What the check does not cover

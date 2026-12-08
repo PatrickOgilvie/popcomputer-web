@@ -8,8 +8,7 @@ TypeScript example here and in `docs/` type-checks against the package.
 To use this file, point the application's own `AGENTS.md` or `CLAUDE.md` at
 `node_modules/@popcomputer/web/AGENTS.md`. Replace a `CLAUDE.md` written for
 another setup, such as the one `bun init` writes for `Bun.serve` and
-`bun:sqlite`: its instructions contradict these. Keep one that already points
-here, as the demo's does.
+`bun:sqlite`: its instructions contradict these.
 
 ## Rules
 
@@ -20,7 +19,7 @@ here, as the demo's does.
    `declare module '@popcomputer/web' { interface Register { web: typeof web } }`;
    every other type derives from it. Never declare a type the config already
    declares. Declare the Worker's vars and secrets once, in `src/env.ts`,
-   with `defineEnv` from `@popcomputer/web/env`: `secret(schema, {
+   with `defineEnv`: `secret(schema, {
    generate: randomSecret })` for a secret the app can make itself,
    `secret(schema)` for one someone sets, `variable(schema)` for a var, `{
    optional: true }` for one the Worker runs without. Type the bindings as
@@ -38,9 +37,8 @@ here, as the demo's does.
    and pass it as `setupWeb`'s `paths`, so `routes`, `redirect`, `back` and
    `href` accept only declared paths. Build every URL from it:
    `redirect(paths.project, { project: id })` in actions,
-   `href(paths.project, { project: id })` from `@popcomputer/web/paths` in
-   React. Registrations chain. `routes` accepts only actions whose services
-   the setup provides.
+   `href(paths.project, { project: id })` in React. Registrations chain.
+   `routes` accepts only actions whose services the setup provides.
 3. **Declare every page's props as an Effect Schema** in `src/pages.ts` and
    pass the object as `setupWeb`'s `pages`. Take a table's columns from the
    table: `tableSchema(schema.projects).mapFields(Struct.pick(['id',
@@ -48,8 +46,8 @@ here, as the demo's does.
    as `auth.session: betterAuthSession(tableSchema(schema.user))` (with
    `tableSchema(schema.session)` second when a plugin adds session fields),
    with Better Auth's `additionalFields: betterAuthFields(schema.user, { role: {
-   input: false } })`. Type each React page as `WebPage<'Projects/Show'>`
-   from `@popcomputer/web/react`; its props, the shared `auth.user` and
+   input: false } })`. Type each React page as `WebPage<'Projects/Show'>`;
+   its props, the shared `auth.user` and
    `errors` follow. Type a form's fields as `FormInput<typeof Schema>`, from
    the schema its action validates. Declare props shared with every
    page in `shared`, computed when a page renders by
@@ -76,8 +74,9 @@ here, as the demo's does.
    when `yield* prefersJson` says it is one, since a JSON client gets every
    failure in the JSON envelope. A handler that ends differently per branch
    branches inside `Effect.gen`,
-   whose branches TypeScript combines. Do not `throw` in an action. An
-   endpoint's action (rule 13) returns its success value instead.
+   whose branches TypeScript combines. Do not `throw` in an action: a throw
+   is a defect, a 500 that no type shows. An endpoint's action (rule 13)
+   returns its success value instead.
 5. **Declare an action's input as its first argument,
    `action(form(Schema), (input) => Effect.gen(...))`,** or, in an
    endpoint's action, in its contract (rule 13): the handler receives it
@@ -135,15 +134,15 @@ here, as the demo's does.
    is a `guard(...)` provided to it, `routes.provide(guard(effect))`; a
    membership guard finds the visitor's membership,
    `guard(CurrentMember, effect)`, and each action states the role or
-   permission it needs, `yield* can('members.role')`, as `docs/guards.md`
-   shows. Guard a group of routes from signed-out visitors with
-   `routes.provide(RequireAuthLayer)`, which sends a signed-out visitor to
+   permission it needs with the application's own `can`,
+   `yield* can('members.role')`, as `docs/guards.md` shows. Guard a group
+   of routes from signed-out visitors with `routes.provide(RequireAuthLayer)`, which sends a signed-out visitor to
    `auth.signInPath`, or `routes.provide(RequireGuestLayer)`, which sends a
    signed-in one to `auth.homePath`. Validate a sign-in's password with
    `currentPassword`, which never trims it, and a new one with `password(...)`.
    Sign users in and up with an action that validates its form and returns
-   `betterAuthRedirect('signInEmail', { body: input }, { redirectTo, errors })`
-   from `@popcomputer/web/auth`, which sends the call through Better Auth's
+   `betterAuthRedirect('signInEmail', { body: input }, { redirectTo, errors })`,
+   which sends the call through Better Auth's
    handler so the limits apply; call Better Auth for a result the action
    uses with `betterAuthCall(endpoint, { body })`. Never call `auth.api` from
    an action: it skips them. Both find the endpoint on Better Auth's
@@ -212,9 +211,9 @@ here, as the demo's does.
    (configuration, in-memory caches), `request` for anything that holds the
    request's bindings (D1, KV, Hyperdrive). Define them with
    `Context.Service` and `Layer`, and read vars and secrets with
-   `env.config.NAME` from `src/env.ts`, Effect `Config` decoded by each
-   one's schema, which reads the request's or the job's bindings
-   (`config.string('NAME')` reads a binding the declaration does not hold).
+   `env.config.NAME` (rule 1), which reads the request's or the job's
+   bindings, or `config.string('NAME')` for a binding the declaration does
+   not hold.
    A layer's type is inferred, even when it uses `dbQuery`, `config` or
    `bound`.
 10. **Run work that outlives the response with `background('name', effect)`.**
@@ -225,9 +224,10 @@ here, as the demo's does.
     the application's services, never through a hidden route. Declare each
     queue once, `queue('REMINDERS', MessageSchema)` in `src/queues.ts`, and
     send through it, `yield* reminders.send(message)`, never through the
-    binding; test them with `testQueue`, `testBatch` and `testEnv`. Declare
-    mail once with `defineMail` and `mail` in `src/mail.ts` (`yield*
-    emails.send.welcome(to, input)`, `emails.sender(c.env)` outside actions),
+    binding, since the declaration encodes each message by the schema its
+    consumer decodes; test them with `testQueue`, `testBatch` and
+    `testEnv`. Declare mail once with `defineMail` and `mail` in
+    `src/mail.ts` (`yield* emails.send.welcome(to, input)`, `emails.sender(c.env)` outside actions),
     AI tasks once with `defineAi` and `task` in `src/ai.ts` (`yield*
     ai.run.triage(input)`), pass `mail`, `ai`, and producer `queues` to
     `setupWeb` so `web.toJson()` exports them, mark sensitive form/payload
@@ -252,7 +252,7 @@ here, as the demo's does.
     token) caches its data this way, after authenticating, never its
     response.
 12. **Test through the app.** `app.request(path, init, testEnv(layer,
-    bindings))` from `@popcomputer/web/testing` runs the real route;
+    bindings))` runs the real route;
     `signedIn(row)` signs the request in (pass the seeded user row when the
     user table has columns of its own), `testBrowser(app, env)` carries a
     visitor's cookies across requests, and `readPage(res, 'Name')` reads
@@ -266,14 +266,14 @@ here, as the demo's does.
     that reaches another system with `Layer.succeed(Service, fake)` in the
     layer, wherever the application gives that service (`web.services` or
     `routes.provide`), stand in for an OAuth provider with `testOAuthProvider({ ... })`
-    and sign people in through it with `signIn(browser, path, person)`, and move time with `testClock()`, which works when rules read the
+    and sign people in through it with its `signIn(browser, path, person)`, and move time with `testClock()`, which works when rules read the
     time through Effect's `Clock` or `DateTime.now`; `time.settle(request)`
     runs a request whose retries wait on the clock. A new test must fail
     when the behaviour it covers is reverted: plant the bug first (undo the
     fix, or break the rule), watch the test fail, then restore the code. A
     test that passes either way checks nothing. Fuzz the application's
-    routes with `fuzzRequest({ paths, routes, params, people })` from
-    `@popcomputer/web/fuzz`, which makes each route's form from its
+    routes with `fuzzRequest({ paths, routes, params, people })`, which
+    makes each route's form from its
     action's `form(Schema)`, sending each request with `sendFuzzRequest`
     and checking its answer with `brokenPromises`, `leaks`,
     `strangerWrites` (given `ownership(routes, table)`) and
@@ -283,9 +283,8 @@ here, as the demo's does.
     rows, `db.select().from(table)`, since the rules see only the columns
     they are given, and give `fuzz` one request for each write as `examples`,
     since chance reaches a given write too rarely to count on, as
-    `docs/fuzz-writes.md` shows. Run thousands of cases when the owner asks
-    for them, not after each change; a failure the input does not
-    explain stops the run, so look at the machine before the route it names
+    `docs/fuzz-writes.md` shows. A long run stops at a failure the input
+    does not explain: look at the machine before the route it names
     (`docs/fuzz-runs.md`). Read who
     reaches each route with `routes.access()`. Send sequences of them to one
     database with `fuzzSession` and `startFuzzSession`, as
@@ -296,7 +295,7 @@ here, as the demo's does.
     `Arbitrary.array`, whose sequences hold two or three steps.
 13. **Declare every JSON endpoint once, as a contract,** in `src/endpoints.ts`:
     `endpoint.post(paths.apiProjects, { body, success, status: 201, errors:
-    { 409: SlugTaken } })` from `@popcomputer/web/endpoint`, with `query`,
+    { 409: SlugTaken } })`, with `query`,
     `body` and `headers` schemas for its input, `success` for its body and
     each failure a client tells apart as an `S.TaggedError` under its status.
     Declare a JSON number with Effect's schemas (`S.Int.check(S.isGreaterThan(0))`),
@@ -306,8 +305,7 @@ here, as the demo's does.
     Implement it with `action(endpoints.createProject, ({ auth, params, body }) =>
     Effect.gen(...))`, which receives the input decoded and returns the
     success value, and register it with `routes.endpoint(createProject)`,
-    which takes the method and path from the contract. Do not call
-    `validateRequest` or `json` in it. Test it with `call(endpoints.x, input,
+    which takes the method and path from the contract. Test it with `call(endpoints.x, input,
     { fetch: (request) => app.request(request, undefined, env) })`, and
     publish `openApi(endpoints, { title, version, security })`. Pages' forms stay ordinary actions.
 
@@ -374,77 +372,51 @@ has `errors.name` (a JSON request gets a `422`).
 
 ## Do not use
 
-- `c.req.json()`, `c.req.parseBody()` or `c.env` inside actions.
-- `DatabaseService` or raw `db` calls outside `dbQuery`, `dbMutation`,
-  `dbTransaction` and `dbBatch`.
-- `app.get(...)` or other routes on the Hono app; register on `routes`.
 - Names from the old `honertia` package (`setupHonertia`, `HonertiaService`,
   `c.var.honertia`, ...): `UPGRADING.md`'s table lists their
   replacements.
 
 ## Before finishing
 
-Run the application's type check (`tsc --noEmit`), the package's lint rules
-(`bunx oxlint`, with `oxlint.config.ts` exporting
-`defineConfig(webLint())` from `@popcomputer/web/lint`) and `bun test`. On
-TypeScript 7, the only one `@effect/tsgo` supports (on TypeScript 5 its
-patch fails every install), let
-the type check run the Effect language service, whose `floatingEffect` fails
-it on any Effect neither yielded nor assigned, where the lint rule sees only
-the framework's calls: `bun add -d @effect/tsgo`, `"plugins": [{ "name":
-"@effect/language-service" }]` in `tsconfig.json`'s `compilerOptions`, and
-`"prepare": "effect-tsgo patch"` in `package.json`, since `tsc` ignores the
-plugin until it is patched (`docs/lint-rules.md` has the details). Each
+Work is finished when the application's type check, the package's lint
+rules and the tests pass: `bunx tsc --noEmit`, `bunx oxlint` (with
+`oxlint.config.ts` exporting `defineConfig(webLint())`) and `bun test`.
+Where the fence is set up, `bunx popweb-fence gate`, the commit gate's own
+command, runs those three and `popweb-fence debt --check` in parallel. Each
 lint message names the API to use instead; fix the code rather than
 disabling the rule, and when a line breaks one on purpose, say why in the
 disable comment.
 
-Run `bunx popweb-mutate`, on TypeScript 7 too, and the long fuzz run (`FUZZ_RUNS=5000`)
-only when the owner asks for them, not before every finish: each takes
-minutes. `popweb-mutate` plants small bugs in the `src/` lines a change
-touches, a flipped comparison or an Effect that swallows one of its own
-errors, and lists each one no test catches, so each needs the test rule 12
-asks for (`docs/mutation.md`).
+On TypeScript 7 the type check also runs the Effect language service, whose
+`floatingEffect` fails it on any Effect neither yielded nor assigned, where
+the lint rule sees only the framework's calls. It needs `@effect/tsgo`, the
+plugin in `tsconfig.json` and `"prepare": "effect-tsgo patch"`, since `tsc`
+ignores the plugin until it is patched; on TypeScript 5 that patch fails
+every install. `docs/lint-rules.md` sets it up.
 
-A type error
-at `routes.get(...)` names the problem: `missingServices` lists services the
-setup does not provide (configure them in `setupWeb`, or `routes.provide(layer)`),
-`unhandledErrors` lists failures that are not the package's errors (answer
-them with `Effect.catchTag`, or pipe a call whose failure the action cannot
-answer through `Effect.orDie`; `"noErrorTruncation": true` in `tsconfig.json`
-shows every one), and
-`missingRouteModels` lists models the action or a provided guard reads with
-`bound()` that the route's path does not bind. A type error at
-`render(...)` means the page or its props differ from `src/pages.ts`.
-`Argument of type 'string' is not assignable to parameter of type 'readonly
-[never, ...never[]]'` at an `Effect.catchTag` means the Effect no longer fails
-with that tag: remove the handler. The same error, or `... | { readonly _tag:
-unknown }` is not assignable, at a `catchTag` written apart from an Effect,
-as a reusable helper, means TypeScript cannot see the errors it handles:
-write it inside `.pipe(...)`, or use `Effect.mapError` with an `instanceof`
-check (`Effect.catchIf((error) => error instanceof X, ...)` when the error
-type is a type parameter). `not assignable to type '{ EntitlementRequired: never; }'` at an
-`Effect.catchTags` means the same of that tag: remove its handler. A registration, `routes.run` or an
-`action(...)` reporting an `Effect<..., unknown, unknown>`, or
-`missingServices: "unnamed service"`, means an earlier type error in the
-action made its types unknown: fix that one first.
-`'web' implicitly has type 'any'` (TS7022) means a value in `setupWeb`'s
-configuration has a type that reads the registration, such as one using
-`dbQuery`: give services to `web.services(...)`, after the registration, as
-rule 9 shows.
-Many errors naming `DatabaseNotConfigured`, or `(c) => never` at `database`,
-while `setupWeb` has a database factory, mean one value in its configuration
-has a type error, such as a page schema using a deleted import: TypeScript
-then infers none of the configuration's types. Fix the first error inside the
-`setupWeb` call.
+Run `bunx popweb-mutate` (it needs TypeScript 7) and the long fuzz run
+(`FUZZ_RUNS=5000`) only when the owner asks for them, not before every
+finish: each takes minutes. `popweb-mutate` plants small bugs in the `src/`
+lines a change touches, a flipped comparison or an Effect that swallows one
+of its own errors, and lists each one no test catches, so each needs the
+test rule 12 asks for (`docs/mutation.md`).
+
+A type error names the problem, and `docs/type-errors.md` says what each
+one means (`missingServices`, `unhandledErrors`, `missingRouteModels`, a
+`catchTag` that no longer matches) and what to do. Fix the first error in a
+file before reading the rest: one error inside an action or `setupWeb`'s
+configuration makes TypeScript give up on the types the later errors are
+about. `'web' implicitly has type 'any'` (TS7022) means a value in
+`setupWeb`'s configuration has a type that reads the registration, such as
+one using `dbQuery`: give services to `web.services(...)`, after the
+registration, as rule 9 shows.
 
 ## The fence
 
 The rules that matter most are also checks, which `docs/agent-fence.md`
-sets up: the commit gate runs the type check, the lint rules, the tests and
-`popweb-fence debt --check` before every commit, and the agent's command
-hook refuses a command that skips the gate and asks the owner before one
-that needs them. When an enforced check and a paragraph disagree, the check
+sets up: the commit gate runs the checks "Before finishing" names before
+every commit, and the agent's command hook refuses a command that skips the
+gate and asks the owner before one that needs them. When an enforced check and a paragraph disagree, the check
 wins: follow it, and fix the paragraph. When a check fails, fix what it
 reports; never skip the gate (`git commit --no-verify`, `-n`, `HUSKY=0`, a
 changed `core.hooksPath`) or loosen a check to get a green result. The debt
