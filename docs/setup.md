@@ -91,6 +91,7 @@ export const web = setupWeb(new Hono<Env>(), {
   shared: S.Struct({ unreadCount: S.Number }),
   flash: S.Struct({ success: S.String }),
   errors: { component: 'Error' },
+  // With `outbound: { hosts: ['api.example.com'] }` for unauthenticated fetches.
   env,
 })
 
@@ -119,7 +120,7 @@ application reads its types from:
 | `pages` | `render`, `jsonOrRender`, `WebPage`, `readPage` |
 | `paths` | the paths `routes.get(...)` and the other registrations accept |
 | `shared`, `flash` | `shareProps(effect)`, `share(key, value)`, `flash(key, value)`, `SharedProps`, `FlashData` |
-| `mail`, `ai`, `queues` | [`web.toJson()`](application-json.md) lists each declared email kind, AI task and queue |
+| `mail`, `ai`, `queues`, `outbound` | [`web.toJson()`](application-json.md) lists each declared email kind, AI task, queue, and allowed `outbound.hosts` |
 
 Each value reaches the browser encoded through its schema, so a field the
 schema does not name, such as the user's email, never leaves the server.
@@ -165,8 +166,7 @@ On Cloudflare D1, `createDb` takes the binding instead,
 Drizzle's `DrizzleD1Database<typeof schema>`: either way `dbTransaction` is a
 type error on D1, which has no interactive transactions.
 
-Database-backed auth receives the database as an explicit dependency. The
-alternatives below need no placeholders or explicit generics:
+Database-backed auth takes `db` explicitly; alternatives need no generics:
 
 ```ts
 const version = createVersion(manifest)

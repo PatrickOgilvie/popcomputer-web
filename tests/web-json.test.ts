@@ -379,5 +379,64 @@ describe('web.toJson()', () => {
       auth: true,
       status: 200,
     })
+    expect(manifest.outbound).toBeUndefined()
+  })
+
+  test('emits host-bound secret metadata and normalized outbound.hosts when declared', () => {
+    const hostEnv = defineEnv({
+      STRIPE_KEY: secret(S.String.check(S.isStartingWith('sk_')), {
+        optional: true,
+        hosts: ['API.Stripe.COM', 'api.stripe.com'],
+        description: 'Stripe secret key',
+        allowQueryParam: false,
+        allowBody: true,
+      }),
+      PLAIN_SECRET: secret(),
+      APP_URL: variable(S.String, { description: 'Public app URL' }),
+    })
+
+    const app = new Hono<{ Bindings: EnvBindings<typeof hostEnv> }>()
+    const web = setupWeb(app, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+      env: hostEnv,
+      outbound: {
+        hosts: ['API.GitHub.COM', '*.Example.COM', 'api.github.com'],
+      },
+    })
+
+    const manifest = web.toJson()
+
+    expect(manifest.env).toEqual([
+      {
+        name: 'STRIPE_KEY',
+        kind: 'secret',
+        optional: true,
+        generated: false,
+        schema: expect.objectContaining({ type: 'string' }),
+        description: 'Stripe secret key',
+        hosts: ['api.stripe.com'],
+        allowQueryParam: false,
+        allowBody: true,
+      },
+      {
+        name: 'PLAIN_SECRET',
+        kind: 'secret',
+        optional: false,
+        generated: false,
+        schema: expect.objectContaining({ type: 'string' }),
+      },
+      {
+        name: 'APP_URL',
+        kind: 'variable',
+        optional: false,
+        generated: false,
+        schema: expect.objectContaining({ type: 'string' }),
+        description: 'Public app URL',
+      },
+    ])
+    expect(manifest.outbound).toEqual({
+      hosts: ['api.github.com', '*.example.com'],
+    })
   })
 })

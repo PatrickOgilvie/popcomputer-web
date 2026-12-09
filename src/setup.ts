@@ -22,7 +22,8 @@ import type {
 } from './effect/services.js'
 import type { DefaultPublicUserOf } from './effect/auth.js'
 import type { WebDeclaration, WebTypes } from './effect/register.js'
-import { checkEnv, EnvInvalid, type EnvDeclaration } from './env.js'
+import { checkEnv, EnvInvalid, validateEnvHosts, type EnvDeclaration } from './env.js'
+import { POPCOMPUTER_OBSERVER_BINDING } from './effect/observer.js'
 import { useSetup, webSetup } from './web-setup.js'
 import {
   EffectRouteBuilder,
@@ -188,6 +189,14 @@ interface WebSetupOptions<E extends Env> extends WebConfig {
    * `routes.scheduled`, `routes.queue` and `routes.run` reject with it.
    */
   env?: EnvDeclaration
+
+  /**
+   * Outbound hosts this application may call via `fetch()` without a
+   * host-bound secret (e.g. unauthenticated public APIs or webhooks).
+   */
+  outbound?: {
+    readonly hosts?: ReadonlyArray<string>
+  }
 }
 
 /** The application's own services, which `web.services(...)` adds to every route. */
@@ -449,6 +458,7 @@ export function setupWeb<
 > {
   assertUnsetApp(app)
   assertSetupConfig(config)
+  if (config.outbound?.hosts !== undefined) validateEnvHosts(config.outbound.hosts)
   if (config.auth?.signInLimits !== undefined) assertSignInLimitsConfig(config.auth.signInLimits)
   if (config.bindings !== undefined) {
     const users = usersTableOf(config.auth?.session, config.schema)
@@ -495,6 +505,12 @@ interface EnvChecks {
   readonly logged: Set<string>
 }
 
+function hasHostObserver(values: object): boolean {
+  const value: unknown = Object.getOwnPropertyDescriptor(values, POPCOMPUTER_OBSERVER_BINDING)?.value
+
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
 /**
  * The failure for bindings the env declaration refuses, checked once per
  * bindings object. Each different failure is logged once, naming the vars
@@ -506,7 +522,7 @@ function checkBindings(env: EnvDeclaration, bindings: unknown, { checked, logged
 
   if (known !== undefined) return known ?? undefined
 
-  const problems = checkEnv(env, values)
+  const problems = checkEnv(env, values, { acceptProxyHandles: hasHostObserver(values) })
   const result = problems.length === 0 ? null : EnvInvalid.of(problems)
 
   checked.set(values, result)

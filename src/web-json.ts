@@ -14,7 +14,7 @@ import type { PageSchemas } from './effect/pages.js'
 import { accessOf, type AccessAnswer, type RouteMetadataJson, type RouteRegistry, type RouteRow } from './effect/route-registry.js'
 import { sensitiveFieldNamesOf } from './effect/schema.js'
 import type { EndpointSpec } from './endpoint.js'
-import type { EnvDeclaration } from './env.js'
+import { validateEnvHosts, type EnvDeclaration } from './env.js'
 import { documentOf, inputDocument, type JsonObject, schemaTag, standalone } from './json-schema.js'
 import { FRAMEWORK_VERSION } from './version.js'
 
@@ -31,6 +31,14 @@ export interface WebEnvJson {
   readonly generated: boolean
   /** What its value must be, as the string the Worker receives. */
   readonly schema: JsonSchema
+  /** Human-readable description of what this var or secret is for. */
+  readonly description?: string
+  /** Hostnames this secret may be sent to through the outbound proxy. */
+  readonly hosts?: ReadonlyArray<string>
+  /** Whether the outbound proxy may substitute this secret inside URL query parameters. */
+  readonly allowQueryParam?: boolean
+  /** Whether the outbound proxy may substitute this secret inside request bodies. */
+  readonly allowBody?: boolean
 }
 
 /** One kind of email the application sends: its name, and what it takes, as JSON. */
@@ -226,6 +234,10 @@ export interface WebJson {
   readonly schedules?: ReadonlyArray<WebScheduleJson>
   /** Authentication metadata from `setupWeb`'s `auth`. */
   readonly auth?: WebAuthJson
+  /** Outbound hosts the Worker may fetch without a host-bound secret. */
+  readonly outbound?: {
+    readonly hosts: ReadonlyArray<string>
+  }
   /** Registered workflow state machines. */
   readonly workflows?: ReadonlyArray<WebWorkflowJson>
   /** Every registered route, in the order registered. */
@@ -276,6 +288,9 @@ interface Declared {
   readonly bindings?: Readonly<Record<string, unknown>>
   readonly auth?: DeclaredAuth
   readonly queues?: ReadonlyArray<DeclaredQueue>
+  readonly outbound?: {
+    readonly hosts?: ReadonlyArray<string>
+  }
 }
 
 /** A schema's values as they leave the server. */
@@ -793,7 +808,8 @@ function workflowsOf(registry: RouteRegistry): ReadonlyArray<WebWorkflowJson> {
 /** The application as JSON: its declarations, and its route table as it stands. */
 export function webJsonOf(declared: Declared, registry: RouteRegistry): WebJson {
   const rows = registry.all()
-  const { env, paths, pages, shared, flash, mail, ai, schema, bindings, auth, queues: declaredQueues } = declared
+  const { env, paths, pages, shared, flash, mail, ai, schema, bindings, auth, queues: declaredQueues, outbound } = declared
+  const outboundHosts = outbound?.hosts !== undefined ? validateEnvHosts(outbound.hosts) : undefined
   const tables = tablesOf(schema, bindings, auth)
   const queues = queuesOf(registry, declaredQueues)
   const schedules: ReadonlyArray<WebScheduleJson> = registry.schedules().map((entry) => ({
@@ -807,12 +823,16 @@ export function webJsonOf(declared: Declared, registry: RouteRegistry): WebJson 
     format: 1,
     framework: FRAMEWORK_VERSION,
     ...(env !== undefined && {
-      env: Object.entries(env.entries).map(([name, entry]) => ({
+      env: Object.entries(env.entries).map(([name, entry]): WebEnvJson => ({
         name,
         kind: entry.kind,
         optional: entry.optional,
         generated: entry.kind === 'secret' && entry.generate !== undefined,
         schema: sent(entry.schema),
+        ...(entry.description !== undefined && { description: entry.description }),
+        ...(entry.kind === 'secret' && entry.hosts !== undefined && { hosts: [...entry.hosts] }),
+        ...(entry.kind === 'secret' && entry.allowQueryParam !== undefined && { allowQueryParam: entry.allowQueryParam }),
+        ...(entry.kind === 'secret' && entry.allowBody !== undefined && { allowBody: entry.allowBody }),
       })),
     }),
     ...(paths !== undefined && { paths: { ...paths } }),
@@ -868,6 +888,7 @@ export function webJsonOf(declared: Declared, registry: RouteRegistry): WebJson 
         ...(usersTable !== undefined && { usersTable }),
       },
     }),
+    ...(outboundHosts !== undefined && { outbound: { hosts: outboundHosts } }),
     ...(workflows.length > 0 && { workflows }),
     // toJson's rows are the registry's, in its order.
     routes: registry.toJson().flatMap((json, index) => {

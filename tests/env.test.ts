@@ -13,8 +13,8 @@ import { Hono } from 'hono'
 import { setupWeb } from '../src/setup.js'
 import { action } from '../src/effect/action.js'
 import { json } from '../src/effect/responses.js'
-import { checkEnv, defineEnv, describeEnvProblem, EnvInvalid, randomSecret, secret, variable, type EnvBindings } from '../src/env.js'
-import { testBatch, testEnv } from '../src/testing.js'
+import { checkEnv, defineEnv, describeEnvProblem, EnvInvalid, normalizeEnvHost, PROXY_HANDLE_PATTERN, randomSecret, secret, validateEnvHosts, variable, type EnvBindings } from '../src/env.js'
+import { testBatch, testEnv, testObserver } from '../src/testing.js'
 
 const env = defineEnv({
   AUTH_SECRET: secret(S.String.check(S.isMinLength(32)), { generate: randomSecret }),
@@ -302,6 +302,251 @@ describe('env.config', () => {
     expect(res.status).toBe(500)
     expect(body).toContain('MAIL_KEY')
     expect(body).not.toContain(value)
+  })
+})
+
+describe('host binding & proxy handles', () => {
+  const validHandle = 'sk_test_popref_v1_abcdefghijklmnopqrstuvwxyz1234'
+  const bareHandle = 'popref_v1_abcdefghijklmnopqrstuvwxyz1234'
+
+  test('normalizeEnvHost accepts valid exact and single-label wildcard hosts', () => {
+    expect(normalizeEnvHost('api.stripe.com')).toBe('api.stripe.com')
+    expect(normalizeEnvHost('  API.Stripe.COM  ')).toBe('api.stripe.com')
+    expect(normalizeEnvHost('*.stripe.com')).toBe('*.stripe.com')
+    expect(normalizeEnvHost('*.API.GitHub.com')).toBe('*.api.github.com')
+    expect(normalizeEnvHost('sub.domain.co.uk')).toBe('sub.domain.co.uk')
+  })
+
+  test('normalizeEnvHost rejects schemes, ports, paths, IP literals, wildcards, and reserved hosts', () => {
+    const invalid = [
+      '',
+      '   ',
+      'https://api.stripe.com',
+      'http://api.stripe.com',
+      '*://api.stripe.com',
+      'api.stripe.com:443',
+      'api.stripe.com/v1',
+      'api.stripe.com?foo=bar',
+      'api.stripe.com#frag',
+      'user@api.stripe.com',
+      'api.stripe.com.',
+      '.api.stripe.com',
+      'api..stripe.com',
+      'api stripe.com',
+      'api\n.stripe.com',
+      '-bad.example.com',
+      'bad-.example.com',
+      '127.0.0.1',
+      '169.254.169.254',
+      '[::1]',
+      '::1',
+      '*.0.0.1',
+      '*',
+      '*.*.example.com',
+      'api.*.example.com',
+      'foo*.example.com',
+      '*.com',
+      'singlelabel',
+      'localhost',
+      '*.localhost',
+      'sub.localhost',
+      '*.local',
+      'printer.local',
+      '*.internal',
+      'metadata.google.internal',
+      'popcomputer.com',
+      '*.popcomputer.com',
+      'api.popcomputer.com',
+      'popcomputer.app',
+      '*.popcomputer.app',
+      'tenant.popcomputer.app',
+      '*.workers.dev',
+      'my-app.workers.dev',
+    ]
+
+    for (const host of invalid) {
+      expect(() => normalizeEnvHost(host)).toThrow(TypeError)
+    }
+  })
+
+  test('validateEnvHosts normalizes, deduplicates, and freezes host lists', () => {
+    const hosts = validateEnvHosts(['  API.Stripe.COM ', 'api.stripe.com', '*.stripe.com'])
+
+    expect(hosts).toEqual(['api.stripe.com', '*.stripe.com'])
+    expect(Object.isFrozen(hosts)).toBe(true)
+    expect(validateEnvHosts([])).toEqual([])
+  })
+
+  test('secret, variable, defineEnv, and setupWeb store metadata and reject invalid hosts at definition time', () => {
+    const declared = defineEnv({
+      STRIPE_KEY: secret(S.String.check(S.isStartingWith('sk_')), {
+        optional: true,
+        hosts: ['API.Stripe.COM', 'api.stripe.com'],
+        description: 'Stripe secret key',
+        allowQueryParam: false,
+        allowBody: true,
+      }),
+      APP_URL: variable(S.String, { description: 'Application origin' }),
+    })
+
+    expect(declared.entries.STRIPE_KEY).toMatchObject({
+      kind: 'secret',
+      optional: true,
+      hosts: ['api.stripe.com'],
+      description: 'Stripe secret key',
+      allowQueryParam: false,
+      allowBody: true,
+    })
+    expect(declared.entries.APP_URL).toMatchObject({
+      kind: 'variable',
+      optional: false,
+      description: 'Application origin',
+    })
+
+    expect(() => secret(S.String, { hosts: ['*'] })).toThrow(TypeError)
+    expect(() => secret(S.String, { hosts: ['localhost'] })).toThrow(TypeError)
+    expect(() =>
+      defineEnv({
+        BAD: { kind: 'secret', schema: S.String, optional: false, generate: undefined, hosts: ['127.0.0.1'] },
+      })
+    ).toThrow(TypeError)
+    expect(() =>
+      setupWeb(new Hono(), {
+        version: '1',
+        render: (page) => JSON.stringify(page),
+        outbound: { hosts: ['metadata.google.internal'] },
+      })
+    ).toThrow(TypeError)
+  })
+
+  test('PROXY_HANDLE_PATTERN matches prefix-preserving and bare v1 handles only', () => {
+    expect(PROXY_HANDLE_PATTERN.test(validHandle)).toBe(true)
+    expect(PROXY_HANDLE_PATTERN.test(bareHandle)).toBe(true)
+    expect(PROXY_HANDLE_PATTERN.test('whsec_popref_v1_0123456789abcdef01234567')).toBe(true)
+    expect(PROXY_HANDLE_PATTERN.test('popref_v1_too_short')).toBe(false)
+    expect(PROXY_HANDLE_PATTERN.test('popref_v2_abcdefghijklmnopqrstuvwxyz1234')).toBe(false)
+    expect(PROXY_HANDLE_PATTERN.test('sk_test_012345678901234567890123456789')).toBe(false)
+  })
+
+  const hostedEnv = defineEnv({
+    STRICT_HOST_KEY: secret(S.String.check(S.isMinLength(64)), { hosts: ['api.stripe.com'] }),
+    OPT_HOST_KEY: secret(S.String.check(S.isStartingWith('whsec_')), { optional: true, hosts: ['api.stripe.com'] }),
+    UNBOUND_KEY: secret(S.String.check(S.isMinLength(64))),
+    PLAIN_VAR: variable(S.String.check(S.isStartingWith('https://'))),
+  })
+
+  test('checkEnv rejects proxy handles by default and accepts them only when acceptProxyHandles is true for host-bound secrets', () => {
+    const base = {
+      STRICT_HOST_KEY: validHandle,
+      OPT_HOST_KEY: bareHandle,
+      UNBOUND_KEY: 'u'.repeat(64),
+      PLAIN_VAR: 'https://example.com',
+    }
+
+    // Strict by default (even if POPCOMPUTER_OBSERVER is attached to the object).
+    const defaultProblems = checkEnv(hostedEnv, { ...base, POPCOMPUTER_OBSERVER: testObserver() })
+    expect(defaultProblems.map((p) => ({ name: p.name, problem: p.problem }))).toEqual([
+      { name: 'STRICT_HOST_KEY', problem: 'invalid' },
+      { name: 'OPT_HOST_KEY', problem: 'invalid' },
+    ])
+
+    // Accepts handles only for host-bound secrets when acceptProxyHandles is true.
+    expect(checkEnv(hostedEnv, base, { acceptProxyHandles: true })).toEqual([])
+
+    // Unbound secrets and variables still require satisfying their own schemas.
+    const unboundAndVar = checkEnv(
+      hostedEnv,
+      { ...base, UNBOUND_KEY: validHandle, PLAIN_VAR: bareHandle },
+      { acceptProxyHandles: true }
+    )
+    expect(unboundAndVar.map((p) => p.name)).toEqual(['UNBOUND_KEY', 'PLAIN_VAR'])
+  })
+
+  test('setupWeb and env.config accept proxy handles only when POPCOMPUTER_OBSERVER is present', async () => {
+    const Read = S.Struct({
+      strictKey: S.String,
+      optKey: S.NullOr(S.String),
+    })
+
+    function createHostedApp(checked: boolean) {
+      const app = new Hono<{ Bindings: EnvBindings<typeof hostedEnv> }>()
+      const { routes } = setupWeb(app, {
+        version: '1',
+        render: (page) => JSON.stringify(page),
+        ...(checked ? { env: hostedEnv } : {}),
+      })
+
+      routes.get(
+        '/read',
+        action(
+          Effect.gen(function* () {
+            const strictKey = Redacted.value(yield* hostedEnv.config.STRICT_HOST_KEY)
+            const optKey = Option.map(yield* hostedEnv.config.OPT_HOST_KEY, Redacted.value)
+
+            return yield* json(Read, { strictKey, optKey: Option.getOrNull(optKey) })
+          })
+        )
+      )
+
+      return { app, routes }
+    }
+
+    const withHandles = {
+      STRICT_HOST_KEY: validHandle,
+      OPT_HOST_KEY: bareHandle,
+      UNBOUND_KEY: 'u'.repeat(64),
+      PLAIN_VAR: 'https://example.com',
+    }
+
+    // Without POPCOMPUTER_OBSERVER: checkBindings refuses the handle with 500 EnvInvalid.
+    const withoutObserver = await createHostedApp(true).app.request(
+      '/read',
+      { headers: { Accept: 'application/json' } },
+      testEnv(withHandles)
+    )
+    expect(withoutObserver.status).toBe(500)
+    expect(await withoutObserver.json()).toMatchObject({
+      code: 'WEB_CFG_306_ENV_INVALID',
+      message: expect.stringContaining('STRICT_HOST_KEY'),
+    })
+
+    // Without setupWeb env check, env.config also refuses the handle when POPCOMPUTER_OBSERVER is absent.
+    const uncheckedWithoutObserver = await createHostedApp(false).app.request(
+      '/read',
+      { headers: { Accept: 'application/json' } },
+      testEnv(withHandles)
+    )
+    expect(uncheckedWithoutObserver.status).toBe(500)
+    expect(await uncheckedWithoutObserver.text()).not.toContain(validHandle)
+
+    // With POPCOMPUTER_OBSERVER: both checkBindings and env.config accept the proxy handles.
+    const withObserver = await createHostedApp(true).app.request(
+      '/read',
+      { headers: { Accept: 'application/json' } },
+      testEnv({ ...withHandles, POPCOMPUTER_OBSERVER: testObserver() })
+    )
+    expect(withObserver.status).toBe(200)
+    expect(await withObserver.json()).toEqual({
+      strictKey: validHandle,
+      optKey: bareHandle,
+    })
+
+    // Optional host-bound secret omitted still yields Option.none() even with POPCOMPUTER_OBSERVER.
+    const optionalMissing = await createHostedApp(true).app.request(
+      '/read',
+      { headers: { Accept: 'application/json' } },
+      testEnv({
+        STRICT_HOST_KEY: validHandle,
+        UNBOUND_KEY: 'u'.repeat(64),
+        PLAIN_VAR: 'https://example.com',
+        POPCOMPUTER_OBSERVER: testObserver(),
+      })
+    )
+    expect(optionalMissing.status).toBe(200)
+    expect(await optionalMissing.json()).toEqual({
+      strictKey: validHandle,
+      optKey: null,
+    })
   })
 })
 

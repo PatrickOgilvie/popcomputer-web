@@ -443,29 +443,32 @@ export const namedScheduled = web.routes.scheduled({
   },
 })
 
-web.routes.scheduled({
+const badServiceSchedule = {
   badService: {
     cron: '0 5 * * *',
-    // @ts-expect-error Unprovided is not provided by setupWeb
     run: () => Effect.gen(function* () { return (yield* Unprovided).value }),
   },
-})
+}
+// @ts-expect-error Unprovided is not provided by setupWeb
+web.routes.scheduled(badServiceSchedule)
 
-web.routes.scheduled({
+const badRequestSchedule = {
   badRequest: {
     cron: '0 6 * * *',
-    // @ts-expect-error RequestService is a request-only service
     run: () => Effect.gen(function* () { yield* RequestService }),
   },
-})
+}
+// @ts-expect-error RequestService is a request-only service
+web.routes.scheduled(badRequestSchedule)
 
-web.routes.scheduled({
+const badModelSchedule = {
   badModel: {
     cron: '0 7 * * *',
-    // @ts-expect-error scheduled jobs have no route path models
     run: () => bound('project'),
   },
-})
+}
+// @ts-expect-error scheduled jobs have no route path models
+web.routes.scheduled(badModelSchedule)
 
 export const observerCheck: PopcomputerObserverBinding = testObserver()
 export const mailboxCheck = testMailbox()

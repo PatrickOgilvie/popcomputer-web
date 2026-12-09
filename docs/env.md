@@ -20,6 +20,11 @@ export const env = defineEnv({
   // Signs sessions: generated the first time, and replacing it signs everyone out.
   BETTER_AUTH_SECRET: secret(S.String.check(S.isMinLength(32)), { generate: randomSecret }),
   PAYMENT_WEBHOOK_SECRET: secret(S.String.check(S.isStartingWith('whsec_'))),
+  STRIPE_SECRET_KEY: secret(S.String.check(S.isStartingWith('sk_')), {
+    optional: true,
+    hosts: ['api.stripe.com'],
+    description: 'Stripe API key injected via the outbound proxy',
+  }),
   // The origin Better Auth's emailed links name, never the host a request reached.
   APP_URL: variable(S.String),
   TIME_ZONE: variable(S.String, { optional: true }),
@@ -48,6 +53,16 @@ export type Env = { Bindings: Bindings }
   then write one locally and upload one before the first deploy, as the
   demo's do. A secret without it must be set by hand, such as an API key
   another service issued.
+- `{ hosts }` restricts an outbound secret to exact DNS hostnames
+  (`'api.stripe.com'`) or single-label wildcards (`'*.stripe.com'`),
+  rejecting schemes, ports, paths, IP literals, single-label suffixes (`*.com`),
+  and local, internal or platform domains. Inside a hosted isolate with
+  `POPCOMPUTER_OBSERVER`, `setupWeb` and `env.config` accept a proxy handle
+  matching `PROXY_HANDLE_PATTERN` in place of plaintext; `checkEnv` outside
+  an isolate stays strict unless `{ acceptProxyHandles: true }` is passed.
+- `{ description }` documents a var or secret in `web.toJson()`;
+  `{ allowQueryParam: true }` and `{ allowBody: true }` opt a host-bound
+  secret into query-string or request-body substitution.
 
 The Worker receives every var and secret as a string, so each schema decodes
 from one: `S.Literals(['development', 'production'])`, a string with checks,

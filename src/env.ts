@@ -8,12 +8,105 @@
  * Worker, such as a deploy, read the same declaration.
  */
 
-import { Cause, Config, Effect, Exit, Option, Redacted, Result, Schema as S, SchemaIssue } from 'effect'
+import { Cause, Config, ConfigProvider, Effect, Exit, Option, Redacted, Result, Schema as S, SchemaIssue } from 'effect'
 import { createStructuredError, ErrorCodes } from './effect/error-catalog.js'
 import type { ErrorContext, StructuredError } from './effect/error-types.js'
 
 /** A schema for one var or secret: the Worker receives each as a string. */
 export type EnvSchema = S.Codec<unknown, string, never, never>
+
+/**
+ * Prefix-preserving proxy handle pattern injected into hosted isolates for
+ * host-bound secrets in place of plaintext credentials.
+ */
+export const PROXY_HANDLE_PATTERN = /^(?:[a-z]{2,8}_(?:test_|live_)?)?popref_v1_[A-Za-z0-9_-]{24,}$/
+
+const HOST_OBSERVER_BINDING = 'POPCOMPUTER_OBSERVER'
+
+const EXACT_HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/
+
+const FORBIDDEN_EXACT_HOSTS = new Set([
+  'localhost',
+  'local',
+  'internal',
+  'workers.dev',
+  'metadata.google.internal',
+  'popcomputer.com',
+  'popcomputer.app',
+])
+
+const FORBIDDEN_HOST_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.internal',
+  '.popcomputer.com',
+  '.popcomputer.app',
+  '.workers.dev',
+] as const
+
+/**
+ * Validate and normalize an allowed outbound host pattern (`'api.stripe.com'`
+ * or single-label wildcard `'*.stripe.com'`). Rejects schemes, ports, paths,
+ * IP literals, bare `*`, multi-label wildcards, single-label TLDs (`*.com`),
+ * local/internal domains, and Popcomputer/Workers platform domains.
+ */
+export function normalizeEnvHost(raw: string): string {
+  if (typeof raw !== 'string') {
+    throw new TypeError(`Invalid host pattern: expected a string, got ${typeof raw}.`)
+  }
+
+  const trimmed = raw.trim().toLowerCase()
+
+  if (trimmed === '') {
+    throw new TypeError('Invalid host pattern: host must be a non-empty string.')
+  }
+
+  const isWildcard = trimmed.startsWith('*.')
+  const domain = isWildcard ? trimmed.slice(2) : trimmed
+
+  if (trimmed.includes('*') && (!isWildcard || domain.includes('*'))) {
+    throw new TypeError(
+      `Invalid host pattern '${raw}': only a single leftmost wildcard label (e.g. *.example.com) is allowed.`
+    )
+  }
+
+  if (domain.length > 253 || !EXACT_HOST_RE.test(domain)) {
+    throw new TypeError(
+      `Invalid host pattern '${raw}': expected a valid DNS hostname with at least two labels (e.g. api.stripe.com or *.stripe.com).`
+    )
+  }
+
+  for (const label of domain.split('.')) {
+    if (label.length > 63) {
+      throw new TypeError(`Invalid host pattern '${raw}': DNS label '${label}' exceeds 63 characters.`)
+    }
+  }
+
+  if (FORBIDDEN_EXACT_HOSTS.has(domain) || FORBIDDEN_HOST_SUFFIXES.some((suffix) => domain.endsWith(suffix))) {
+    throw new TypeError(
+      `Invalid host pattern '${raw}': local, internal, and platform-reserved hosts are forbidden.`
+    )
+  }
+
+  return isWildcard ? `*.${domain}` : domain
+}
+
+/**
+ * Validate, normalize, deduplicate, and freeze an array of allowed host patterns.
+ */
+export function validateEnvHosts(hosts: ReadonlyArray<string>): readonly string[] {
+  if (!Array.isArray(hosts)) {
+    throw new TypeError('Invalid hosts list: expected an array of hostnames.')
+  }
+
+  const normalized = new Set<string>()
+
+  for (const host of hosts) {
+    normalized.add(normalizeEnvHost(host))
+  }
+
+  return Object.freeze([...normalized])
+}
 
 /** A secret: set with `wrangler secret put` and kept in `.dev.vars` locally, never in `wrangler.jsonc`. */
 export interface EnvSecret<Schema extends EnvSchema = EnvSchema, Optional extends boolean = boolean> {
@@ -22,6 +115,14 @@ export interface EnvSecret<Schema extends EnvSchema = EnvSchema, Optional extend
   readonly optional: Optional
   /** Makes a new value, for a secret nobody has to choose, such as a signing key. */
   readonly generate: (() => string) | undefined
+  /** Hostnames this secret may be sent to through the outbound proxy. */
+  readonly hosts?: ReadonlyArray<string>
+  /** Human-readable description of what this secret is used for. */
+  readonly description?: string
+  /** Whether the outbound proxy may substitute this secret inside URL query parameters. */
+  readonly allowQueryParam?: boolean
+  /** Whether the outbound proxy may substitute this secret inside request bodies. */
+  readonly allowBody?: boolean
 }
 
 /** A plain var: set in `wrangler.jsonc`'s `vars`, and committed with the code. */
@@ -29,6 +130,8 @@ export interface EnvVariable<Schema extends EnvSchema = EnvSchema, Optional exte
   readonly kind: 'variable'
   readonly schema: Schema
   readonly optional: Optional
+  /** Human-readable description of what this var is used for. */
+  readonly description?: string
 }
 
 /** One var or secret of the declaration. */
@@ -40,7 +143,7 @@ export interface EnvDeclaration<Entries extends Readonly<Record<string, EnvEntry
 }
 
 /** Options for {@link secret}. */
-export interface SecretOptions<Optional extends boolean> {
+export interface SecretOptions<Optional extends boolean = boolean> {
   /** The Worker runs without it. Leave it out for a secret the Worker needs. */
   readonly optional?: Optional
   /**
@@ -49,12 +152,27 @@ export interface SecretOptions<Optional extends boolean> {
    * one locally. A secret without it must be set by hand.
    */
   readonly generate?: () => string
+  /**
+   * Hostnames this secret may be sent to (exact DNS hostnames like
+   * `'api.stripe.com'` or single-label wildcards like `'*.stripe.com'`).
+   * Inside hosted Workers, host-bound secrets are injected as proxy handles
+   * (`PROXY_HANDLE_PATTERN`) rather than plaintext.
+   */
+  readonly hosts?: ReadonlyArray<string>
+  /** Human-readable description of what this secret is for. */
+  readonly description?: string
+  /** Allow the outbound proxy to substitute this secret's handle inside URL query parameters. */
+  readonly allowQueryParam?: boolean
+  /** Allow the outbound proxy to substitute this secret's handle inside request bodies. */
+  readonly allowBody?: boolean
 }
 
 /** Options for {@link variable}. */
-export interface VariableOptions<Optional extends boolean> {
+export interface VariableOptions<Optional extends boolean = boolean> {
   /** The Worker runs without it. Leave it out for a var the Worker needs. */
   readonly optional?: Optional
+  /** Human-readable description of what this var is for. */
+  readonly description?: string
 }
 
 /**
@@ -80,11 +198,17 @@ export function secret<Schema extends EnvSchema>(
   options: SecretOptions<true> & { readonly optional: true }
 ): EnvSecret<Schema, true>
 export function secret(schema?: EnvSchema, options: SecretOptions<boolean> = {}): EnvSecret {
+  const hosts = options.hosts !== undefined ? validateEnvHosts(options.hosts) : undefined
+
   return {
     kind: 'secret',
     schema: schema ?? S.NonEmptyString,
     optional: options.optional ?? false,
     generate: options.generate,
+    ...(hosts !== undefined && { hosts }),
+    ...(options.description !== undefined && { description: options.description }),
+    ...(options.allowQueryParam !== undefined && { allowQueryParam: options.allowQueryParam }),
+    ...(options.allowBody !== undefined && { allowBody: options.allowBody }),
   }
 }
 
@@ -108,7 +232,12 @@ export function variable<Schema extends EnvSchema>(
   options: VariableOptions<true> & { readonly optional: true }
 ): EnvVariable<Schema, true>
 export function variable(schema?: EnvSchema, options: VariableOptions<boolean> = {}): EnvVariable {
-  return { kind: 'variable', schema: schema ?? S.String, optional: options.optional ?? false }
+  return {
+    kind: 'variable',
+    schema: schema ?? S.String,
+    optional: options.optional ?? false,
+    ...(options.description !== undefined && { description: options.description }),
+  }
 }
 
 /** What one var or secret reads as: its schema's type, a secret's kept Redacted. */
@@ -132,17 +261,46 @@ function invalidSecret(name: string): Config.ConfigError {
   return new Config.ConfigError(new S.SchemaError(new SchemaIssue.Pointer([name], new SchemaIssue.InvalidValue({ message: 'Expected a value its schema accepts; a secret is not shown' }))))
 }
 
+const hasHostObserverConfig = Config.option(Config.schema(S.Struct({}), HOST_OBSERVER_BINDING)).pipe(
+  Config.map(Option.isSome),
+  Config.orElse(() => Config.succeed(false))
+)
+
 /**
  * One var or secret as an Effect `Config`: decoded by its schema, a secret
  * kept Redacted and refused without its value, an optional one read as an
  * Option. An empty value reads as missing, as Effect's provider reads one.
+ * Host-bound secrets accept proxy handles (`PROXY_HANDLE_PATTERN`) when the
+ * active ConfigProvider carries `POPCOMPUTER_OBSERVER`.
  */
 function entryConfig(name: string, entry: EnvEntry): Config.Config<unknown> {
-  const read: Config.Config<unknown> = entry.kind === 'secret'
-    ? Config.schema(S.String, name).pipe(Config.mapEffect((raw) =>
-        S.decodeUnknownEffect(entry.schema)(raw).pipe(Effect.map(Redacted.make), Effect.mapError(() => invalidSecret(name)))
-      ))
-    : Config.schema(entry.schema, name)
+  if (entry.kind === 'secret') {
+    const canUseProxyHandle = (entry.hosts?.length ?? 0) > 0
+    const rawConfig = Config.schema(S.String, name)
+    const read: Config.Config<unknown> = canUseProxyHandle
+      ? Config.all([rawConfig, hasHostObserverConfig]).pipe(
+          Config.mapEffect(([raw, hasObserver]) =>
+            hasObserver && PROXY_HANDLE_PATTERN.test(raw)
+              ? Effect.succeed(Redacted.make(raw))
+              : S.decodeUnknownEffect(entry.schema)(raw).pipe(
+                  Effect.map(Redacted.make),
+                  Effect.mapError(() => invalidSecret(name))
+                )
+          )
+        )
+      : rawConfig.pipe(
+          Config.mapEffect((raw) =>
+            S.decodeUnknownEffect(entry.schema)(raw).pipe(
+              Effect.map(Redacted.make),
+              Effect.mapError(() => invalidSecret(name))
+            )
+          )
+        )
+
+    return entry.optional ? Config.option(read) : read
+  }
+
+  const read: Config.Config<unknown> = Config.schema(entry.schema, name)
 
   return entry.optional ? Config.option(read) : read
 }
@@ -166,6 +324,12 @@ function entryConfig(name: string, entry: EnvEntry): Config.Config<unknown> {
  * const environment = yield* env.config.ENVIRONMENT
  */
 export function defineEnv<const Entries extends Readonly<Record<string, EnvEntry>>>(entries: Entries): DefinedEnv<Entries> {
+  for (const entry of Object.values(entries)) {
+    if (entry.kind === 'secret' && entry.hosts !== undefined) {
+      validateEnvHosts(entry.hosts)
+    }
+  }
+
   const config = Object.fromEntries(Object.entries(entries).map(([name, entry]) => [name, entryConfig(name, entry)]))
 
   // SAFETY: entryConfig builds each entry's Config from the schema, kind and optional EnvValue reads its type from.
@@ -214,6 +378,16 @@ function redact(message: string, value: string): string {
   return value.length >= 8 ? message.split(value).join('[redacted]') : message
 }
 
+/** Options for {@link checkEnv}. */
+export interface CheckEnvOptions {
+  /**
+   * Accept proxy handles matching {@link PROXY_HANDLE_PATTERN} for secrets
+   * that declare `hosts`. Defaults to `false`; only `setupWeb` inside a
+   * hosted Worker with `POPCOMPUTER_OBSERVER` enables this.
+   */
+  readonly acceptProxyHandles?: boolean
+}
+
 /**
  * Checks values, such as a Worker's bindings or a `.dev.vars` file, against
  * the declaration, and lists each var or secret that is missing or invalid.
@@ -223,14 +397,25 @@ function redact(message: string, value: string): string {
  * const problems = checkEnv(env, { ...wranglerVars, ...devVars })
  * for (const problem of problems) console.error(describeEnvProblem(problem))
  */
-export function checkEnv(env: EnvDeclaration, values: object): ReadonlyArray<EnvProblem> {
+export function checkEnv(env: EnvDeclaration, values: object, options: CheckEnvOptions = {}): ReadonlyArray<EnvProblem> {
   const problems: Array<EnvProblem> = []
+  const acceptProxyHandles = options.acceptProxyHandles === true
 
   for (const [name, entry] of Object.entries(env.entries)) {
     const value: unknown = Object.getOwnPropertyDescriptor(values, name)?.value
 
     if (value === undefined || (entry.kind === 'secret' && value === '')) {
       if (!entry.optional) problems.push({ name, kind: entry.kind, problem: 'missing' })
+      continue
+    }
+
+    if (
+      acceptProxyHandles &&
+      entry.kind === 'secret' &&
+      (entry.hosts?.length ?? 0) > 0 &&
+      typeof value === 'string' &&
+      PROXY_HANDLE_PATTERN.test(value)
+    ) {
       continue
     }
 
