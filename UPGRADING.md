@@ -44,7 +44,8 @@ resets, adds `empty(then)` for one-round-trip fuzz seeding, and ships
 `popweb-fence gate`, which [From 1.17 to 1.18](#from-117-to-118) lists, and
 1.19.0 adds host-bound secret and outbound host declarations (`secret({ hosts })`,
 `outbound: { hosts }`), `web.toJson()`, declared mail and AI tasks, persisted
-workflows, and named schedules, which [From 1.18 to 1.19](#from-118-to-119)
+workflows, and named schedules, and corrects the password sign-up
+`docs/auth.md` shows, which [From 1.18 to 1.19](#from-118-to-119)
 lists. So the path is one jump: make the 1.0.0 changes below,
 install 1.19.0, give each binding its option as [From 1.3 to 1.4](#from-13-to-14)
 shows, check the lists in [From 1.4 to 1.5](#from-14-to-15),
@@ -2133,7 +2134,24 @@ Install the newest 1.19 release:
 bun add @popcomputer/web@~1.19.0
 ```
 
-1.19.0 is additive and needs no change to existing applications. What you can now declare:
+1.19.0 is additive: the package's own code needs no change to existing
+applications. One change is in code an application copied from the
+documentation:
+
+- **Password sign-up copied from `docs/auth.md`.** The `createAuth` the
+  documentation showed let whoever registered someone else's address first
+  keep the account: the emailed link proved the address for whatever password
+  the account held, so an owner who followed it proved a stranger's password.
+  Installing 1.19.0 does not change an application's copy. Add
+  `src/proving-addresses.ts` from
+  [The hooks that prove an address](docs/address-hooks.md), give `createAuth`
+  its `password`, `onExistingUserSignUp` and `beforeEmailVerification`, and
+  replace the verify-email action and page with those in
+  [Proving an address](docs/proving-addresses.md), which post the sign-up's
+  password with the link's token. The CHANGELOG's Security entry for 1.19.0
+  lists each step.
+
+What you can now declare:
 
 - **Host-bound secrets and outbound hosts.** `secret(schema, options)` in
   `@popcomputer/web/env` accepts `{ hosts, description, allowQueryParam, allowBody }`,
@@ -2240,6 +2258,7 @@ bun add @popcomputer/web@~1.19.0
 
 - [ ] The peer dependencies are in range, and `@popcomputer/web` is `^1.19.0`.
 - [ ] Each item in [From 1.4 to 1.5](#from-14-to-15), [From 1.5 to 1.6](#from-15-to-16), [From 1.6 to 1.7](#from-16-to-17), [From 1.7 to 1.8](#from-17-to-18), [From 1.8 to 1.9](#from-18-to-19), [From 1.9 to 1.10](#from-19-to-110), [From 1.10 to 1.11](#from-110-to-111), [From 1.11 to 1.12](#from-111-to-112), [From 1.12 to 1.13](#from-112-to-113), [From 1.13 to 1.14](#from-113-to-114), [From 1.14 to 1.15](#from-114-to-115), [From 1.15 to 1.16](#from-115-to-116), [From 1.16 to 1.17](#from-116-to-117), [From 1.17 to 1.18](#from-117-to-118) and [From 1.18 to 1.19](#from-118-to-119) that applies to your application is done.
+- [ ] Password sign-up copied from `docs/auth.md` proves an address with its link and its sign-up's password, as [From 1.18 to 1.19](#from-118-to-119) says.
 - [ ] Each route binding says who may load its record: `bunx oxlint` reports no `require-binding-access`.
 - [ ] `bunx tsc --noEmit` passes.
 - [ ] `bunx oxlint` passes.

@@ -5,10 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.19.0] - 2026-12-10
+
+This release lets an application declare more of itself, and corrects the sign-up the documentation shows. An application can now declare the email it sends, the AI tasks it runs, its persisted workflows, its named schedules and the hosts each secret may be sent to, and `web.toJson()` exports all of it. The package's own code asks no application to change. An application with password sign-up has a change to make all the same: its `createAuth` is a copy of `docs/auth.md`'s, which let whoever registered someone else's address first keep the account, and Security below says what to change. `UPGRADING.md`'s "From 1.18 to 1.19" lists what to look at.
 
 ### Added
 
+- `secret(schema, { hosts })` in `@popcomputer/web/env` names the hosts a secret may be sent to, and `setupWeb`'s `outbound: { hosts }` the hosts the Worker may fetch without one. `validateEnvHosts` checks each: an exact DNS hostname (`'api.stripe.com'`) or a single-label wildcard (`'*.stripe.com'`), never a scheme, a port, a path, an IP literal, a single-label suffix (`*.com`), or a local, internal or platform domain. `secret` also takes `{ description, allowQueryParam, allowBody }` and `variable` takes `{ description }`, and `web.toJson()` exports each with `outbound.hosts`. Inside a hosted isolate that carries `POPCOMPUTER_OBSERVER`, `setupWeb` and `env.config` accept a proxy handle matching `PROXY_HANDLE_PATTERN` in place of a host-bound secret's plaintext; `checkEnv` outside an isolate stays strict unless it is given `{ acceptProxyHandles: true }`.
 - `web.toJson()` (`WebJson` format `1`) exporting declared `framework` version, `env`, `paths`, `pages`, `shared`, `flash`, `mail`, `ai`, Drizzle SQLite/Postgres `tables` (with `ownedBy` and Better Auth `role`), `queues`, named `schedules`, `auth`, reserved `workflows`, and `routes` (with `id`, `access`, JSON Schemas, `sensitiveFields`, and endpoint `contract`).
 - `defineMail`, `mail`, and `MAIL_KIND_HEADER` for declared outbound emails (`MailSendError` 503 boundary), plus `defineAi`, `task`, and `AiBinding` for declared AI tasks (`AiTaskError` 503 boundary).
 - `sensitive(schema)` in `@popcomputer/web/schema` (automatically applied to `password(...)` and `currentPassword`, and counting any `S.Redacted` or `S.RedactedFromValue` field), propagating across schema wrappers, records and rest signatures, and stripping sensitive fields before optional `POPCOMPUTER_OBSERVER` hooks (`formCommitted`, `mailSent`, `aiCompleted`, whose `output` is stripped by the task's `gives`).
