@@ -7,10 +7,11 @@
 
 import { describe, expect, test } from 'bun:test'
 import { Effect, Layer, Schema as S, SchemaTransformation } from 'effect'
-import { integer as pgInt, pgTable, primaryKey as pgPrimaryKey, text as pgText, unique as pgUnique } from 'drizzle-orm/pg-core'
+import { integer as pgInt, pgTable, primaryKey as pgPrimaryKey, text as pgText, unique as pgUnique, uuid as pgUuid } from 'drizzle-orm/pg-core'
 import { integer, primaryKey, sqliteTable, text, unique, uniqueIndex } from 'drizzle-orm/sqlite-core'
 import { Hono } from 'hono'
 import packageJson from '../package.json' with { type: 'json' }
+import { betterAuthHandler } from '../src/auth.js'
 import { setupWeb } from '../src/setup.js'
 import { betterAuthSession } from '../src/effect/auth.js'
 import { action, form } from '../src/effect/action.js'
@@ -20,7 +21,7 @@ import { defineMail, mail } from '../src/effect/mail.js'
 import { queue } from '../src/effect/queue.js'
 import { json, render } from '../src/effect/responses.js'
 import { RequireAuthLayer } from '../src/effect/auth.js'
-import { currentPassword, password, requiredString, sensitive } from '../src/effect/schema.js'
+import { currentPassword, password, requiredString, sensitive, uuid } from '../src/effect/schema.js'
 import { endpoint } from '../src/endpoint.js'
 import { defineEnv, randomSecret, secret, variable, type EnvBindings } from '../src/env.js'
 import { testEnv } from '../src/testing.js'
@@ -438,5 +439,172 @@ describe('web.toJson()', () => {
     expect(manifest.outbound).toEqual({
       hosts: ['api.github.com', '*.example.com'],
     })
+  })
+
+  test('normalizes WebAuthJson.sessionCookies from string or string[] and omits when empty', () => {
+    const appString = new Hono()
+    const webString = setupWeb(appString, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+      auth: {
+        sessionCookie: 'better-auth.session_token',
+      },
+    })
+    const manifestString = webString.toJson()
+    expect(manifestString.auth?.sessionCookies).toEqual(['better-auth.session_token'])
+
+    const appArray = new Hono()
+    const webArray = setupWeb(appArray, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+      auth: {
+        sessionCookie: ['  __Secure-app.session  ', 'better-auth.session_token', '__Secure-app.session', '', '   '],
+      },
+    })
+    const manifestArray = webArray.toJson()
+    expect(manifestArray.auth?.sessionCookies).toEqual(['__Secure-app.session', 'better-auth.session_token'])
+
+    const appEmpty = new Hono()
+    const webEmpty = setupWeb(appEmpty, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+      auth: {
+        sessionCookie: ['   ', ''],
+      },
+    })
+    const manifestEmpty = webEmpty.toJson()
+    expect(manifestEmpty.auth?.sessionCookies).toBeUndefined()
+    expect(Object.hasOwn(manifestEmpty.auth ?? {}, 'sessionCookies')).toBe(false)
+  })
+
+  test('emits WebRouteJson.paramFormats for PgUUID, integer columns, and explicit params with precedence over inferred types', () => {
+    const pgOrders = pgTable('orders', {
+      id: pgUuid('id').primaryKey(),
+      seq: pgInt('seq').notNull(),
+    })
+    const sqlitePosts = sqliteTable('posts', {
+      id: text('id').primaryKey(),
+      slug: text('slug').notNull(),
+    })
+    const sqliteCounters = sqliteTable('counters', {
+      id: integer('id').primaryKey(),
+    })
+    const paramSchema = {
+      pgOrders,
+      sqlitePosts,
+      sqliteCounters,
+    }
+
+    const app = new Hono()
+    const web = setupWeb(app, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+      schema: paramSchema,
+      bindings: {
+        order: routeBinding(pgOrders, { public: true }),
+        orderBySeq: routeBinding(pgOrders, { public: true }),
+        post: routeBinding(sqlitePosts, { public: true }),
+        counter: routeBinding(sqliteCounters, { public: true }),
+      },
+    })
+
+    web.routes
+      .get('/orders/{order}', action(json({ ok: true })), { name: 'orders.uuid' })
+      .get('/orders-seq/{orderBySeq:seq}', action(json({ ok: true })), { name: 'orders.pgInt' })
+      .get('/counters/{counter}', action(json({ ok: true })), { name: 'counters.sqliteInt' })
+      .get('/posts/{post}', action(json({ ok: true })), { name: 'posts.sqliteText' })
+      .get('/posts/by-slug/{post:slug}', action(json({ ok: true })), { name: 'posts.slug' })
+      .get('/static', action(json({ ok: true })), { name: 'static' })
+      // Explicit params schemas on unbound placeholders:
+      .get(
+        '/tokens/{token}/items/{num}',
+        action(json({ ok: true })),
+        {
+          name: 'unbound.explicit',
+          params: S.Struct({
+            token: uuid,
+            num: S.FiniteFromString.check(S.isInt()),
+          }),
+        }
+      )
+      // Explicit params schema overrides inferred column format:
+      .get(
+        '/posts-uuid/{post}',
+        action(json({ ok: true })),
+        { name: 'posts.overrideUuid', params: S.Struct({ post: uuid }) }
+      )
+      .get(
+        '/counters-uuid/{counter}',
+        action(json({ ok: true })),
+        { name: 'counters.overrideUuid', params: S.Struct({ counter: uuid }) }
+      )
+      .get(
+        '/orders-raw/{order}',
+        action(json({ ok: true })),
+        { name: 'orders.overridePlainString', params: S.Struct({ order: S.String }) }
+      )
+
+    const manifest = web.toJson()
+    const routeById = (id: string) => manifest.routes.find((r) => r.id === id)
+
+    expect(routeById('orders.uuid')?.paramFormats).toEqual({ order: 'uuid' })
+    expect(routeById('orders.pgInt')?.paramFormats).toEqual({ orderBySeq: 'int' })
+    expect(routeById('counters.sqliteInt')?.paramFormats).toEqual({ counter: 'int' })
+
+    expect(routeById('posts.sqliteText')?.paramFormats).toBeUndefined()
+    expect(Object.hasOwn(routeById('posts.sqliteText') ?? {}, 'paramFormats')).toBe(false)
+    expect(routeById('posts.slug')?.paramFormats).toBeUndefined()
+    expect(routeById('static')?.paramFormats).toBeUndefined()
+
+    expect(routeById('unbound.explicit')?.paramFormats).toEqual({ token: 'uuid', num: 'int' })
+    expect(routeById('posts.overrideUuid')?.paramFormats).toEqual({ post: 'uuid' })
+    expect(routeById('counters.overrideUuid')?.paramFormats).toEqual({ counter: 'uuid' })
+    expect(routeById('orders.overridePlainString')?.paramFormats).toBeUndefined()
+    expect(Object.hasOwn(routeById('orders.overridePlainString') ?? {}, 'paramFormats')).toBe(false)
+  })
+
+  test('emits WebJson.hasWildcardRoutes only for non-Better-Auth wildcard/all routes', () => {
+    const fakeAuth = {
+      api: {},
+      handler: () => new Response('ok'),
+    }
+
+    // 1. Standard routes + Better Auth /api/auth/* -> hasWildcardRoutes omitted.
+    const authOnlyApp = new Hono()
+    const authOnlyWeb = setupWeb(authOnlyApp, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+      auth: { client: () => fakeAuth },
+    })
+    authOnlyWeb.routes
+      .get('/health', action(json({ ok: true })))
+      .all('/api/auth/*', betterAuthHandler({ settable: [] }), { name: 'auth.api' })
+
+    const authOnlyManifest = authOnlyWeb.toJson()
+    expect(authOnlyManifest.hasWildcardRoutes).toBeUndefined()
+    expect(Object.hasOwn(authOnlyManifest, 'hasWildcardRoutes')).toBe(false)
+
+    // 2. Non-Better-Auth routes.all('/webhook', ...) -> hasWildcardRoutes: true.
+    const allMethodApp = new Hono()
+    const allMethodWeb = setupWeb(allMethodApp, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+      auth: { client: () => fakeAuth },
+    })
+    allMethodWeb.routes
+      .all('/api/auth/*', betterAuthHandler({ settable: [] }))
+      .all('/webhook', action(json({ ok: true })))
+
+    expect(allMethodWeb.toJson().hasWildcardRoutes).toBe(true)
+
+    // 3. Non-Better-Auth wildcard path '/files/*' -> hasWildcardRoutes: true.
+    const wildcardPathApp = new Hono()
+    const wildcardPathWeb = setupWeb(wildcardPathApp, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+    })
+    wildcardPathWeb.routes.get('/files/*', action(json({ ok: true })))
+
+    expect(wildcardPathWeb.toJson().hasWildcardRoutes).toBe(true)
   })
 })

@@ -98,6 +98,7 @@ export type {
   DeclaredQueue,
   DeclaredAuth,
 } from './web-json.js'
+export type { ParamFormat } from './effect/binding.js'
 
 export type {
   PopcomputerObserverBinding,

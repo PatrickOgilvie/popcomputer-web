@@ -9,7 +9,9 @@
  */
 
 import { Predicate, type Schema as S } from 'effect'
+import { isNumber, isObjects, isString, isSuspend, type AST } from 'effect/SchemaAST'
 import { usersTableOf } from './effect/auth.js'
+import { inferBoundParamFormats, type ParamFormat, type RouteBindingsConfig } from './effect/binding.js'
 import type { PageSchemas } from './effect/pages.js'
 import { accessOf, type AccessAnswer, type RouteMetadataJson, type RouteRegistry, type RouteRow } from './effect/route-registry.js'
 import { sensitiveFieldNamesOf } from './effect/schema.js'
@@ -125,6 +127,7 @@ export interface WebAuthJson {
   readonly homePath: string
   readonly signInLimits: boolean
   readonly usersTable?: string
+  readonly sessionCookies?: ReadonlyArray<string>
 }
 
 /** A registered workflow state machine (populated when workflows are registered). */
@@ -199,6 +202,8 @@ export interface WebRouteJson extends RouteMetadataJson {
     readonly sensitiveFields?: ReadonlyArray<string>
     readonly schema: JsonSchema
   }
+  /** Strict wire formats (`'uuid'` or `'int'`) for route path parameters, omitted when empty. */
+  readonly paramFormats?: Readonly<Record<string, ParamFormat>>
   /** The contract of a route registered with `routes.endpoint(...)`. */
   readonly contract?: WebContractJson
 }
@@ -240,6 +245,8 @@ export interface WebJson {
   }
   /** Registered workflow state machines. */
   readonly workflows?: ReadonlyArray<WebWorkflowJson>
+  /** True when non-Better-Auth catch-all or wildcard routes are registered. */
+  readonly hasWildcardRoutes?: boolean
   /** Every registered route, in the order registered. */
   readonly routes: ReadonlyArray<WebRouteJson>
 }
@@ -268,6 +275,7 @@ export interface DeclaredQueue {
 /** Authentication options read by `webJsonOf` without retaining runtime closures or secrets. */
 export interface DeclaredAuth {
   readonly session?: unknown
+  readonly sessionCookie?: string | readonly string[]
   readonly signInPath?: string
   readonly homePath?: string
   readonly signInLimits?: {
@@ -285,7 +293,7 @@ interface Declared {
   readonly mail?: DeclaredMail
   readonly ai?: DeclaredAi
   readonly schema?: object
-  readonly bindings?: Readonly<Record<string, unknown>>
+  readonly bindings?: RouteBindingsConfig
   readonly auth?: DeclaredAuth
   readonly queues?: ReadonlyArray<DeclaredQueue>
   readonly outbound?: {
@@ -650,15 +658,134 @@ function contractOf(spec: EndpointSpec): WebContractJson {
   }
 }
 
-function routeOf(row: RouteRow, json: RouteMetadataJson): WebRouteJson {
+function astParamFormat(ast: AST, seen = new Set<AST>()): ParamFormat | undefined {
+  if (seen.has(ast)) return undefined
+  seen.add(ast)
+
+  if (isSuspend(ast)) return astParamFormat(ast.thunk(), seen)
+
+  if (isString(ast) && (ast.encoding === undefined || ast.encoding.length === 0)) {
+    for (const check of ast.checks ?? []) {
+      const repr: unknown = Reflect.get(check.annotations ?? {}, 'representation')
+
+      if (Predicate.isObject(repr) && Reflect.get(repr, 'id') === 'effect/schema/isUUID') {
+        return 'uuid'
+      }
+    }
+
+    return undefined
+  }
+
+  if (isNumber(ast)) {
+    const hasStringEncoding =
+      ast.encoding !== undefined &&
+      ast.encoding.length === 1 &&
+      ast.encoding[0] !== undefined &&
+      isString(ast.encoding[0].to)
+
+    if (!hasStringEncoding) return undefined
+
+    for (const check of ast.checks ?? []) {
+      const repr: unknown = Reflect.get(check.annotations ?? {}, 'representation')
+
+      if (Predicate.isObject(repr) && Reflect.get(repr, 'id') === 'effect/schema/isInt') {
+        return 'int'
+      }
+    }
+
+    return undefined
+  }
+
+  return undefined
+}
+
+function explicitParamFormatsOf(
+  ast: AST,
+  allowedParams: ReadonlySet<string>,
+  target: Record<string, ParamFormat>,
+  seen = new Set<AST>()
+): void {
+  if (seen.has(ast)) return
+  seen.add(ast)
+
+  if (isSuspend(ast)) {
+    explicitParamFormatsOf(ast.thunk(), allowedParams, target, seen)
+    return
+  }
+
+  if (!isObjects(ast)) return
+
+  for (const prop of ast.propertySignatures) {
+    if (typeof prop.name !== 'string' || !allowedParams.has(prop.name)) continue
+
+    const format = astParamFormat(prop.type)
+
+    if (format !== undefined) {
+      target[prop.name] = format
+    } else {
+      delete target[prop.name]
+    }
+  }
+}
+
+function paramFormatsOfRoute(row: RouteRow, declared: Declared): Readonly<Record<string, ParamFormat>> | undefined {
+  if (row.bindings.length === 0) return undefined
+
+  const formats = inferBoundParamFormats(row.bindings, declared.schema, declared.bindings)
+
+  if (row.params !== undefined) {
+    const allowedParams = new Set(row.bindings.map((binding) => binding.param))
+    explicitParamFormatsOf(row.params.ast, allowedParams, formats)
+  }
+
+  return Object.keys(formats).length > 0 ? formats : undefined
+}
+
+function normalizeSessionCookies(value: string | readonly string[] | undefined): ReadonlyArray<string> {
+  if (value === undefined) return []
+
+  const raw = typeof value === 'string' ? [value] : value
+  const seen = new Set<string>()
+  const out: string[] = []
+
+  for (const name of raw) {
+    const trimmed = name.trim()
+
+    if (trimmed.length > 0 && !seen.has(trimmed)) {
+      seen.add(trimmed)
+      out.push(trimmed)
+    }
+  }
+
+  return out
+}
+
+function isBetterAuthWildcardRoute(row: RouteRow): boolean {
+  return row.routePath === '/api/auth/*' || row.fullPath === '/api/auth/*'
+}
+
+function isWildcardRoute(row: RouteRow): boolean {
+  if (isBetterAuthWildcardRoute(row)) return false
+
+  return (
+    row.method === 'all' ||
+    row.routePath.includes('*') ||
+    row.fullPath.includes('*') ||
+    row.path.includes('*')
+  )
+}
+
+function routeOf(row: RouteRow, json: RouteMetadataJson, declared: Declared): WebRouteJson {
   const { signedOut, owner, stranger } = accessOf(row)
   const { input, ...columns } = json
   const sensitiveFields = row.input !== undefined ? sensitiveFieldNamesOf(row.input.schema) : []
+  const paramFormats = paramFormatsOfRoute(row, declared)
 
   return {
     id: row.name ?? `${row.method} ${row.routePath}`,
     ...columns,
     access: { signedOut, owner, stranger },
+    ...(paramFormats !== undefined && { paramFormats }),
     ...(input !== undefined &&
       row.input !== undefined && {
         input: {
@@ -818,6 +945,8 @@ export function webJsonOf(declared: Declared, registry: RouteRegistry): WebJson 
   }))
   const workflows = workflowsOf(registry)
   const usersTable = tables.find((table) => table.role === 'user')?.name
+  const sessionCookies = normalizeSessionCookies(auth?.sessionCookie)
+  const hasWildcardRoutes = rows.some(isWildcardRoute)
 
   return {
     format: 1,
@@ -886,15 +1015,17 @@ export function webJsonOf(declared: Declared, registry: RouteRegistry): WebJson 
         homePath: auth.homePath ?? '/',
         signInLimits: auth.signInLimits !== undefined,
         ...(usersTable !== undefined && { usersTable }),
+        ...(sessionCookies.length > 0 && { sessionCookies }),
       },
     }),
     ...(outboundHosts !== undefined && { outbound: { hosts: outboundHosts } }),
     ...(workflows.length > 0 && { workflows }),
+    ...(hasWildcardRoutes && { hasWildcardRoutes: true }),
     // toJson's rows are the registry's, in its order.
     routes: registry.toJson().flatMap((json, index) => {
       const row = rows[index]
 
-      return row === undefined ? [] : [routeOf(row, json)]
+      return row === undefined ? [] : [routeOf(row, json, declared)]
     }),
   }
 }

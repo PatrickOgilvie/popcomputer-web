@@ -303,7 +303,7 @@ export function loadUser<E extends Env>(config: LoadUserConfig = {}): Middleware
 
 /** Options for {@link loadUser}. */
 export interface LoadUserConfig {
-  readonly sessionCookie?: string
+  readonly sessionCookie?: string | readonly string[]
   /**
    * Parse Better Auth's session response into the signed-in user. Defaults to
    * Better Auth's default user and session; pass the schema the application
@@ -329,6 +329,9 @@ const keepsSessionsOnServer = (auth: unknown): boolean => {
 /** loadUser, for setupWeb. */
 export function loadUserMiddleware<E extends Env>(config: LoadUserConfig): MiddlewareHandler<E> {
   const { sessionCookie, sessionCookieCache } = config
+  const configuredCookies = sessionCookie === undefined
+    ? []
+    : (typeof sessionCookie === 'string' ? [sessionCookie] : sessionCookie).filter((name) => name.length > 0)
   const sessionSchema: S.Codec<AuthUser, unknown, never, never> =
     config.session ?? defaultSessionSchema()
 
@@ -339,8 +342,8 @@ export function loadUserMiddleware<E extends Env>(config: LoadUserConfig): Middl
     // Register the configured session cookie so the response-cache policy
     // treats it as private request state — even when auth isn't configured,
     // the cookie name is knowledge worth keeping.
-    if (sessionCookie) {
-      requestCtx.sessionCookies = [...(requestCtx.sessionCookies ?? []), sessionCookie]
+    if (configuredCookies.length > 0) {
+      requestCtx.sessionCookies = [...(requestCtx.sessionCookies ?? []), ...configuredCookies]
     }
 
     // SAFETY: The Better Auth boundary validated this representation before exposing the narrower adapter contract.
@@ -380,7 +383,7 @@ export function loadUserMiddleware<E extends Env>(config: LoadUserConfig): Middl
     // With a session cookie of its own, a request without a session token
     // or a bearer token has no session to look up. Without one, every request
     // is looked up: Better Auth may find a session in another header.
-    if (sessionCookie && !sessionCookies([sessionCookie]).tokenSentIn(c.req.header('Cookie')) && c.req.header('Authorization') === undefined) {
+    if (configuredCookies.length > 0 && !sessionCookies(configuredCookies).tokenSentIn(c.req.header('Cookie')) && c.req.header('Authorization') === undefined) {
       requestCtx.visitor = Visitor.Guest()
       await next()
 

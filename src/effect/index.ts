@@ -258,6 +258,7 @@ export {
   type RouteBindingConfig,
   type RouteBindingsConfig,
   type RouteModel,
+  type ParamFormat,
 } from './binding.js'
 
 // Auth guards

@@ -28,6 +28,7 @@ export type RefusalKind =
   | 'forbidden'
   | 'origin_refused'
   | 'invalid_input'
+  | 'source_conflict'
   | 'body_too_large'
   | 'rate_limited'
 
@@ -276,10 +277,14 @@ export function refusalOfError(error: unknown): RefusalKind | undefined {
       return 'unauthorized'
     case 'ForbiddenError':
       return 'forbidden'
-    case 'ValidationError':
-      return Predicate.hasProperty(error, 'code') && error.code === ErrorCodes.VAL_007_BODY_TOO_LARGE
-        ? 'body_too_large'
-        : 'invalid_input'
+    case 'ValidationError': {
+      const code = Predicate.hasProperty(error, 'code') ? error.code : undefined
+
+      if (code === ErrorCodes.VAL_007_BODY_TOO_LARGE) return 'body_too_large'
+      if (code === ErrorCodes.VAL_006_SOURCE_CONFLICT) return 'source_conflict'
+
+      return 'invalid_input'
+    }
     case 'AuthRateLimitError':
       return Predicate.hasProperty(error, 'limitedBy') && error.limitedBy === 'account' ? undefined : 'sign_in_refused'
     case 'HttpError': {

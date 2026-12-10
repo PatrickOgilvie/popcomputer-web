@@ -217,6 +217,22 @@ function createApp(options: {
       action(form(S.Struct({ payload: requiredString }), { bodyLimit: 32 }), () => json({ ok: true })),
       { name: 'upload.small' }
     )
+    .post(
+      '/projects/{project}/rename',
+      action(
+        form(S.Struct({ project: requiredString, name: requiredString })),
+        () => json({ ok: true })
+      ),
+      { name: 'projects.rename' }
+    )
+    .post(
+      '/items/search',
+      action(
+        form(S.Struct({ q: requiredString }), { request: { onConflict: 'last-wins' } }),
+        (input) => json({ q: input.q })
+      ),
+      { name: 'items.search' }
+    )
     .get('/too-large', action(Effect.fail(new HttpError({ status: 413, message: 'Payload too large' }))), { name: 'http.413' })
     .get('/throttled', action(Effect.fail(new HttpError({ status: 429, message: 'Too many requests' }))), { name: 'http.429' })
     .get(
@@ -752,6 +768,83 @@ describe('refusal kinds and request signals', () => {
     expect(recorded[8]).toMatchObject({ status: 403, refusal: 'forbidden', signals: { guardRefused: true } })
     expect(recorded[9]).toMatchObject({ status: 403, refusal: 'forbidden', signals: { guardRefused: false } })
     expect(recorded[10]).toMatchObject({ status: 404, refusal: 'missing_record', signals: { guardRefused: false } })
+  })
+
+  test('maps VAL_006_SOURCE_CONFLICT to refusal: source_conflict and does not emit source_conflict when resolved or non-conflicting', async () => {
+    const observer = testObserver()
+    const { app } = createApp()
+    const env = () => testEnv(signedIn({ id: 'ada' }), { POPCOMPUTER_OBSERVER: observer })
+
+    // 1. Conflicting route param vs JSON body value -> 422 with refusal: 'source_conflict'.
+    const paramBodyConflict = await app.request(
+      '/projects/ada-1/rename',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ project: 'bob-1', name: 'Renamed' }),
+      },
+      env()
+    )
+    expect(paramBodyConflict.status).toBe(422)
+
+    // 2. Conflicting query vs JSON body value -> 422 with refusal: 'source_conflict'.
+    const queryBodyConflict = await app.request(
+      '/projects/ada-1/rename?name=FromQuery',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ name: 'FromBody' }),
+      },
+      env()
+    )
+    expect(queryBodyConflict.status).toBe(422)
+
+    // 3. Matching values across param and body -> 200, no refusal.
+    const sameValue = await app.request(
+      '/projects/ada-1/rename',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ project: 'ada-1', name: 'Same' }),
+      },
+      env()
+    )
+    expect(sameValue.status).toBe(200)
+
+    // 4. Configured onConflict: 'last-wins' -> 200, no refusal.
+    const resolvedConflict = await app.request(
+      '/items/search?q=first',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ q: 'second' }),
+      },
+      env()
+    )
+    expect(resolvedConflict.status).toBe(200)
+
+    const recorded = observer.requests()
+    expect(recorded).toHaveLength(4)
+    expect(recorded[0]).toMatchObject({
+      routeId: 'projects.rename',
+      routePath: '/projects/{project}/rename',
+      method: 'POST',
+      status: 422,
+      refusal: 'source_conflict',
+      userId: 'ada',
+    })
+    expect(recorded[1]).toMatchObject({
+      routeId: 'projects.rename',
+      routePath: '/projects/{project}/rename',
+      method: 'POST',
+      status: 422,
+      refusal: 'source_conflict',
+      userId: 'ada',
+    })
+    expect(recorded[2]?.status).toBe(200)
+    expect(recorded[2]?.refusal).toBeUndefined()
+    expect(recorded[3]?.status).toBe(200)
+    expect(recorded[3]?.refusal).toBeUndefined()
   })
 })
 

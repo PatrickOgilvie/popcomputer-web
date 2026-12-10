@@ -87,7 +87,7 @@ export interface WebAuthOptions<
    * Auth's serial ids are.
    */
   readonly share?: S.Codec<PublicUser, unknown, never, never>
-  readonly sessionCookie?: string
+  readonly sessionCookie?: string | readonly string[]
   /**
    * `'trusted'` reads a session from Better Auth's `session.cookieCache` for
    * its `maxAge`, and accepts that a session ended since still reads as

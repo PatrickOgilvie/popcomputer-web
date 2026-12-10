@@ -1208,6 +1208,37 @@ export async function findRelation<Schema extends object>(
   return null
 }
 
+/** Strict wire format for a URL route parameter (`'uuid'` or `'int'`). */
+export type ParamFormat = 'uuid' | 'int'
+
+const INT_COLUMN_TYPES = new Set([
+  'PgInteger',
+  'PgSmallInt',
+  'PgBigInt53',
+  'PgSerial',
+  'PgSmallSerial',
+  'PgBigSerial53',
+  'SQLiteInteger',
+  'MySqlInt',
+  'MySqlTinyInt',
+  'MySqlSmallInt',
+  'MySqlMediumInt',
+  'MySqlBigInt53',
+  'MySqlSerial',
+])
+
+/**
+ * Return the strict URL parameter wire format (`'uuid'` or `'int'`) implied by a
+ * Drizzle `columnType`, or `undefined` for text, slugs, floats, 64-bit bigints,
+ * booleans, or unknown column types.
+ */
+export function paramFormatOfColumn(columnType: string): ParamFormat | undefined {
+  if (columnType === 'PgUUID') return 'uuid'
+  if (INT_COLUMN_TYPES.has(columnType)) return 'int'
+
+  return undefined
+}
+
 /**
  * Map a Drizzle column type to an Effect Schema for URL param validation.
  * URL params are always strings, so numeric types use string-to-number transforms.
@@ -1218,27 +1249,12 @@ export async function findRelation<Schema extends object>(
 export function columnTypeToSchema(
   columnType: string
 ): S.Codec<RouteBindingParam, string> {
+  const format = paramFormatOfColumn(columnType)
+
+  if (format === 'uuid') return S.String.check(S.isUUID())
+  if (format === 'int') return S.FiniteFromString.check(S.isInt())
+
   switch (columnType) {
-    // UUID types
-    case 'PgUUID':
-      return S.String.check(S.isUUID())
-
-    // Integer types - URL params are strings, so we parse to number
-    case 'PgInteger':
-    case 'PgSmallInt':
-    case 'PgBigInt53':
-    case 'PgSerial':
-    case 'PgSmallSerial':
-    case 'PgBigSerial53':
-    case 'SQLiteInteger':
-    case 'MySqlInt':
-    case 'MySqlTinyInt':
-    case 'MySqlSmallInt':
-    case 'MySqlMediumInt':
-    case 'MySqlBigInt53':
-    case 'MySqlSerial':
-      return S.FiniteFromString.check(S.isInt())
-
     // BigInt types that exceed JS number precision
     case 'PgBigInt64':
     case 'PgBigSerial64':
@@ -1323,4 +1339,47 @@ export function inferParamsSchema<Schema extends object>(
   }
 
   return S.Struct(fields)
+}
+
+/**
+ * Infer strict wire parameter formats (`'uuid'` or `'int'`) for each bound
+ * model placeholder on a route. Unbound placeholders and text/slug columns are
+ * omitted.
+ */
+export function inferBoundParamFormats(
+  bindings: readonly ParsedBinding[],
+  schema: object | undefined,
+  configured: RouteBindingsConfig | undefined
+): Record<string, ParamFormat> {
+  const formats: Record<string, ParamFormat> = {}
+
+  if (configured === undefined) return formats
+
+  for (const binding of bindings) {
+    if (!Object.hasOwn(configured, binding.param)) continue
+
+    const config = configured[binding.param]
+
+    if (config === undefined) continue
+
+    const table: unknown = bindingTableOf(config) ??
+      (schema === undefined ? undefined : schemaExport(schema, bindingTableName(binding, configured, schema)))
+
+    if (!(table instanceof Object)) continue
+
+    // SAFETY: The route builder established the matching Drizzle and Effect contracts; this adapter only restores generic information their public types erase.
+    const column = Object.getOwnPropertyDescriptor(table, lookupColumnOf(table, binding))?.value as
+      | DrizzleColumn
+      | undefined
+
+    if (!(column instanceof Object) || !('columnType' in column) || typeof column.columnType !== 'string') continue
+
+    const format = paramFormatOfColumn(column.columnType)
+
+    if (format !== undefined) {
+      formats[binding.param] = format
+    }
+  }
+
+  return formats
 }
