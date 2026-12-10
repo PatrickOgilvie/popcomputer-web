@@ -1,6 +1,7 @@
 /** The single owner of framework per-request state. */
 
 import type { ActiveSignInLimits } from './effect/sign-in-limits.js'
+import type { RefusalKind } from './effect/observer.js'
 import type { Context, Env, MiddlewareHandler } from 'hono'
 import type { Config, Context as EffectContext, Layer, ManagedRuntime } from 'effect'
 import type {
@@ -174,6 +175,36 @@ export interface WebRequestContext<E extends Env = Env> {
   sessionLookupCookies?: string[]
   /** Headers an action or layer added with responseHeader, which web() writes on the response. */
   responseHeaders?: ReadonlyArray<readonly [string, string]>
+  /** observer.ts — whether POPCOMPUTER_OBSERVER.requestCompleted is bound for this request. */
+  defenseObserved?: boolean
+  /** observer.ts — matched route metadata for POPCOMPUTER_OBSERVER.requestCompleted. */
+  defenseRoute?: {
+    readonly routeId?: string
+    readonly routePath: string
+    readonly answers: 'page' | 'json'
+    readonly visitors: 'anyone' | 'signed-in' | 'guests'
+    readonly sensitive?: boolean
+  }
+  /** observer.ts — refusal classification for POPCOMPUTER_OBSERVER.requestCompleted. */
+  defenseRefusal?: RefusalKind
+  /** observer.ts — undeclared body/form keys captured during validation (capped at 32). */
+  defenseUndeclaredFields?: string[]
+  /** observer.ts — malformed route parameter names captured on params mismatch. */
+  defenseMalformedParams?: string[]
+  /** observer.ts — active guard() evaluation depth during layer acquisition. */
+  defenseGuardDeciding?: number
+  /** observer.ts — whether a guard() refused the request while deciding. */
+  defenseGuardRefused?: boolean
+  /** observer.ts — noted signals (capped at 16, keys SHA-256 hashed). */
+  defenseNoted?: Array<{ readonly name: string; readonly key?: string }>
+  /** observer.ts — raw parsed input captured only when defenseObserved === true; cleared after error/handler completion. */
+  defenseInput?: Readonly<Record<string, unknown>>
+  /** observer.ts — route parameters for distinguishing binding NotFoundError from action NotFoundError. */
+  defenseRouteParams?: Readonly<Record<string, string>>
+  /** observer.ts — ensures requestCompleted emits at most once per request. */
+  defenseEmitted?: boolean
+  /** observer.ts — fallback userId captured from testServices when a layer fails before handlerEffect runs. */
+  defenseUserId?: string
 }
 
 

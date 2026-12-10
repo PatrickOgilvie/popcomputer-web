@@ -30,7 +30,7 @@ import { dbQuery } from './database.js'
 import { ConfigurationError, NotFoundError, RouteConfigurationError, UnauthorizedError } from './errors.js'
 import { currentDecision, GuardVerdicts } from './guard.js'
 import { formatRecordTag } from './response-cache.js'
-import { AuthUserService, DatabaseService } from './services.js'
+import { AuthUserService, DatabaseService, ExecutionContextService } from './services.js'
 import { setupOf } from '../web-setup.js'
 
 /**
@@ -126,6 +126,13 @@ export interface RouteModelsRequest {
   readonly param: (name: string) => string | undefined
   /** A guard starts deciding: the page it guards is no shared cache's to keep. */
   readonly onGuard: Effect.Effect<void>
+  /** A guard let the visitor in: paired with `onGuard` to track active guard decisions. */
+  readonly onGuardLetIn?: Effect.Effect<void>
+  /** Optional post-response check when an `ownedBy` miss belongs to another owner. */
+  readonly foreignRecords?: {
+    readonly wanted: () => boolean
+    readonly onFound: (userId: string) => Effect.Effect<void>
+  }
 }
 
 /**
@@ -135,11 +142,12 @@ export interface RouteModelsRequest {
  * its decision and confirms the records it read.
  */
 export function routeModelsLayer(request: RouteModelsRequest) {
-  const { bindings, models: route, param, onGuard } = request
+  const { bindings, models: route, param, onGuard, onGuardLetIn = Effect.void, foreignRecords } = request
   const { modelBindings, guarded } = route
 
   return Effect.gen(function* () {
     const database = yield* Effect.serviceOption(DatabaseService)
+    const execution = yield* Effect.serviceOption(ExecutionContextService)
     // The guarded records a guard has let the visitor in to.
     const letIn = new Set<string>()
     const undecided = (): string | undefined => guarded.find((name) => !letIn.has(name))
@@ -169,8 +177,24 @@ export function routeModelsLayer(request: RouteModelsRequest) {
 
         const signedIn = yield* Effect.serviceOption(AuthUserService)
         const plan = yield* route.plan
+        const onOwnerMissed = foreignRecords?.wanted() === true && Option.isSome(execution)
+          ? (exists: Effect.Effect<boolean, never, DatabaseService>, ownerUserId: string) => {
+              const dbExists = Option.match(database, {
+                onNone: () => exists,
+                onSome: (requestDb) => Effect.provideService(exists, DatabaseService, requestDb),
+              })
 
-        yield* loadRecords(plan.slice(0, count), param, userIdOf(signedIn), loading).pipe(
+              return execution.value.schedule(
+                'popcomputer.observe.foreign_record',
+                dbExists.pipe(
+                  Effect.flatMap((found) => found ? foreignRecords.onFound(ownerUserId) : Effect.void),
+                  Effect.ignoreCause
+                )
+              )
+            }
+          : undefined
+
+        yield* loadRecords(plan.slice(0, count), param, userIdOf(signedIn), loading, onOwnerMissed).pipe(
           Effect.provideService(DatabaseService, current.value),
           Effect.tapError((failure) => Effect.sync(() => {
             loading.failed = failure
@@ -244,7 +268,7 @@ export function routeModelsLayer(request: RouteModelsRequest) {
       start: onGuard,
       confirm: (reads) => Effect.sync(() => {
         for (const key of reads) letIn.add(key)
-      }),
+      }).pipe(Effect.andThen(onGuardLetIn)),
     })
 
     return Context.make(BoundModels, bound).pipe(Context.add(RouteRecords, records), Context.add(GuardVerdicts, verdicts))
@@ -349,7 +373,8 @@ function loadRecords(
   plan: readonly CompiledRouteBinding[],
   param: (name: string) => string | undefined,
   userId: UserId | undefined,
-  loading: LoadingModels
+  loading: LoadingModels,
+  onOwnerMissed?: (exists: Effect.Effect<boolean, never, DatabaseService>, userId: string) => Effect.Effect<void, never, DatabaseService>
 ): Effect.Effect<void, RouteConfigurationError | NotFoundError | UnauthorizedError, DatabaseService> {
   return Effect.gen(function* () {
     const pending = plan.filter((binding) => !loading.rows.has(binding.param))
@@ -390,6 +415,9 @@ function loadRecords(
     }
 
     const { eq, and, inArray, isNull } = yield* Effect.promise(loadDrizzle)
+    // Each record's condition without who may load it, only populated when
+    // observeForeignRecord is bound so standalone apps pay zero cost.
+    const unowned = onOwnerMissed === undefined ? undefined : new Map<string, SQL | undefined>()
     // SAFETY: a binding's columns are its compiled table's, which compileBindingPlan checked.
     const columnOf = (binding: CompiledRouteBinding, key: string) => Object.getOwnPropertyDescriptor(binding.table, key)?.value as Parameters<typeof eq>[0]
 
@@ -422,6 +450,8 @@ function loadRecords(
           }
         }
 
+        if (unowned !== undefined) unowned.set(binding.param, and(...where))
+
         // Who may load the record narrows the same query, so another user's
         // record, or one its column keeps private, is missing like any other.
         if (binding.access !== undefined) {
@@ -452,7 +482,30 @@ function loadRecords(
 
       const [result] = rows
 
-      if (!result) return yield* new NotFoundError({ resource: binding.param })
+      if (!result) {
+        if (
+          onOwnerMissed !== undefined &&
+          unowned !== undefined &&
+          binding.access !== undefined &&
+          'ownedBy' in binding.access &&
+          userId !== undefined
+        ) {
+          const condition = unowned.get(binding.param)
+
+          yield* onOwnerMissed(
+            dbQuery((database: object) =>
+              // SAFETY: every Drizzle dialect's database has this select builder.
+              (database as BindingDatabase).select({ key: columnOf(binding, binding.primaryKey) }).from(binding.table).where(condition).limit(1)
+            ).pipe(
+              Effect.map((found) => found.length > 0),
+              Effect.orElseSucceed(() => false)
+            ),
+            String(userId)
+          )
+        }
+
+        return yield* new NotFoundError({ resource: binding.param })
+      }
       if (rows.length > 1) return yield* RouteConfigurationError.ambiguousBinding(binding.param, binding.tableName, binding.column)
 
       const model = yield* decodeBoundRow(binding, result)

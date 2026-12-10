@@ -11,7 +11,7 @@ import type { Layer } from 'effect'
  * `RequireAuthLayer` lets in signed-in visitors only, and `RequireGuestLayer`
  * or `createGuestLayer` sends signed-in ones away.
  */
-export type LayerFact = 'guard' | 'signed-in' | 'guests'
+export type LayerFact = 'guard' | 'signed-in' | 'guests' | 'sensitive'
 
 /** A layer as routes are provided it. */
 type ProvidedLayer = Layer.Layer<never, unknown, unknown>

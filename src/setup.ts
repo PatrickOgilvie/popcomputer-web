@@ -23,7 +23,7 @@ import type {
 import type { DefaultPublicUserOf } from './effect/auth.js'
 import type { WebDeclaration, WebTypes } from './effect/register.js'
 import { checkEnv, EnvInvalid, validateEnvHosts, type EnvDeclaration } from './env.js'
-import { POPCOMPUTER_OBSERVER_BINDING } from './effect/observer.js'
+import { POPCOMPUTER_OBSERVER_BINDING, emitRequestCompleted, observesRequests } from './effect/observer.js'
 import { useSetup, webSetup } from './web-setup.js'
 import {
   EffectRouteBuilder,
@@ -634,6 +634,7 @@ function createSetupMiddleware<
   // Middleware to wire db and auth into the typed request context
   // oxlint-disable-next-line effecttsgo/async-function -- Hono middleware and renderer contracts use native next()/Response promises; typed Effect work stays inside that request boundary.
   const setupServices: MiddlewareHandler<E> = createMiddleware<E>(async (c, next) => {
+    reachedServices.add(c)
     try {
       const failure = prepareServices(c)
 
@@ -644,6 +645,8 @@ function createSetupMiddleware<
       await drainRequestBackground(c)
     }
   })
+
+  const reachedServices = new WeakSet<object>()
 
   const effectConfig: EffectBridgeConfig<E, never> = {
     // Read on each request, so services given after setup apply.
@@ -684,6 +687,11 @@ function createSetupMiddleware<
     // oxlint-disable-next-line effecttsgo/async-function -- Hono middleware and renderer contracts use native next()/Response promises; typed Effect work stays inside that request boundary.
     async (c, next) => {
       useSetup(c, setup)
+
+      if (observesRequests(c.env)) {
+        openWebContext(c).defenseObserved = true
+      }
+
       // The route's facts, found by its path, for every member before the
       // route: the origin check answers a JSON route in JSON.
       applyRouteFactsByPath(app, c)
@@ -701,6 +709,17 @@ function createSetupMiddleware<
         // so the shared headers would come back: clear it first.
         c.res = undefined
         c.res = kept
+      }
+
+      const webCtx = openWebContext(c)
+
+      if (
+        webCtx.defenseObserved === true &&
+        webCtx.defenseEmitted !== true &&
+        c.res !== undefined &&
+        reachedServices.has(c)
+      ) {
+        await emitRequestCompleted(c.env, webCtx, c.req.method, c.res.status)
       }
     },
     // Before the rest, so every answer, whichever member gives it, waits for
@@ -896,6 +915,18 @@ function refuseForeignOrigins<E extends Env>(
     const error = status === 403
       ? new ForbiddenError({ message: refused })
       : new HttpError({ status, message: refused })
+    const webCtx = openWebContext(c)
+
+    if (webCtx.defenseObserved === true || observesRequests(c.env)) {
+      webCtx.defenseObserved = true
+      webCtx.defenseRefusal = 'origin_refused'
+
+      const response = await renderErrorResponse(error, c, errors)
+
+      await emitRequestCompleted(c.env, webCtx, c.req.method, response.status)
+
+      return response
+    }
 
     return renderErrorResponse(error, c, errors)
   })
@@ -935,14 +966,36 @@ export type ErrorHandlerConfig = ErrorBoundaryConfig
  * @internal
  */
 export function createErrorHandlers<E extends Env>(config: ErrorHandlerConfig = {}) {
-  const notFound = (c: Context<E>) =>
-    renderErrorResponse(new NotFoundError({ resource: 'page' }), c, {
+  const notFound = (c: Context<E>) => {
+    const webCtx = openWebContext(c)
+
+    if (webCtx.defenseObserved === undefined && observesRequests(c.env)) {
+      webCtx.defenseObserved = true
+    }
+
+    return renderErrorResponse(new NotFoundError({ resource: 'page' }), c, {
       ...config,
       log: false,
-    })
+    }).then((response) =>
+      webCtx.defenseObserved === true
+        ? emitRequestCompleted(c.env, webCtx, c.req.method, response.status).then(() => response)
+        : response
+    )
+  }
 
-  const onError = (error: Error, c: Context<E>) =>
-    renderErrorResponse(error, c, config)
+  const onError = (error: Error, c: Context<E>) => {
+    const webCtx = openWebContext(c)
+
+    if (webCtx.defenseObserved === undefined && observesRequests(c.env)) {
+      webCtx.defenseObserved = true
+    }
+
+    return renderErrorResponse(error, c, config).then((response) =>
+      webCtx.defenseObserved === true
+        ? emitRequestCompleted(c.env, webCtx, c.req.method, response.status).then(() => response)
+        : response
+    )
+  }
 
   return { notFound, onError }
 }

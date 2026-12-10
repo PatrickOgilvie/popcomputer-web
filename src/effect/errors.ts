@@ -294,6 +294,7 @@ export class AuthRateLimitError extends Schema.TaggedError<AuthRateLimitError>()
   retryAfterSeconds: Schema.UndefinedOr(Schema.Number),
   cause: Schema.Unknown,
   headers: OptionalHeaders,
+  limitedBy: Schema.optional(Schema.Literals(['address', 'account'])),
 }) implements StructuredErrorCapable {
   get httpStatus(): number {
     return 429

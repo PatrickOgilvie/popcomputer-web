@@ -2,6 +2,8 @@
 
 import type { Context, MiddlewareHandler, Env } from 'hono'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
+import { emitRequestCompleted, observesRequests } from './effect/observer.js'
+import { openWebContext } from './request-context.js'
 
 /**
  * HTTP methods that mutate state and are therefore CSRF-relevant.
@@ -125,6 +127,14 @@ export function verifyOrigin<E extends Env>(
     const refused = originRefusal(c, config)
 
     if (refused === undefined) return next()
+
+    if (observesRequests(c.env)) {
+      const webCtx = openWebContext(c)
+
+      webCtx.defenseObserved = true
+      webCtx.defenseRefusal = 'origin_refused'
+      await emitRequestCompleted(c.env, webCtx, c.req.method, status)
+    }
 
     // SAFETY: The surrounding adapter established this value's runtime invariant before restoring the precise TypeScript contract.
     return c.json({ error: refused }, status as ContentfulStatusCode)

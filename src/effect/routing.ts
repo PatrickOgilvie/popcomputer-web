@@ -4,7 +4,7 @@
  * Laravel-style routing with Effect handlers.
  */
 
-import { Cause, Context as EffectContext, Effect, Exit, Layer, ManagedRuntime, Option, Schema as S, Scope } from 'effect'
+import { Cause, Context as EffectContext, Effect, Exit, Layer, ManagedRuntime, Option, Predicate, Schema as S, Scope } from 'effect'
 import { Context as HonoRequestContext } from 'hono'
 import type { Context as HonoContext, ExecutionContext, Hono, MiddlewareHandler, Env } from 'hono'
 import { renderErrorResponse, runEffectWithRuntime } from './handler.js'
@@ -99,7 +99,19 @@ import {
 import { layerFactOf } from './layer-facts.js'
 import { actionInputOf } from './action.js'
 import { isQueueDeclaration, type QueueDeclaration } from './queue.js'
-import { ObservedFormHolder, type ObservedFormHolderCell, observeFormCommitted, observesForms } from './observer.js'
+import {
+  ObservedDefenseHolder,
+  ObservedFormHolder,
+  ObservedValidationHolder,
+  type ObservedFormHolderCell,
+  type ObservedValidationHolderCell,
+  emitRequestCompleted,
+  notifyForeignRecord,
+  observeFormCommitted,
+  observesForeignRecords,
+  observesForms,
+  observesRequests,
+} from './observer.js'
 
 /**
  * Type for Effect-based route handlers.
@@ -370,6 +382,17 @@ function routeFactsOf(route: RouteRow, registry: RouteRegistry): RouteFacts {
     }
 
     context.routeBodyLimit = route.input?.options.bodyLimit
+
+    if (context.defenseObserved === true) {
+      context.defenseRoute = {
+        routeId: route.name ?? `${route.method} ${route.routePath}`,
+        routePath: route.routePath,
+        answers: route.answers,
+        visitors: route.visitors,
+        ...(route.sensitive === true && { sensitive: true }),
+      }
+      context.defenseRouteParams = params
+    }
   }
 }
 
@@ -671,6 +694,12 @@ export interface EffectRouteOptions {
    * `purgeCache(...tags)`.
    */
   purges?: true | readonly CacheTag[]
+  /**
+   * Mark this route as sensitive (e.g. admin, billing, credential, or security
+   * routes). Emitted in `web.toJson().routes[].sensitive` and included in
+   * `POPCOMPUTER_OBSERVER.requestCompleted` events.
+   */
+  sensitive?: boolean
 }
 
 const BODYLESS_METHODS = new Set(['GET', 'HEAD'])
@@ -730,6 +759,20 @@ function paramsMatch<E extends Env>(c: HonoContext<E>, schema: S.Codec<unknown, 
   const params = c.req.param()
 
   return Exit.isSuccess(S.decodeUnknownExit(schema)(S.is(S.String)(params) ? {} : params))
+}
+
+/** The placeholders whose values `schema`'s fields refuse, or every placeholder when it has no fields to read. */
+function malformedParamsOf(params: Readonly<Record<string, string>>, schema: S.Codec<unknown, unknown, never, never> | undefined): string[] {
+  const fields: unknown = Predicate.hasProperty(schema, 'fields') ? schema.fields : undefined
+
+  if (!Predicate.isObject(fields)) return Object.keys(params)
+
+  return Object.keys(params).filter((name) => {
+    const field: unknown = Predicate.hasProperty(fields, name) ? fields[name] : undefined
+
+    // SAFETY: a field of the route's params schema, which decodes a placeholder's string with no services.
+    return S.isSchema(field) && !Exit.isSuccess(S.decodeUnknownExit(field as S.Codec<unknown, unknown, never, never>)(params[name]))
+  })
 }
 
 /**
@@ -1418,6 +1461,23 @@ export class EffectRouteBuilder<
     return async (c) => {
       setEffectBridgeConfig(c, bridgeConfig)
 
+      const webCtx = openWebContext(c)
+      const defenseObserved = (webCtx.defenseObserved ??= observesRequests(c.env))
+      const foreignObserved = observesForeignRecords(c.env)
+
+      if (defenseObserved) {
+        const rawParams = c.req.param()
+
+        webCtx.defenseRoute = {
+          routeId: route.name ?? `${route.method} ${route.routePath}`,
+          routePath: route.routePath,
+          answers: route.answers,
+          visitors: route.visitors,
+          ...(route.sensitive === true && { sensitive: true }),
+        }
+        webCtx.defenseRouteParams = S.is(S.String)(rawParams) ? {} : rawParams
+      }
+
       if (allowsDefaultPageCache) {
         allowDefaultPageCache(c)
       }
@@ -1428,13 +1488,25 @@ export class EffectRouteBuilder<
       // 404 answers it, as the page or the JSON envelope, before any guard
       // or the action runs.
       if (!paramsMatch(c, routeModels.paramsSchema)) {
-        return finishResponse(c, await renderErrorResponse(new NotFoundError({ resource: 'page' }), c, { ...setupOf(c).errors, log: false }))
+        if (defenseObserved) {
+          const malformed = malformedParamsOf(webCtx.defenseRouteParams ?? {}, routeModels.paramsSchema)
+
+          if (malformed.length > 0) webCtx.defenseMalformedParams = malformed
+        }
+
+        const response = finishResponse(c, await renderErrorResponse(new NotFoundError({ resource: 'page' }), c, { ...setupOf(c).errors, log: false }))
+
+        if (defenseObserved) {
+          await emitRequestCompleted(c.env, webCtx, c.req.method, response.status)
+        }
+
+        return response
       }
 
       // The request's services, which effectBridge readied. A request
       // service that fails to build, such as one reading a missing binding
       // with Config, fails the action with its error.
-      const requestLayer = openWebContext(c).requestLayer
+      const requestLayer = webCtx.requestLayer
       let contextLayer = requestLayer ?? buildContextLayer(c, bridgeConfig ?? getEffectBridgeConfig(c))
 
       if (requestLayer !== undefined && bridgeConfig?.services) {
@@ -1444,13 +1516,43 @@ export class EffectRouteBuilder<
         )
       }
 
+      const routeId = route.name ?? `${route.method} ${route.routePath}`
+
       // The records the path names, which bound() loads, and the guards'
       // bookkeeping.
       const boundModelsLayer = Layer.effectContext(routeModelsLayer({
         bindings,
         models: routeModels,
         param: (name) => c.req.param(name),
-        onGuard: Effect.sync(() => recordPrivacy(c, 'guard')),
+        onGuard: Effect.sync(() => {
+          recordPrivacy(c, 'guard')
+          if (defenseObserved) {
+            webCtx.defenseGuardDeciding = (webCtx.defenseGuardDeciding ?? 0) + 1
+          }
+        }),
+        onGuardLetIn: defenseObserved
+          ? Effect.sync(() => {
+              webCtx.defenseGuardDeciding = Math.max(0, (webCtx.defenseGuardDeciding ?? 0) - 1)
+            })
+          : undefined,
+        foreignRecords: foreignObserved
+          ? {
+              wanted: () => true,
+              onFound: (userId) => {
+                const rawParams = c.req.param()
+                const paramsMap: Readonly<Record<string, string>> = S.is(S.String)(rawParams) ? {} : rawParams
+                const key = `${route.method} ${route.routePath} ${Object.keys(paramsMap).sort().map((name) => `${name}=${paramsMap[name] ?? ''}`).join('&')}`
+
+                return notifyForeignRecord({
+                  routeId,
+                  routePath: route.routePath,
+                  method: c.req.method,
+                  key,
+                  userId,
+                })
+              },
+            }
+          : undefined,
       }))
 
       let fullLayer: Layer.Layer<never, AppError, never> = Layer.provideMerge(
@@ -1461,7 +1563,7 @@ export class EffectRouteBuilder<
           Layer.succeed(PendingCacheTags, makePendingCacheTags()),
           Layer.succeed(SharedComputations, []),
           // Before the records load, on the clock the action reads.
-          workBeganLayer(openWebContext(c).testServices)
+          workBeganLayer(webCtx.testServices)
         )
       )
 
@@ -1471,9 +1573,22 @@ export class EffectRouteBuilder<
 
       // The services a test gives with testEnv replace the route's own, as
       // they replace the request's: built once with the request, given last.
-      const testServices = openWebContext(c).testServices
+      const testServices = webCtx.testServices
 
       if (testServices !== undefined) {
+        if (defenseObserved) {
+          const testUser = EffectContext.getOption(testServices, AuthUserService)
+
+          if (Option.isSome(testUser)) {
+            const userObj: unknown = Reflect.get(testUser.value, 'user')
+            const id: unknown = userObj instanceof Object ? Reflect.get(userObj, 'id') : undefined
+
+            if (typeof id === 'string' || typeof id === 'number' || typeof id === 'bigint') {
+              webCtx.defenseUserId = String(id)
+            }
+          }
+        }
+
         fullLayer = Layer.provideMerge(
           Layer.merge(Layer.succeedContext(testServices), Layer.succeed(GivenByTest, testServices)),
           fullLayer
@@ -1533,6 +1648,8 @@ export class EffectRouteBuilder<
       // kept or encoded.
       const observedForm: ObservedFormHolderCell | undefined =
         !SAFE_METHODS.has(c.req.method) && observesForms(c.env) ? {} : undefined
+      const observedValidation: ObservedValidationHolderCell | undefined =
+        defenseObserved ? {} : undefined
 
       // The route's purges and any the action asked for with purgeCache run
       // once, after the action succeeds, so a failed purge fails it, and
@@ -1551,6 +1668,13 @@ export class EffectRouteBuilder<
         )
       )
 
+      if (defenseObserved) {
+        handlerEffect = handlerEffect.pipe(
+          Effect.provideService(ObservedValidationHolder, observedValidation),
+          Effect.provideService(ObservedDefenseHolder, webCtx)
+        )
+      }
+
       // The route runtime owns every provided Layer until background work has
       // settled, including scoped services added with route.provide().
       // SAFETY: the route's Services type admits only actions whose
@@ -1568,6 +1692,14 @@ export class EffectRouteBuilder<
         // A job routes.run sent here whose services failed before it ran
         // rejects with their failure, not with the error page's status.
         response = await runEffectWithRuntime(handlerEffect, c, routeRuntime, (exit) => {
+          if (observedValidation !== undefined) {
+            if (observedValidation.undeclaredFields !== undefined) {
+              webCtx.defenseUndeclaredFields = observedValidation.undeclaredFields
+            }
+            if (observedValidation.input !== undefined) {
+              webCtx.defenseInput = observedValidation.input
+            }
+          }
           if (Exit.isFailure(exit)) runJobs.get(c.req.raw)?.done(exit)
         })
         // The response with every cookie and header the request queued, so
@@ -1576,10 +1708,12 @@ export class EffectRouteBuilder<
         // what that work writes to it after is refused, never dropped.
         response = holdUntilSent(c, finishResponse(c, response))
       } finally {
+        if (observedValidation !== undefined) observedValidation.input = undefined
+        webCtx.defenseInput = undefined
         await disposeRequestRuntime(c, routeRuntime)
       }
 
-      return applyRouteCacheOption(response, cacheOption, {
+      const finalResponse = applyRouteCacheOption(response, cacheOption, {
         method: c.req.method,
         isPartialReload: isPartialReloadRequest((name) => c.req.header(name)),
         hasPrivateRequestState: () => hasPrivateRequestState(c),
@@ -1593,6 +1727,12 @@ export class EffectRouteBuilder<
           console.warn(`[@popcomputer/web] Route '${c.req.path}' ${warning}`)
         },
       })
+
+      if (defenseObserved) {
+        await emitRequestCompleted(c.env, webCtx, c.req.method, finalResponse.status)
+      }
+
+      return finalResponse
     }
   }
 
@@ -1701,6 +1841,9 @@ export class EffectRouteBuilder<
       params: options?.params,
       endpoint,
       input,
+      ...(options?.sensitive === true || this.layers.some((layer) => layerFactOf(layer) === 'sensitive')
+        ? { sensitive: true as const }
+        : {}),
     })
 
     // Register with Hono - apply middlewares before the Effect handler

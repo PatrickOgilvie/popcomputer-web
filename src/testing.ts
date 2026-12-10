@@ -24,7 +24,11 @@ import type { ErrorPageProps, FlashData, PagePropsFor } from './react.js'
 import { ErrorResponse, errorResponseWith, type ErrorResponseBody } from './effect/error-response.js'
 import type { AiBinding } from './effect/ai.js'
 import { MAIL_KIND_HEADER } from './effect/mail.js'
-import type { PopcomputerObserverBinding } from './effect/observer.js'
+import type {
+  PopcomputerForeignRecordEvent,
+  PopcomputerObserverBinding,
+  PopcomputerRequestObservedEvent,
+} from './effect/observer.js'
 import { getAppWorkflowRegistry, type RouteRegistry } from './effect/route-registry.js'
 import { workflowStepHandlerForApp } from './effect/routing.js'
 import {
@@ -1977,6 +1981,8 @@ export class TestObserver implements PopcomputerObserverBinding {
   #forms: ObservedForm[] = []
   #emails: ObservedEmail[] = []
   #aiCalls: ObservedAiCall[] = []
+  #requests: PopcomputerRequestObservedEvent[] = []
+  #foreignRecords: PopcomputerForeignRecordEvent[] = []
   #failure: unknown = undefined
 
   async formCommitted(event: ObservedForm): Promise<void> {
@@ -1997,6 +2003,18 @@ export class TestObserver implements PopcomputerObserverBinding {
     this.#aiCalls.push(JSON.parse(JSON.stringify(event)) as ObservedAiCall)
   }
 
+  async requestCompleted(event: PopcomputerRequestObservedEvent): Promise<void> {
+    if (this.#failure !== undefined) throw this.#failure
+
+    this.#requests.push(JSON.parse(JSON.stringify(event)) as PopcomputerRequestObservedEvent)
+  }
+
+  async observeForeignRecord(event: PopcomputerForeignRecordEvent): Promise<void> {
+    if (this.#failure !== undefined) throw this.#failure
+
+    this.#foreignRecords.push(JSON.parse(JSON.stringify(event)) as PopcomputerForeignRecordEvent)
+  }
+
   /** Committed form observations, oldest first. */
   forms(): ReadonlyArray<ObservedForm> {
     return [...this.#forms]
@@ -2012,11 +2030,23 @@ export class TestObserver implements PopcomputerObserverBinding {
     return [...this.#aiCalls]
   }
 
+  /** Completed request observations, oldest first. */
+  requests(): ReadonlyArray<PopcomputerRequestObservedEvent> {
+    return [...this.#requests]
+  }
+
+  /** Foreign-record observations, oldest first. */
+  foreignRecords(): ReadonlyArray<PopcomputerForeignRecordEvent> {
+    return [...this.#foreignRecords]
+  }
+
   /** Clear recorded observations and reset any injected failure. */
   clear(): void {
     this.#forms = []
     this.#emails = []
     this.#aiCalls = []
+    this.#requests = []
+    this.#foreignRecords = []
     this.#failure = undefined
   }
 

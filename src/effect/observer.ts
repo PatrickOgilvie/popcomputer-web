@@ -9,12 +9,55 @@
  */
 
 import { Cause, Context, DateTime, Effect, Option, Predicate, Redacted, Schema as S } from 'effect'
+import type { WebRequestContext } from '../request-context.js'
+import { ErrorCodes } from './error-catalog.js'
 import { observeOrLog } from './error-observer.js'
 import { sensitiveFieldNamesOf, stripSensitiveFields } from './schema.js'
 import { BindingsService, ExecutionContextService } from './services.js'
 
 /** Binding name Popcomputer injects on the hosted Worker's env. */
 export const POPCOMPUTER_OBSERVER_BINDING = 'POPCOMPUTER_OBSERVER'
+
+/** Why the framework refused a request, reported to `POPCOMPUTER_OBSERVER.requestCompleted`. */
+export type RefusalKind =
+  | 'unknown_route'
+  | 'missing_record'
+  | 'sign_in_refused'
+  | 'sign_in_failed'
+  | 'unauthorized'
+  | 'forbidden'
+  | 'origin_refused'
+  | 'invalid_input'
+  | 'body_too_large'
+  | 'rate_limited'
+
+/** Request-level observation emitted synchronously at response completion when `requestCompleted` is bound. */
+export interface PopcomputerRequestObservedEvent {
+  readonly routeId?: string
+  readonly routePath?: string
+  readonly method: string
+  readonly status: number
+  readonly answers?: 'page' | 'json'
+  readonly visitors?: 'anyone' | 'signed-in' | 'guests'
+  readonly sensitive?: boolean
+  readonly refusal?: RefusalKind
+  readonly signals: {
+    readonly undeclaredFields: ReadonlyArray<string>
+    readonly malformedParams: ReadonlyArray<string>
+    readonly guardRefused: boolean
+    readonly noted: ReadonlyArray<{ readonly name: string; readonly key?: string }>
+  }
+  readonly userId?: string
+}
+
+/** Post-response observation emitted inside `waitUntil` when an `ownedBy` miss exists under another owner. */
+export interface PopcomputerForeignRecordEvent {
+  readonly routeId?: string
+  readonly routePath: string
+  readonly method: string
+  readonly key: string
+  readonly userId: string
+}
 
 /**
  * Optional host runtime observer binding (`POPCOMPUTER_OBSERVER`).
@@ -63,6 +106,8 @@ export interface PopcomputerObserverBinding {
     readonly output: Readonly<Record<string, unknown>>
     readonly occurredAt: string
   }): Promise<void>
+  requestCompleted?(event: PopcomputerRequestObservedEvent): Promise<void>
+  observeForeignRecord?(event: PopcomputerForeignRecordEvent): Promise<void>
 }
 
 /**
@@ -92,6 +137,279 @@ export const ObservedFormHolder = Context.Reference<ObservedFormHolderCell | und
 
 /** Whether `bindings` carry an observer with `formCommitted`, so a route records its form's input. */
 export const observesForms = (bindings: unknown): boolean => readObserverMethod(bindings, 'formCommitted') !== undefined
+
+/** Per-request mutable cell capturing validation signals only when `requestCompleted` is bound. */
+export interface ObservedValidationHolderCell {
+  undeclaredFields?: string[]
+  input?: Readonly<Record<string, unknown>>
+}
+
+/**
+ * Request-scoped holder for validation observation. A route gives one only
+ * when `POPCOMPUTER_OBSERVER.requestCompleted` is bound; otherwise it is
+ * `undefined`, and neither undeclared fields nor raw input are kept.
+ */
+export const ObservedValidationHolder = Context.Reference<ObservedValidationHolderCell | undefined>(
+  '@popcomputer/web/ObservedValidationHolder',
+  { defaultValue: () => undefined }
+)
+
+/** Per-request defense observation fields shared with `WebRequestContext<E>` without variance in `E`. */
+export type ObservedWebRequestContext = Pick<
+  WebRequestContext,
+  | 'visitor'
+  | 'authUser'
+  | 'defenseObserved'
+  | 'defenseRoute'
+  | 'defenseRefusal'
+  | 'defenseUndeclaredFields'
+  | 'defenseMalformedParams'
+  | 'defenseGuardDeciding'
+  | 'defenseGuardRefused'
+  | 'defenseNoted'
+  | 'defenseInput'
+  | 'defenseRouteParams'
+  | 'defenseEmitted'
+  | 'defenseUserId'
+>
+
+/**
+ * Request-scoped holder exposing `WebRequestContext` to Effect auth seams only
+ * when `POPCOMPUTER_OBSERVER.requestCompleted` is bound; otherwise `undefined`.
+ */
+export const ObservedDefenseHolder = Context.Reference<ObservedWebRequestContext | undefined>(
+  '@popcomputer/web/ObservedDefenseHolder',
+  { defaultValue: () => undefined }
+)
+
+/** Whether `bindings` carry an observer with `requestCompleted`. */
+export const observesRequests = (bindings: unknown): boolean => readObserverMethod(bindings, 'requestCompleted') !== undefined
+
+/** Whether `bindings` carry an observer with `observeForeignRecord`. */
+export const observesForeignRecords = (bindings: unknown): boolean => readObserverMethod(bindings, 'observeForeignRecord') !== undefined
+
+const DEFENSE_NOTES_MOST = 16
+const INPUT_GUESSED_SIGNAL = 'input.guessed'
+
+/** Hex-encoded SHA-256 digest via WebCrypto so sensitive signal keys are never kept raw. */
+export function sha256Hex(text: string): Promise<string> {
+  return crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)).then((buffer) =>
+    [...new Uint8Array(buffer)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
+  )
+}
+
+/** Note a defense signal on `webCtx`, SHA-256 hashing `rawKey` when provided (capped at 16 entries). */
+export function noteDefenseSignal(
+  webCtx: ObservedWebRequestContext,
+  name: string,
+  rawKey?: string
+): Promise<void> {
+  const notes = (webCtx.defenseNoted ??= [])
+
+  if (notes.length >= DEFENSE_NOTES_MOST) return Promise.resolve()
+
+  if (rawKey === undefined) {
+    notes.push({ name })
+
+    return Promise.resolve()
+  }
+
+  return sha256Hex(rawKey).then((key) => {
+    if (notes.length < DEFENSE_NOTES_MOST) notes.push({ name, key })
+  })
+}
+
+function refusedFieldsOf(error: unknown, params: Readonly<Record<string, string>>): ReadonlyArray<string> | undefined {
+  if (Predicate.isTagged(error, 'ValidationError')) {
+    if (Reflect.get(error, 'code') !== undefined) return undefined
+
+    const errors: unknown = Reflect.get(error, 'errors')
+
+    return Predicate.isObject(errors) ? Object.keys(errors).map((field) => field.split('.')[0] ?? field) : []
+  }
+
+  if (Predicate.isTagged(error, 'NotFoundError')) {
+    const resource: unknown = Reflect.get(error, 'resource')
+
+    return Predicate.isString(resource) && Object.hasOwn(params, resource) ? undefined : []
+  }
+
+  return undefined
+}
+
+/**
+ * Note `input.guessed` when an action refuses submitted values with an un-coded
+ * `ValidationError` or an action `NotFoundError`. No-op unless `defenseInput` was captured.
+ */
+export function noteRefusedInput(webCtx: ObservedWebRequestContext, error: unknown): Promise<void> {
+  const input = webCtx.defenseInput
+  const refused = input === undefined ? undefined : refusedFieldsOf(error, webCtx.defenseRouteParams ?? {})
+
+  if (input === undefined || refused === undefined) return Promise.resolve()
+
+  const named = [...new Set(refused)].filter((field) => Object.hasOwn(input, field))
+  const fields = (named.length > 0 ? named : Object.keys(input)).sort()
+
+  if (fields.length === 0) return Promise.resolve()
+
+  const route = webCtx.defenseRoute
+  const rawPayload = fields
+    .map((field) => {
+      const value = input[field]
+      const text = typeof value === 'string' ? value : JSON.stringify(value) ?? ''
+
+      return `${field}=${text}`
+    })
+    .join('&')
+
+  return noteDefenseSignal(webCtx, INPUT_GUESSED_SIGNAL, `${route?.routeId ?? ''} ${route?.routePath ?? ''} ${rawPayload}`)
+}
+
+/** Map a typed framework error to its `RefusalKind`, or `undefined` when it is not a client refusal. */
+export function refusalOfError(error: unknown): RefusalKind | undefined {
+  if (!Predicate.hasProperty(error, '_tag')) return undefined
+
+  switch (error._tag) {
+    case 'NotFoundError':
+      return Predicate.hasProperty(error, 'resource') && error.resource === 'page' ? 'unknown_route' : 'missing_record'
+    case 'UnauthorizedError':
+      return 'unauthorized'
+    case 'ForbiddenError':
+      return 'forbidden'
+    case 'ValidationError':
+      return Predicate.hasProperty(error, 'code') && error.code === ErrorCodes.VAL_007_BODY_TOO_LARGE
+        ? 'body_too_large'
+        : 'invalid_input'
+    case 'AuthRateLimitError':
+      return Predicate.hasProperty(error, 'limitedBy') && error.limitedBy === 'account' ? undefined : 'sign_in_refused'
+    case 'HttpError': {
+      const status: unknown = Predicate.hasProperty(error, 'status') ? error.status : undefined
+
+      return status === 413 ? 'body_too_large' : status === 429 ? 'rate_limited' : undefined
+    }
+    default:
+      return undefined
+  }
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (typeof value === 'object' || typeof value === 'function') && value !== null && typeof Reflect.get(value, 'then') === 'function'
+}
+
+function resolveObservedUserId(webCtx: ObservedWebRequestContext): string | undefined {
+  const authUser: unknown = webCtx.visitor?._tag === 'Member' ? webCtx.visitor.user : webCtx.authUser
+  const user: unknown = authUser instanceof Object ? Reflect.get(authUser, 'user') : undefined
+  const id: unknown = user instanceof Object ? Reflect.get(user, 'id') : undefined
+
+  if (typeof id === 'string' || typeof id === 'number' || typeof id === 'bigint') return String(id)
+
+  return webCtx.defenseUserId
+}
+
+/**
+ * Emit `POPCOMPUTER_OBSERVER.requestCompleted` synchronously (awaiting only if
+ * it returns a Promise) before the response is returned. Guarantees at most one
+ * emission per request and zero work when `requestCompleted` is unbound.
+ */
+export function emitRequestCompleted(
+  bindings: unknown,
+  webCtx: ObservedWebRequestContext,
+  method: string,
+  status: number
+): Promise<void> {
+  if (webCtx.defenseEmitted === true) return Promise.resolve()
+
+  const target = readObserverMethod(bindings, 'requestCompleted')
+
+  if (target === undefined) return Promise.resolve()
+
+  webCtx.defenseEmitted = true
+  webCtx.defenseInput = undefined
+
+  const route = webCtx.defenseRoute
+  const userId = resolveObservedUserId(webCtx)
+  const event: PopcomputerRequestObservedEvent = {
+    ...(route !== undefined && {
+      ...(route.routeId !== undefined && { routeId: route.routeId }),
+      routePath: route.routePath,
+      answers: route.answers,
+      visitors: route.visitors,
+      ...(route.sensitive === true && { sensitive: true }),
+    }),
+    method,
+    status,
+    ...(webCtx.defenseRefusal !== undefined && { refusal: webCtx.defenseRefusal }),
+    signals: {
+      undeclaredFields: webCtx.defenseUndeclaredFields ?? [],
+      malformedParams: webCtx.defenseMalformedParams ?? [],
+      guardRefused: webCtx.defenseGuardRefused === true,
+      noted: webCtx.defenseNoted ?? [],
+    },
+    ...(userId !== undefined && { userId }),
+  }
+
+  const reportFailure = (cause: unknown): Promise<void> =>
+    Effect.runPromise(
+      observeOrLog(
+        {
+          source: 'framework',
+          handling: 'handled',
+          kind: 'failure',
+          error: cause,
+          metadata: {
+            operation: 'popcomputer.observe.request',
+            ...(event.routeId !== undefined && { routeId: event.routeId }),
+          },
+        },
+        'Popcomputer observer requestCompleted failed'
+      )
+    )
+
+  try {
+    const result: unknown = target.fn.call(target.observer, event)
+
+    return isPromiseLike(result) ? Promise.resolve(result).then(() => undefined, reportFailure) : Promise.resolve()
+  } catch (cause) {
+    return reportFailure(cause)
+  }
+}
+
+/**
+ * Emit `POPCOMPUTER_OBSERVER.observeForeignRecord` inside an already-scheduled
+ * `waitUntil` task once an `ownedBy` miss is confirmed to belong to another owner.
+ */
+export function notifyForeignRecord(event: PopcomputerForeignRecordEvent): Effect.Effect<void, never> {
+  return Effect.gen(function* () {
+    const maybeBindings = yield* Effect.serviceOption(BindingsService)
+
+    if (Option.isNone(maybeBindings)) return
+
+    const target = readObserverMethod(maybeBindings.value, 'observeForeignRecord')
+
+    if (target === undefined) return
+
+    yield* Effect.tryPromise({
+      try: () => Promise.resolve(target.fn.call(target.observer, event)),
+      catch: (cause) => cause,
+    }).pipe(
+      Effect.catchCause((cause) =>
+        observeOrLog(
+          {
+            source: 'framework',
+            handling: 'handled',
+            kind: 'failure',
+            error: Cause.squash(cause),
+            metadata: {
+              operation: 'popcomputer.observe.foreign_record',
+              ...(event.routeId !== undefined && { routeId: event.routeId }),
+            },
+          },
+          'Popcomputer observer observeForeignRecord failed'
+        )
+      )
+    )
+  }).pipe(Effect.ignoreCause)
+}
 
 /** Convert an unknown value into a plain record for observer payloads. */
 export function toPlainRecord(value: unknown): Record<string, unknown> {
@@ -164,7 +482,7 @@ function readObserverCandidate(bindings: unknown): unknown {
 function readObserverMethod<Name extends keyof PopcomputerObserverBinding>(
   bindings: unknown,
   method: Name
-): { readonly observer: PopcomputerObserverBinding; readonly fn: PopcomputerObserverBinding[Name] } | undefined {
+): { readonly observer: PopcomputerObserverBinding; readonly fn: NonNullable<PopcomputerObserverBinding[Name]> } | undefined {
   const candidate = readObserverCandidate(bindings)
 
   if (!Predicate.isObject(candidate)) return undefined
@@ -177,7 +495,7 @@ function readObserverMethod<Name extends keyof PopcomputerObserverBinding>(
     // SAFETY: We verified `candidate` is an object and `candidate[method]` is a function.
     observer: candidate as unknown as PopcomputerObserverBinding,
     // SAFETY: Verified as function above.
-    fn: fn as unknown as PopcomputerObserverBinding[Name],
+    fn: fn as unknown as NonNullable<PopcomputerObserverBinding[Name]>,
   }
 }
 

@@ -38,6 +38,7 @@ import {
   type EffectErrorEvent,
 } from './error-observer.js'
 import { openWebContext } from '../request-context.js'
+import { noteRefusedInput, observesRequests, refusalOfError } from './observer.js'
 import { reportThrough } from './report.js'
 
 /**
@@ -198,8 +199,30 @@ export async function renderErrorResponse<E extends Env>(
 
   const context = captureErrorContext(c)
   const isDev = showsDevelopmentErrors(c, config)
+  const webCtx = openWebContext(c)
 
-  const format = openWebContext(c).jsonApi === true || answersErrorAsJson(createFormatDetectionContext(c)) ? 'json' : 'page'
+  const format = webCtx.jsonApi === true || answersErrorAsJson(createFormatDetectionContext(c)) ? 'json' : 'page'
+
+  if (webCtx.defenseObserved === undefined) {
+    webCtx.defenseObserved = observesRequests(c.env)
+  }
+
+  if (webCtx.defenseObserved === true) {
+    if ((webCtx.defenseGuardDeciding ?? 0) > 0) {
+      webCtx.defenseGuardRefused = true
+    }
+
+    // A page visit redirected to sign in (or home) is not a client refusal;
+    // a JSON client's 401 is reported as 'unauthorized'.
+    if (!(answer === 'sign-in' && format === 'page')) {
+      if (webCtx.defenseRefusal === undefined) {
+        await noteRefusedInput(webCtx, error)
+      }
+      webCtx.defenseRefusal ??= refusalOfError(error)
+    }
+
+    webCtx.defenseInput = undefined
+  }
 
   const structured = known ?? toStructuredError(error, context)
 

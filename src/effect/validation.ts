@@ -6,12 +6,13 @@
 
 import { nestFields } from './form-fields.js'
 import { Effect, Predicate, Schema as S, SchemaIssue } from 'effect'
-import type { ParseOptions } from 'effect/SchemaAST'
+import { isObjects, isSuspend, isUnion, type AST, type ParseOptions } from 'effect/SchemaAST'
 import { RequestService, type RequestContext } from './services.js'
 import { ValidationError } from './errors.js'
 import type { FieldError } from './error-types.js'
 import { ErrorCodes, type ErrorCode } from './error-catalog.js'
 import { BodyTooLarge, DEFAULT_BODY_LIMIT, formatBytes, readBody } from './body-limit.js'
+import { ObservedValidationHolder, type ObservedValidationHolderCell } from './observer.js'
 
 const BODYLESS_METHODS = new Set(['GET', 'HEAD'])
 
@@ -244,18 +245,71 @@ function queryFields(request: RequestContext): Record<string, unknown> {
   ])))
 }
 
-function getValidationDataWithOptions(
+const UNDECLARED_FIELDS_MOST = 32
+
+function astFieldNames(ast: AST, seen = new Set<AST>()): readonly string[] {
+  if (seen.has(ast)) return []
+  seen.add(ast)
+
+  if (isSuspend(ast)) return astFieldNames(ast.thunk(), seen)
+
+  if (isObjects(ast)) {
+    if (ast.indexSignatures.length > 0 && ast.propertySignatures.length === 0) return []
+
+    return ast.propertySignatures
+      .filter((prop): prop is typeof prop & { readonly name: string } => typeof prop.name === 'string')
+      .map((prop) => prop.name)
+  }
+
+  if (isUnion(ast)) {
+    return [...new Set(ast.types.flatMap((member) => astFieldNames(member, seen)))]
+  }
+
+  return []
+}
+
+function declaredBodyFieldNames(schema: S.Top): readonly string[] {
+  return astFieldNames(S.toEncoded(schema).ast)
+}
+
+function recordObservedUndeclaredFields(
+  holder: ObservedValidationHolderCell,
+  bodyKeys: readonly string[],
+  schema: S.Top
+): void {
+  const declared = declaredBodyFieldNames(schema)
+
+  if (declared.length === 0) return
+
+  const declaredSet = new Set(declared)
+  const existing = holder.undeclaredFields ?? []
+  const existingSet = new Set(existing)
+
+  for (const key of bodyKeys) {
+    if (existing.length >= UNDECLARED_FIELDS_MOST) break
+    if (!declaredSet.has(key) && !existingSet.has(key)) {
+      existing.push(key)
+      existingSet.add(key)
+    }
+  }
+
+  if (existing.length > 0) holder.undeclaredFields = existing
+}
+
+function getValidationDataWithObserved(
   config?: RequestValidationOptions,
   bodyLimit?: number
-): Effect.Effect<RequestData, ValidationError, RequestService> {
+): Effect.Effect<{ readonly data: RequestData; readonly bodyKeys: readonly string[] | undefined }, ValidationError, RequestService> {
   return Effect.gen(function* () {
     const request = yield* RequestService
+    const holder = yield* ObservedValidationHolder
     const { order, onConflict } = normalizeRequestValidationOptions(config)
 
     const routeParams = order.includes('params') ? request.params() : {}
     const queryParams = order.includes('query') ? queryFields(request) : {}
 
     let body: RequestData = {}
+    let bodyKeys: readonly string[] | undefined
 
     if (
       order.includes('body') &&
@@ -286,6 +340,15 @@ function getValidationDataWithOptions(
       }
 
       body = parsed
+      if (holder !== undefined) {
+        bodyKeys = Object.keys(parsed).filter((key) => key !== '__proto__')
+      }
+    }
+
+    if (holder !== undefined) {
+      holder.input = holder.input === undefined
+        ? { ...queryParams, ...body }
+        : { ...holder.input, ...queryParams, ...body }
     }
 
     const sourceData = {
@@ -294,10 +357,12 @@ function getValidationDataWithOptions(
       body,
     } satisfies Record<RequestValidationSource, RequestData>
 
-    return yield* mergeRequestSources(
+    const data = yield* mergeRequestSources(
       order.map((source) => ({ source, data: sourceData[source] })),
       onConflict
     )
+
+    return { data, bodyKeys }
   })
 }
 
@@ -615,6 +680,17 @@ export const validateUnknown = Effect.fn('Web.validateUnknown')(function* <A, I,
   data: Input,
   options: ValidateOptions = {}
 ) {
+  const holder = yield* ObservedValidationHolder
+
+  if (holder !== undefined && holder.input === undefined && Predicate.isObject(data)) {
+    holder.input = data as Readonly<Record<string, unknown>>
+    recordObservedUndeclaredFields(
+      holder,
+      Object.keys(data).filter((key) => key !== '__proto__'),
+      schema
+    )
+  }
+
   return yield* runValidation(schema, data, options)
 })
 
@@ -627,7 +703,17 @@ export const validateRequest = Effect.fn('Web.validateRequest')(function* <A, I>
   options: ValidateOptions = {}
 ) {
   const redirectTo = options.redirectTo
-  const validated = Effect.flatMap(getValidationDataWithOptions(options.request, options.bodyLimit), (data) => validateUnknown(schema, data, options))
+  const holder = yield* ObservedValidationHolder
+  const validated = Effect.flatMap(
+    getValidationDataWithObserved(options.request, options.bodyLimit),
+    ({ data, bodyKeys }) => {
+      if (holder !== undefined && bodyKeys !== undefined) {
+        recordObservedUndeclaredFields(holder, bodyKeys, schema)
+      }
+
+      return runValidation(schema, data, options)
+    }
+  )
 
   return yield* redirectTo === undefined
     ? validated

@@ -415,11 +415,15 @@ function rowStates(limits: ActiveSignInLimits, table: SignInCountsTable, now: nu
   }
 }
 
-const refused = (retryAfterMillis: number) =>
-  new AuthRateLimitError({ retryAfterSeconds: Math.max(1, Math.ceil(retryAfterMillis / 1000)), cause: undefined })
+const refused = (retryAfterMillis: number, limitedBy?: 'address' | 'account') =>
+  new AuthRateLimitError({
+    retryAfterSeconds: Math.max(1, Math.ceil(retryAfterMillis / 1000)),
+    cause: undefined,
+    ...(limitedBy !== undefined && { limitedBy }),
+  })
 
 /** Count one call on the Rate Limiting binding; a refusal fails with AuthRateLimitError. */
-const limit = (limits: ActiveSignInLimits, key: string): Effect.Effect<void, AuthRateLimitError> => {
+const limit = (limits: ActiveSignInLimits, key: string, limitedBy: 'address' | 'account'): Effect.Effect<void, AuthRateLimitError> => {
   const limiter = limits.limiter
 
   if (limiter === undefined) {
@@ -430,7 +434,7 @@ const limit = (limits: ActiveSignInLimits, key: string): Effect.Effect<void, Aut
   }
 
   return Effect.promise(() => limiter.limit({ key })).pipe(
-    Effect.flatMap((outcome) => outcome.success ? Effect.void : Effect.fail(refused(60_000)))
+    Effect.flatMap((outcome) => outcome.success ? Effect.void : Effect.fail(refused(60_000, limitedBy)))
   )
 }
 
@@ -550,7 +554,7 @@ export function withinSignInLimits<E, R>(
 
     const limits = configured.value
 
-    yield* limit(limits, `address:${addressRange(attempt.address, limits.ipv6Prefix)}`)
+    yield* limit(limits, `address:${addressRange(attempt.address, limits.ipv6Prefix)}`, 'address')
 
     if (attempt.account === undefined || !isPasswordSignIn(attempt.path)) return yield* call
 
@@ -565,7 +569,7 @@ export function withinSignInLimits<E, R>(
 
     const key = yield* accountKey(attempt.account)
 
-    yield* limit(limits, key)
+    yield* limit(limits, key, 'account')
 
     const db = yield* countsDatabase
     const { eq, sql } = yield* drizzle
@@ -589,7 +593,7 @@ export function withinSignInLimits<E, R>(
     if (counted.length === 0) {
       const [row] = yield* readCounts(db, (counts) => counts.select({ count: table.count, lastRequest: table.lastRequest }).from(table).where(eq(table.key, key)).limit(1))
 
-      return yield* Effect.fail(refused(row === undefined ? 0 : row.lastRequest + cooldownAfter(limits, row.count) - now))
+      return yield* Effect.fail(refused(row === undefined ? 0 : row.lastRequest + cooldownAfter(limits, row.count) - now, 'account'))
     }
 
     const response = yield* call

@@ -99,7 +99,12 @@ export type {
   DeclaredAuth,
 } from './web-json.js'
 
-export type { PopcomputerObserverBinding } from './effect/observer.js'
+export type {
+  PopcomputerObserverBinding,
+  PopcomputerRequestObservedEvent,
+  PopcomputerForeignRecordEvent,
+  RefusalKind,
+} from './effect/observer.js'
 export type {
   WorkflowBinding,
   WorkflowStepCall,

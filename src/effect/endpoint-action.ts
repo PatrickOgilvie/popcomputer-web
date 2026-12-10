@@ -14,6 +14,7 @@ import type {
   EndpointSuccess,
 } from '../endpoint.js'
 import { HttpError, type UnauthorizedError, type ValidationError } from './errors.js'
+import { ObservedValidationHolder } from './observer.js'
 import { json, noContent } from './responses.js'
 import { authorize, RequestService, type ResponseFactoryService } from './services.js'
 import { validateRequest, validateUnknown } from './validation.js'
@@ -111,7 +112,9 @@ export function endpointAction<const Ep extends Endpoint, Err, R>(
     }
 
     if (spec.headers !== undefined) {
-      input.headers = yield* validateUnknown(spec.headers, headerFields(request.headers))
+      input.headers = yield* validateUnknown(spec.headers, headerFields(request.headers)).pipe(
+        Effect.provideService(ObservedValidationHolder, undefined)
+      )
     }
 
     // SAFETY: input holds the path's parameters and each part the spec

@@ -8,9 +8,10 @@ import { CookieService, type Cookie } from './cookies.js'
 import { ResponseHeaders } from './response-headers.js'
 import type { Jsonify } from './pages.js'
 import type { PathTarget } from '../paths.js'
-import { Cause, Effect, Exit, Layer, Option, Schema as S } from 'effect'
+import { Cause, Effect, Exit, Layer, Option, Predicate, Schema as S } from 'effect'
 import type { MiddlewareHandler, Env } from 'hono'
 import { AuthUserService, AuthService, PageService, RequestService, type AuthType, type AuthUser } from './services.js'
+import { ObservedDefenseHolder, noteDefenseSignal, type ObservedWebRequestContext } from './observer.js'
 import {
   InvalidAuthSession,
   HttpError,
@@ -892,6 +893,57 @@ function signedInToMove(path: string, tokens: ReadonlyArray<unknown>): Effect.Ef
   )
 }
 
+const AUTH_RESET_ASKED = 'auth.reset_asked'
+const AUTH_SIGN_UP = 'auth.sign_up'
+const AUTH_CODE_FAILED = 'auth.code_failed'
+
+const SENDS_TO = new Set([
+  '/request-password-reset',
+  '/forget-password',
+  '/sign-in/magic-link',
+  '/email-otp/send-verification-otp',
+  '/send-verification-email',
+  '/phone-number/send-otp',
+])
+
+const CHECKS_CODE = new Set([
+  '/two-factor/verify-totp',
+  '/two-factor/verify-otp',
+  '/two-factor/verify-backup-code',
+  '/sign-in/email-otp',
+])
+
+const sendsTo = (path: string): boolean => SENDS_TO.has(path)
+
+function authSignalOf(path: string, body: unknown, status: number): { readonly name: string; readonly key?: string } | undefined {
+  if (SENDS_TO.has(path)) {
+    const named: unknown = Predicate.hasProperty(body, 'email')
+      ? body.email
+      : Predicate.hasProperty(body, 'phoneNumber')
+        ? body.phoneNumber
+        : undefined
+
+    return { name: AUTH_RESET_ASKED, key: Predicate.isString(named) ? named.trim().toLowerCase() : '' }
+  }
+
+  if (path.startsWith('/sign-up/')) return status < 400 ? { name: AUTH_SIGN_UP } : undefined
+
+  return CHECKS_CODE.has(path) && status >= 400 && status !== 429 ? { name: AUTH_CODE_FAILED } : undefined
+}
+
+function noteAuthSignal(
+  defense: ObservedWebRequestContext | undefined,
+  path: string,
+  body: unknown,
+  status: number
+): Effect.Effect<void> {
+  if (defense === undefined) return Effect.void
+
+  const signal = authSignalOf(path, body, status)
+
+  return signal === undefined ? Effect.void : Effect.promise(() => noteDefenseSignal(defense, signal.name, signal.key))
+}
+
 /** Call an endpoint through the handler, with its failures classified and its cookies kept for the response. */
 function callEndpoint(
   name: string,
@@ -913,6 +965,7 @@ function callEndpoint(
 
     const options = yield* Effect.promise(() => optionsOf(auth))
     const attempt = yield* signInAttempt(path, raw.headers, accountOf(path, input.body, options))
+    const defense = yield* ObservedDefenseHolder
 
     const response = yield* withinSignInLimits(
       attempt,
@@ -920,8 +973,16 @@ function callEndpoint(
       options
     ).pipe(
       Effect.flatMap(inspectBetterAuthResponse),
+      Effect.tapError((failure) => {
+        if (defense === undefined || failure._tag !== 'BetterAuthRequestRejected') return Effect.void
+        if (isPasswordSignIn(path) && failure.error.status === 401) defense.defenseRefusal ??= 'sign_in_failed'
+
+        return noteAuthSignal(defense, path, input.body, failure.error.status ?? 400)
+      }),
       Effect.mapError((failure) => failure instanceof AuthRateLimitError ? failure : toAuthActionError(failure, errors))
     )
+
+    if (defense !== undefined) yield* noteAuthSignal(defense, path, input.body, response.status)
 
     // Once Better Auth has signed the visitor in, its session cookie reaches
     // whatever response the request ends with, even if the action fails
@@ -1166,11 +1227,14 @@ export function betterAuthHandler(
     // body read within the limit, in a request of its own; `raw` stays the
     // request the framework knows.
     const forwarded = yield* withinBodyLimit(raw, limit)
+    const defense = yield* ObservedDefenseHolder
     // The body, for the endpoints the framework checks; the handler then
     // reads it itself. One the framework cannot read is refused, so Better
     // Auth never reads a body the checks did not see.
     const checked = isPasswordSignIn(path) || writesUser(path)
-    const read = checked ? yield* Effect.promise(() => bodyOf(forwarded)) : undefined
+    const read = checked || (defense !== undefined && sendsTo(path))
+      ? yield* Effect.promise(() => bodyOf(forwarded))
+      : undefined
 
     if (checked && read === undefined) {
       return yield* new HttpError({ status: 415, message: 'Send this request as JSON or a form.' })
@@ -1229,6 +1293,12 @@ export function betterAuthHandler(
     // error page or JSON envelope, as a failure of the authentication service.
     if (response.status >= 500) {
       return yield* new HttpError({ status: 502, message: 'Authentication service failed.', cause: response })
+    }
+
+    if (defense !== undefined) {
+      if (response.status === 429) defense.defenseRefusal ??= 'sign_in_refused'
+      if (isPasswordSignIn(path) && response.status === 401) defense.defenseRefusal ??= 'sign_in_failed'
+      yield* noteAuthSignal(defense, path, body, response.status)
     }
 
     return response
