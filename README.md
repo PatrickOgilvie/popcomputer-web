@@ -95,7 +95,8 @@ Auth:
 - [Better Auth's tables](docs/auth-tables.md): on Postgres and on Cloudflare D1
 - [Signing in and out](docs/sign-in.md): sign-in and sign-up actions, guest and auth guards, `betterAuthHandler`
 - [The session cookie cache](docs/session-cookie-cache.md): what `session.cookieCache` costs, and how to keep it
-- [Proving an address](docs/proving-addresses.md): the emailed link, and the way back to one
+- [Proving an address](docs/proving-addresses.md): the emailed link, the page that asks for the sign-up's password, and the way back to one
+- [The hooks that prove an address](docs/address-hooks.md): Better Auth's hooks that give an unproven address to its latest sign-up, and refuse a link alone
 - [Better Auth's plugins](docs/auth-plugins.md): two-factor, magic links, organizations and OAuth providers
 - [Guards and roles](docs/guards.md): layers that guard routes, and roles on memberships
 

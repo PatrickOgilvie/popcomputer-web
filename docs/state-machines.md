@@ -24,7 +24,7 @@ to check a change against them.
 | The default page cache | `src/page-cache.ts` | per request: dynamic or not; per URL: stored with a deploy's id | a read of a header, binding or the database; the response |
 | The data cache | `src/cache.ts` `cache`, `cacheGet`, `cacheSet`, `invalidateCacheTags` | an entry fresh, stale or expired; a tag's generation | a read, a store, a purge |
 | The session lookup | `src/effect/auth.ts` `loadUserMiddleware` | the request's user, set once before the action; renewal cookies | the lookup, a renewal, a revocation |
-| An address and its links | `docs/auth.md`, `docs/auth-plugins.md`, `tests/better-auth/app.ts` | none, registered, proven; a link's token unused or used | sign-up, the link's page and button, sign-in, change-email |
+| An address and its links | `docs/address-hooks.md`, `docs/proving-addresses.md`, `docs/auth-plugins.md`, `tests/better-auth/fixture.ts`, `tests/better-auth/app.ts` | none, registered with its latest sign-up's pending password, proven; a link's token unused or used | sign-up, a later sign-up for it, the link's page with that password, sign-in, change-email |
 | Application cookies | `src/effect/cookies.ts` | the browser's value; a signed one's signature | `set`, `clear`, the next request |
 | Guards and bound records | `src/effect/routing.ts`, `src/effect/guard.ts` | per guarded binding: undecided, read, decided | a guard's read, its layer built, `bound()` |
 

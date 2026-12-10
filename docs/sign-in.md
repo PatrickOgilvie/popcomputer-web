@@ -72,8 +72,8 @@ returns only paths on this site. A rejection, such as a wrong password or an
 address not yet proven, goes back to the form with the field errors `errors` returns; rate limits and Better Auth
 failures stay separate typed errors. Sign-up works the same way with
 `'signUpEmail'`, after whatever else the action does with the input, and
-signs nobody in until the emailed link proves the address, as
-[Proving an address](proving-addresses.md) shows.
+signs nobody in until the emailed link's page, given the sign-up's password,
+proves the address, as [Proving an address](proving-addresses.md) shows.
 
 Signing out expires the session cookie, and the page `betterAuthLogoutAction`
 redirects to clears Inertia's history (a [JSON client](json.md) gets a 204
@@ -225,26 +225,5 @@ const Login: WebPage<'Auth/Login'> = () => {
 export default Login
 ```
 
-## The page that proves an address
-
-The link a sign-up emails opens this page ([Proving an address](proving-addresses.md)).
-Only its button proves the address, so a mail scanner's fetch proves nothing:
-
-```tsx
-// src/pages/Auth/VerifyEmail.tsx
-import { useForm } from '@inertiajs/react'
-import type { WebPage } from '@popcomputer/web/react'
-import { paths } from '../../paths'
-
-const VerifyEmail: WebPage<'Auth/VerifyEmail'> = ({ token }) => {
-  const form = useForm({ token })
-
-  return (
-    <form onSubmit={(event) => { event.preventDefault(); form.post(paths.verifyEmail) }}>
-      <button type="submit" disabled={form.processing}>Confirm my email address</button>
-    </form>
-  )
-}
-
-export default VerifyEmail
-```
+The page the link a sign-up emails opens, which asks for that sign-up's
+password, is in [Proving an address](proving-addresses.md#the-page).

@@ -10,9 +10,12 @@
 import { Database } from 'bun:sqlite'
 import { betterAuth } from 'better-auth'
 import { drizzleAdapter } from 'better-auth/adapters/drizzle'
-import { createEmailVerificationToken } from 'better-auth/api'
+import { APIError, createEmailVerificationToken } from 'better-auth/api'
+import { hashPassword, verifyJWT, verifyPassword } from 'better-auth/crypto'
 import { admin, bearer, emailOTP, genericOAuth, haveIBeenPwned, magicLink, organization, phoneNumber, twoFactor } from 'better-auth/plugins'
+import { and, eq, exists } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/bun-sqlite'
+import { Option, Schema as S } from 'effect'
 import { betterAuthFields } from '../../src/auth.js'
 import { testOAuthProvider } from '../../src/testing.js'
 import { getTableConfig, index, integer, sqliteTable, text, type SQLiteTable } from 'drizzle-orm/sqlite-core'
@@ -210,31 +213,134 @@ export interface CreateAuthOptions {
   readonly session?: { readonly updateAge?: number; readonly cookieCache?: { readonly enabled: boolean; readonly maxAge?: number } }
   /** Check each sign-up's password against Have I Been Pwned, a plugin that calls another service on every sign-up. */
   readonly checkPwned?: boolean
+  /**
+   * False for a request whose sign-in only checks a pending password, as the
+   * page that confirms an address does: a right one there emails no second link.
+   */
+  readonly sendOnSignIn?: boolean
 }
 
 /** The application's Better Auth secret, which signs its session cookies whatever its template. */
 export const SECRET = 'better-auth-seam-test-secret-with-enough-entropy-0123'
 
+const decodeLink = S.decodeUnknownOption(S.Struct({ email: S.String, updateTo: S.optional(S.String) }))
+
+/**
+ * What an emailed link's token says, when this application signed it within
+ * the hour: the address it was emailed for, and `updateTo` when it moves a
+ * member's account to a new address rather than confirming a sign-up.
+ */
+export async function linkOf(token: string): Promise<{ readonly email: string; readonly updateTo?: string } | undefined> {
+  return Option.getOrUndefined(decodeLink(await verifyJWT(token, SECRET)))
+}
+
+/** The code Better Auth refuses a link with, when the request following it checked no password that is still the account's. */
+export const PASSWORD_NOT_CHECKED = 'PASSWORD_NOT_CHECKED'
+
+const decodeSignUp = S.decodeUnknownOption(S.Struct({ name: S.String, password: S.String, timeZone: S.optional(S.String) }))
+
+/** What a sign-up's request asked for: Better Auth hands the hook the request, not the fields it parsed. */
+async function signUpOf(request: Request | undefined) {
+  try {
+    return request === undefined ? undefined : Option.getOrUndefined(decodeSignUp(await request.json()))
+  } catch {
+    return undefined
+  }
+}
+
+/** The account that holds a member's password. */
+const credentialOf = (userId: string) =>
+  and(eq(schema.account.userId, userId), eq(schema.account.providerId, 'credential'), eq(schema.account.accountId, userId))
+
 export function createAuth(options: CreateAuthOptions) {
   const sendLink = async ({ user, token }: { readonly user: { readonly email: string }; readonly token: string }) => {
     options.outbox.verifications.push({ email: user.email, token })
   }
+  // setupWeb builds Better Auth for each request, so these hold what this
+  // request alone hashed and matched: the password a sign-up chose, and the
+  // hash a sign-in's password was checked against.
+  let hashed: { readonly password: string; readonly hash: string } | undefined
+  let matched: string | undefined
 
   return betterAuth({
     database: drizzleAdapter(options.db, { provider: 'sqlite', schema }),
     baseURL: options.baseURL ?? 'http://localhost',
     secret: SECRET,
-    // docs/auth.md's createAuth: a password signs in only once its address is
-    // proven, and following the link signs nobody in. An address not yet
-    // proven gets a new link when it signs up again or its password is right.
+    // docs/proving-addresses.md's hooks: a password signs in only once its
+    // address is proven, a link proves it only for a request that checked
+    // the password still pending, and following the link signs nobody in.
     emailAndPassword: {
       enabled: true,
       requireEmailVerification: true,
-      onExistingUserSignUp: async ({ user }) => {
-        if (!user.emailVerified) await sendLink({ user, token: await createEmailVerificationToken(SECRET, user.email, undefined, undefined, { userId: user.id }) })
+      password: {
+        hash: async (password) => {
+          const hash = await hashPassword(password)
+          hashed = { password, hash }
+
+          return hash
+        },
+        verify: async (attempt) => {
+          const matches = await verifyPassword(attempt)
+          if (matches) matched = attempt.hash
+
+          return matches
+        },
+      },
+      // An address not yet proven belongs to its latest sign-up: this one's
+      // password, name and time zone replace the earlier one's, in one write
+      // that holds only while the address is unproven, and only then is a new
+      // link sent. A proven address's account is never touched, nor a member
+      // who has no password to replace.
+      onExistingUserSignUp: async ({ user }, request) => {
+        const signUp = await signUpOf(request)
+        if (signUp === undefined) return
+
+        const password = hashed?.password === signUp.password ? hashed.hash : await hashPassword(signUp.password)
+        const unproven = and(eq(schema.user.id, user.id), eq(schema.user.emailVerified, false))
+        const updatedAt = new Date()
+        // bun:sqlite's transaction is synchronous, so no other request's write falls between the two.
+        const replaced = options.db.transaction((tx) => {
+          const accounts = tx
+            .update(schema.account)
+            .set({ password, updatedAt })
+            .where(and(credentialOf(user.id), exists(tx.select({ id: schema.user.id }).from(schema.user).where(unproven))))
+            .returning({ id: schema.account.id })
+            .all()
+
+          if (accounts.length > 0) tx.update(schema.user).set({ name: signUp.name, timeZone: signUp.timeZone ?? null, updatedAt }).where(unproven).run()
+
+          return accounts
+        })
+        if (replaced.length === 0) return
+
+        await sendLink({ user, token: await createEmailVerificationToken(SECRET, user.email, undefined, undefined, { userId: user.id }) })
       },
     },
-    emailVerification: { sendOnSignIn: true, sendVerificationEmail: sendLink },
+    emailVerification: {
+      sendOnSignIn: options.sendOnSignIn ?? true,
+      sendVerificationEmail: sendLink,
+      // Better Auth is about to prove the address for whoever sent the link's
+      // token. This proves it instead, in one write, only while the hash this
+      // request's password matched is still the account's: a link alone proves
+      // nothing, and neither does a password another sign-up replaced since.
+      beforeEmailVerification: async (user) => {
+        const hash = matched
+        const proven = hash === undefined
+          ? []
+          : await options.db
+            .update(schema.user)
+            .set({ emailVerified: true, updatedAt: new Date() })
+            .where(and(
+              eq(schema.user.id, user.id),
+              exists(options.db.select({ id: schema.account.id }).from(schema.account).where(and(credentialOf(user.id), eq(schema.account.password, hash))))
+            ))
+            .returning({ id: schema.user.id })
+
+        if (proven.length === 0) {
+          throw new APIError('FORBIDDEN', { code: PASSWORD_NOT_CHECKED, message: 'Enter the password of the latest sign-up for this address to confirm it.' })
+        }
+      },
+    },
     // A member may move their account to another address, which its emailed link proves.
     user: { additionalFields: betterAuthFields(user, { timeZone: { input: true } }), changeEmail: { enabled: true } },
     session: options.session,

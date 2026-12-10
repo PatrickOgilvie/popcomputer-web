@@ -80,6 +80,7 @@ export const web = setupWeb(new Hono<Env>(), {
       secret: c.env.BETTER_AUTH_SECRET,
       baseURL: c.env.APP_URL,
       sendEmail: (email) => sendEmail(c.env, email),
+      sendOnSignIn: c.req.path !== paths.verifyEmail, // the confirm page's password check emails no link
       advanced: { backgroundTasks },
     }),
     // The user's fields are the user table's; pages see only `share`'s.
@@ -105,8 +106,7 @@ export const { app, routes } = web
 export default app
 ```
 
-Registering `setupWeb`'s result is the one declaration the rest of the
-application reads its types from:
+Registering `setupWeb`'s result is the one declaration the rest of the application reads its types from:
 
 | Declared in `setupWeb` | Types |
 | --- | --- |

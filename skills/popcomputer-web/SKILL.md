@@ -171,9 +171,12 @@ TypeScript example here and in `docs/` type-checks against the package.
    an `emailVerification.sendVerificationEmail` whose email tells a recipient
    who did not sign up to ignore it, with `autoSignInAfterVerification` off,
    as docs/auth.md's `createAuth` does: a password whose address nobody has
-   proven then signs no one in. Its link opens a page whose button posts the
-   token to the action that proves the address, so a mail scanner's fetch of
-   the link proves nothing. Better
+   proven then signs no one in. Keep its three hooks, which
+   docs/address-hooks.md shows: an address not yet proven belongs to its
+   latest sign-up, and its link opens a page that posts the token with that
+   sign-up's password to the action that proves the address, so neither a
+   mail scanner's fetch of the link nor the link alone proves anything, and
+   whoever registered someone else's address first holds nothing. Better
    Auth's plugins (organizations, two-factor, magic links, OAuth providers)
    stay Better Auth's: call their endpoints by name the same way, and email
    a magic link, as the verification link, to a page whose button posts its

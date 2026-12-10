@@ -34,11 +34,11 @@ function setup(session?: CreateAuthOptions['session']) {
   const env = testEnv({ OUTBOX: outbox, SESSION: session, APP_URL: 'http://localhost' }, { database: db })
   const browser = () => testBrowser(app, env)
 
-  /** Press the button on the page of the link Better Auth last emailed to prove `email`. */
-  const verifyEmail = (client: Browser, email: string) =>
-    client.request('/verify-email', form({ token: outbox.verifications.filter((sent) => sent.email === email).at(-1)?.token ?? '' }))
+  /** Type the sign-up's password on the page of the link Better Auth last emailed to prove `email`, and press its button. */
+  const verifyEmail = (client: Browser, email: string, password = 'correct horse battery') =>
+    client.request('/verify-email', form({ token: outbox.verifications.filter((sent) => sent.email === email).at(-1)?.token ?? '', password }))
 
-  /** A member, as the template makes one: sign up, prove the address by its emailed link, and sign in. */
+  /** A member, as the template makes one: sign up, prove the address by its emailed link and the sign-up's password, and sign in. */
   const join = async (client: Browser, email: string, name?: string) => {
     await signUp(client, email, name)
     await verifyEmail(client, email)
@@ -128,7 +128,7 @@ describe('sign-in limits', () => {
 })
 
 describe('signing up, in and out', () => {
-  test('a form signs a visitor up, its emailed link proves the address, and the password then signs them in', async () => {
+  test('a form signs a visitor up, its emailed link and password prove the address, and the password then signs them in', async () => {
     const { browser, outbox, verifyEmail } = setup()
     const visitor = browser()
 
@@ -860,6 +860,7 @@ describe("the framework's promises", () => {
     ['POST', '/sign-in', '', { as: 'form', fields: ['email=nobody%40example.com', 'password=wrong'] }],
     ['POST', '/verify-email', '', { as: 'none' }],
     ['POST', '/verify-email', '', { as: 'form', fields: ['token=expired'] }],
+    ['POST', '/verify-email', '', { as: 'form', fields: ['token=expired', 'password=wrong'] }],
     ['POST', '/magic-link', '', { as: 'none' }],
     ['POST', '/magic-link/verify', '', { as: 'none' }],
     ['POST', '/magic-link/verify', '', { as: 'form', fields: ['token=expired'] }],
@@ -932,7 +933,7 @@ describe("an account registered with someone else's address", () => {
     expect(await Promise.all([attacker, ...racers, retried].map(async (client) => (await me(client)).status))).toEqual([401, 401, 401, 401, 401])
   })
 
-  test("a fetch of the emailed link, as a mail scanner makes, proves nothing: only its page's button does", async () => {
+  test("a fetch of the emailed link, as a mail scanner makes, proves nothing: only its page's button, pressed with the sign-up's password, does", async () => {
     const { browser, db, outbox } = setup()
     await signUp(browser(), 'victim@example.com', 'Mallory')
     const token = outbox.verifications.at(-1)?.token ?? ''
@@ -954,7 +955,13 @@ describe("an account registered with someone else's address", () => {
 
     expect((await early.json()).errors).toEqual({ email: 'Email not verified' })
 
-    const confirmed = await browser().request('/verify-email', form({ token }))
+    // The button pressed without the sign-up's password proves nothing either, and goes back to the link's page.
+    const pressed = await browser().request('/verify-email', form({ token }))
+
+    expect(pressed.headers.get('Location')).toBe(`/verify-email?token=${token}`)
+    expect(proven()).toEqual({ emailVerified: false })
+
+    const confirmed = await browser().request('/verify-email', form({ token, password: 'correct horse battery' }))
 
     expect(confirmed.headers.get('Location')).toBe('/sign-in')
     expect(proven()).toEqual({ emailVerified: true })

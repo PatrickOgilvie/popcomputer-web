@@ -11,12 +11,12 @@ import { defineMail, mail } from '@popcomputer/web/effect'
 import { sensitive } from '@popcomputer/web/schema'
 
 export const emails = defineMail({ binding: 'EMAIL', from: 'EMAIL_FROM' }, {
-  // Proves an address. Whoever did not sign up is told to ignore it.
+  // Its page proves an address. Whoever did not sign up is told to ignore it.
   confirmAddress: mail(S.Struct({ link: sensitive(S.String) }), ({ link }) => ({
     subject: 'Confirm your email address',
-    text: `Confirm your email address to finish signing up:\n${link}\n\n` +
-      'If you did not sign up, ignore this email and do not follow the link: ' +
-      'whoever signed up with your address chose its password, and confirming it would let them sign in as you.',
+    text: `Confirm your email address to finish signing up:\n${link}\n\nThe page it opens asks for the password you chose when you signed up.\n\n` +
+      'If you did not sign up, ignore this email: someone else entered your address, and it stays unconfirmed, ' +
+      'with no way for them to sign in, unless the password they chose is typed on that page.',
   })),
   welcome: mail(S.Struct({ name: S.String }), ({ name }) => ({
     subject: 'Welcome',

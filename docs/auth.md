@@ -49,9 +49,9 @@ from a small factory beside `src/db.ts`, which the [Quick start](setup.md#3-conf
 // src/auth.ts
 import { betterAuth, type BetterAuthOptions } from 'better-auth'
 import { drizzleAdapter } from 'better-auth/adapters/drizzle'
-import { createEmailVerificationToken } from 'better-auth/api'
 import type { Database } from './db'
 import { paths } from './paths'
+import { provingAddresses } from './proving-addresses'
 import * as schema from './schema'
 
 export interface CreateAuthOptions {
@@ -61,20 +61,25 @@ export interface CreateAuthOptions {
   readonly baseURL: string
   /** Delivers an email through the application's mail provider. */
   readonly sendEmail: (email: { readonly to: string; readonly subject: string; readonly text: string }) => Promise<void>
+  /** False for the request of the page that confirms an address, whose sign-in only checks a pending password. */
+  readonly sendOnSignIn?: boolean
   readonly advanced?: BetterAuthOptions['advanced']
 }
 
 // Better Auth's tables (user, session, account, verification, rateLimit)
 // belong in ./schema, as auth-tables.md shows.
 export function createAuth(options: CreateAuthOptions) {
-  // The link proves the address and signs nobody in: the member signs in next.
+  // The link's page proves the address for the password typed there, and signs nobody in.
   const sendLink = ({ user, token }: { readonly user: { readonly email: string }; readonly token: string }) => options.sendEmail({
     to: user.email,
     subject: 'Confirm your email address',
     text: `Confirm your email address to finish signing up:\n${options.baseURL}${paths.verifyEmail}?${new URLSearchParams({ token })}\n\n` +
-      'If you did not sign up, ignore this email and do not follow the link: ' +
-      'whoever signed up with your address chose its password, and confirming it would let them sign in as you.',
+      'The page it opens asks for the password you chose when you signed up.\n\n' +
+      'If you did not sign up, ignore this email: someone else entered your address, and it stays unconfirmed, ' +
+      'with no way for them to sign in, unless the password they chose is typed on that page.',
   })
+  // This request's hooks, which address-hooks.md shows.
+  const proving = provingAddresses({ db: options.db, secret: options.secret, sendLink })
 
   return betterAuth({
     database: drizzleAdapter(options.db, { provider: 'pg', schema }),
@@ -83,16 +88,20 @@ export function createAuth(options: CreateAuthOptions) {
     // A password signs in only once its address is proven, so an account
     // registered with someone else's address holds no session, password or
     // two-factor challenge when its owner signs in by a link or a provider.
-    // An address not yet proven gets a new link when it signs up again or
-    // signs in with its password, so it always has a way to one.
+    // An address not yet proven is its latest sign-up's, which gets a new
+    // link, as a sign-in with its password does.
     emailAndPassword: {
       enabled: true,
       requireEmailVerification: true,
-      onExistingUserSignUp: async ({ user }) => {
-        if (!user.emailVerified) await sendLink({ user, token: await createEmailVerificationToken(options.secret, user.email, undefined, undefined, { userId: user.id }) })
-      },
+      password: proving.password,
+      onExistingUserSignUp: proving.onExistingUserSignUp,
     },
-    emailVerification: { sendOnSignIn: true, sendVerificationEmail: sendLink },
+    // A link proves its address only for a request that checked the pending password.
+    emailVerification: {
+      sendOnSignIn: options.sendOnSignIn ?? true,
+      sendVerificationEmail: sendLink,
+      beforeEmailVerification: proving.beforeEmailVerification,
+    },
     // setupWeb's auth.signInLimits limits signing in, up and every password
     // call by address and account. Better Auth's own limits stay on too, in
     // each isolate's memory (its 'database' storage deletes the accounts'
@@ -138,9 +147,11 @@ can recognise without importing it: its `name` is `'APIError'`, its
 
 ## Proving an address
 
-`createAuth` signs no one in by a password whose address nobody has proven: a
-sign-up emails a link whose page proves it, as [Proving an
-address](proving-addresses.md) shows, with the risk that remains.
+`createAuth` signs no one in by a password whose address nobody has proven. A
+sign-up emails a link whose page asks for that sign-up's password, and only
+the two together prove the address: [Proving an address](proving-addresses.md)
+shows the page and what remains, and [The hooks that prove an
+address](address-hooks.md) the three hooks `createAuth` takes.
 
 ## Limiting password guessing
 
