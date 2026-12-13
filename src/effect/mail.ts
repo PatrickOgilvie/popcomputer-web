@@ -13,10 +13,17 @@ import { ConfigurationError, MailSendError } from './errors.js'
 import { observeMailSent } from './observer.js'
 import { BindingsService } from './services.js'
 
-/** What one email says, as plain text. */
+/** What one email says: its words as plain text, and the same email as HTML when the kind designs one. */
 export interface MailContent {
   readonly subject: string
+  /** The words as plain text. Every email carries them, for mail apps that show no HTML, and the log shows them. */
   readonly text: string
+  /**
+   * The same email as an HTML document, for mail apps that show one. The
+   * application writes it, so it escapes every value the input holds, as a
+   * page does: whoever reads the email trusts what it shows.
+   */
+  readonly html?: string
 }
 
 /** One kind of email: what it takes, and what it says for it. */
@@ -101,6 +108,7 @@ interface MailBinding {
     readonly from: string | { readonly email: string; readonly name: string }
     readonly subject: string
     readonly text: string
+    readonly html?: string
     readonly headers: Readonly<Record<string, string>>
   }): Promise<unknown>
 }
@@ -149,6 +157,7 @@ function deliver(
           from: mailer.name === undefined ? from : { email: from, name: mailer.name },
           subject: content.subject,
           text: content.text,
+          ...(content.html === undefined ? {} : { html: content.html }),
           headers: { [MAIL_KIND_HEADER]: kind },
         }),
       catch: (cause) => new MailSendError({ binding: mailer.binding, kind, cause }),
@@ -174,6 +183,9 @@ function deliver(
  *
  * @example
  * welcome: mail(S.Struct({ name: S.String }), ({ name }) => ({ subject: 'Welcome', text: `Hello ${name}` }))
+ *
+ * A kind with a design gives its HTML beside the text, each value escaped by the application's own helper:
+ * ({ name }) => ({ subject: 'Welcome', text: `Hello ${name}`, html: `<p>Hello ${escapeHtml(name)}</p>` })
  */
 export function mail<A, I>(
   schema: S.Codec<A, I, never, never>,

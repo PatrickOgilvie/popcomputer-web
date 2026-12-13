@@ -99,6 +99,36 @@ describe('defineMail / mail', () => {
     expect(MAIL_KIND_HEADER).toBe('X-Mail-Kind')
   })
 
+  test('sends a kind’s HTML beside its text, and no HTML for a kind without one', async () => {
+    const designed = defineMail(
+      { binding: 'EMAIL', from: 'EMAIL_FROM' },
+      {
+        receipt: mail(S.Struct({ total: S.String }), ({ total }) => ({
+          subject: 'Your receipt',
+          text: `You paid ${total}.`,
+          html: `<p>You paid <b>${total}</b>.</p>`,
+        })),
+        plain: mail(S.Struct({}), () => ({ subject: 'Plain', text: 'Only words.' })),
+      }
+    )
+    const given: unknown[] = []
+    const mailbox = testMailbox()
+    const binding = {
+      send: (message: unknown) => {
+        given.push(message)
+        return mailbox.send(message)
+      },
+    }
+    const send = designed.sender({ EMAIL: binding, EMAIL_FROM: 'noreply@example.com' })
+
+    await send.receipt('ada@example.com', { total: '£12' })
+    await send.plain('ada@example.com', {})
+
+    expect(mailbox.sent().map((email) => email.html)).toEqual(['<p>You paid <b>£12</b>.</p>', undefined])
+    expect(given[0]).toMatchObject({ text: 'You paid £12.', html: '<p>You paid <b>£12</b>.</p>' })
+    expect(Object.keys(given[1] as object)).not.toContain('html')
+  })
+
   test('mail.sender(bindings) sends outside an action', async () => {
     const mailbox = testMailbox()
     await emails.sender({ EMAIL: mailbox, EMAIL_FROM: 'noreply@example.com' }).welcome('grace@example.com', {

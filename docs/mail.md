@@ -31,11 +31,42 @@ does, so [`web.toJson()`](application-json.md) lists each kind with what it
 takes. `binding` is the name `wrangler.jsonc`'s `send_email` gives Cloudflare
 Email Sending, `from` the var holding the sender's address, declared in
 [`src/env.ts`](env.md), and an optional `name` is what a recipient sees
-beside that address. An email is plain text, sent to one address.
+beside that address. An email is sent to one address, as plain text, and
+as HTML too when its kind gives one, as [HTML](#html) shows.
 
 `link` is `sensitive(...)` because a link that signs someone in or proves
 an address is as good as a password to whoever holds it, so it must never
 reach the observer that may record the emails an application sends.
+
+## HTML
+
+A kind with a design gives the same email as an HTML document in `html`,
+beside its `text`. Mail apps that show HTML show it; the others, and the log
+before the application has a sender, show the text, so the text says
+everything the HTML does, links included. The application writes the HTML,
+so it escapes every value the input holds, as a page does: whoever reads
+the email trusts what it shows, and a name or a note someone typed into a
+form must not become a link or a button.
+
+```ts
+import { Schema as S } from 'effect'
+import { defineMail, mail } from '@popcomputer/web/effect'
+
+const escapeHtml = (value: string): string =>
+  value.replace(/[&<>"']/g, (character) => `&#${character.charCodeAt(0)};`)
+
+export const emails = defineMail({ binding: 'EMAIL', from: 'EMAIL_FROM' }, {
+  welcome: mail(S.Struct({ name: S.String }), ({ name }) => ({
+    subject: 'Welcome',
+    text: `Hello ${name}, your account is ready.`,
+    html: `<!doctype html><html><body><p>Hello ${escapeHtml(name)}, your account is ready.</p></body></html>`,
+  })),
+})
+```
+
+Write it as mail apps read it: tables for layout, styles inline on each
+element, and pictures at an absolute `https` address with `alt` text, since
+many mail apps drop `<style>`, flexbox and pictures.
 
 ## Sending
 
@@ -119,7 +150,7 @@ await app.request('/register', { method: 'POST' }, testEnv({ ...testBindings, EM
 
 const [sent] = mailbox.sent()
 
-// sent: { kind: 'confirmAddress', to, from, fromName, subject, text }
+// sent: { kind: 'confirmAddress', to, from, fromName, subject, text, html? }
 ```
 
 `mailbox.fail()` makes the sends after it reject, as a provider that is

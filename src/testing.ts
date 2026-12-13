@@ -1795,6 +1795,7 @@ const SentEmailFields = S.Struct({
   from: S.Union([S.String, S.Struct({ email: S.String, name: S.String })]),
   subject: S.String,
   text: S.String,
+  html: S.optional(S.String),
   headers: S.optional(S.Record(S.String, S.String)),
 })
 
@@ -1808,6 +1809,8 @@ export interface SentEmail {
   readonly fromName: string | undefined
   readonly subject: string
   readonly text: string
+  /** The HTML it was sent with, when its kind gives one. */
+  readonly html?: string
 }
 
 /**
@@ -1828,7 +1831,7 @@ export class TestMailbox {
   async send(message: unknown): Promise<{ readonly messageId: string }> {
     if (this.#failure !== undefined) throw this.#failure
 
-    const { to, from, subject, text, headers } = S.decodeUnknownSync(SentEmailFields)(message)
+    const { to, from, subject, text, html, headers } = S.decodeUnknownSync(SentEmailFields)(message)
 
     this.#sent.push({
       kind: headers?.[MAIL_KIND_HEADER],
@@ -1837,6 +1840,7 @@ export class TestMailbox {
       fromName: typeof from === 'string' ? undefined : from.name,
       subject,
       text,
+      ...(html === undefined ? {} : { html }),
     })
 
     return { messageId: `test-${this.#sent.length}` }

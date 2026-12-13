@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.22.0] - 2026-12-12
+
+### Added
+
+- A declared email can carry HTML: `mail(schema, compose)`'s `compose` may give `html` beside `subject` and `text`, which the send passes to the mail binding, and `testMailbox()` keeps it as `html` on each sent email. A kind without it sends as before. `docs/mail.md`'s new HTML section says what the application escapes.
+
 ## [1.19.0] - 2026-12-10
 
 This release lets an application declare more of itself, and corrects the sign-up the documentation shows. An application can now declare the email it sends, the AI tasks it runs, its persisted workflows, its named schedules and the hosts each secret may be sent to, and `web.toJson()` exports all of it. The package's own code asks no application to change. An application with password sign-up has a change to make all the same: its `createAuth` is a copy of `docs/auth.md`'s, which let whoever registered someone else's address first keep the account, and Security below says what to change. `UPGRADING.md`'s "From 1.18 to 1.19" lists what to look at.
