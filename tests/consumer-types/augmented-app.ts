@@ -19,7 +19,14 @@ import type { Queue } from '@cloudflare/workers-types'
 import { bigint, boolean, integer, pgTable, text, timestamp } from 'drizzle-orm/pg-core'
 import { betterAuthLogoutAction, betterAuthSession } from '@popcomputer/web/auth'
 import { sensitive, tableSchema } from '@popcomputer/web/schema'
-import { setupWeb, type PopcomputerObserverBinding, type WebJson } from '@popcomputer/web'
+import {
+  setupWeb,
+  type PopcomputerErrorObservedEvent,
+  type PopcomputerObserverBinding,
+  type PopcomputerProductEventObserved,
+  type WebEventJson,
+  type WebJson,
+} from '@popcomputer/web'
 import type { FlashData, SharedProps, WebPage } from '@popcomputer/web/react'
 import {
   action,
@@ -33,7 +40,9 @@ import {
   dbQuery,
   dbTransaction,
   defineAi,
+  defineEvents,
   defineMail,
+  event,
   flash,
   form,
   implementWorkflow,
@@ -57,7 +66,7 @@ import {
   share,
   shareProps,
 } from '@popcomputer/web/effect'
-import { readPage, signedIn, testAi, testEnv, testMailbox, testObserver, testQueue } from '@popcomputer/web/testing'
+import { readPage, signedIn, testAi, testEnv, testEvents, testMailbox, testObserver, testQueue } from '@popcomputer/web/testing'
 import { href } from '@popcomputer/web/paths'
 import { call, endpoint } from '@popcomputer/web/endpoint'
 
@@ -174,6 +183,10 @@ export const appAi = defineAi(
 
 export const appReminders = queue('REMINDERS', S.Struct({ orderId: S.String }))
 
+export const appEvents = defineEvents({
+  projectViewed: event(S.Struct({ projectId: S.String, secretNote: sensitive(S.String) })),
+})
+
 // Every type the application uses is declared here, once.
 export const web = setupWeb(new Hono<Env>(), {
   version: '1',
@@ -188,6 +201,7 @@ export const web = setupWeb(new Hono<Env>(), {
   flash: S.Struct({ success: S.String }),
   mail: appMail,
   ai: appAi,
+  events: appEvents,
   queues: [appReminders],
 })
 
@@ -471,8 +485,20 @@ const badModelSchedule = {
 web.routes.scheduled(badModelSchedule)
 
 export const observerCheck: PopcomputerObserverBinding = testObserver()
+export const eventsObserverCheck: PopcomputerObserverBinding = testEvents()
 export const mailboxCheck = testMailbox()
 export const aiCheck: AiBinding = testAi()
+export const manifestEventsCheck: ReadonlyArray<WebEventJson> | undefined = manifest.events
+export const observerErrorCheck: ReadonlyArray<PopcomputerErrorObservedEvent> = testObserver().errors()
+export const observerEventsCheck: ReadonlyArray<PopcomputerProductEventObserved> = testObserver().events()
+
+export const trackEventAction = action(Effect.gen(function* () {
+  yield* appEvents.track.projectViewed({ projectId: 'p1', secretNote: 'hidden' })
+  // @ts-expect-error projectId must be a string
+  yield* appEvents.track.projectViewed({ projectId: 123, secretNote: 'hidden' })
+  return yield* json({ ok: true })
+}))
+routes.get(paths.project, trackEventAction)
 
 // Zero TS7022 cycle when workflowSpec + implementWorkflow uses dbQuery, appMail.send, appAi.run, and Projects service.
 export const projectFlowSpec = workflowSpec('augmented project flow', {

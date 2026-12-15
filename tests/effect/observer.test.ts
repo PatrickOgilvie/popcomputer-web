@@ -9,7 +9,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { Effect, Layer, Schema as S, SchemaIssue, SchemaTransformation } from 'effect'
+import { Effect, Layer, Logger, Schema as S, SchemaIssue, SchemaTransformation } from 'effect'
 import { Hono } from 'hono'
 import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
@@ -18,13 +18,15 @@ import { setupWeb } from '../../src/setup.js'
 import { action, form } from '../../src/effect/action.js'
 import { type AiBinding, defineAi, task } from '../../src/effect/ai.js'
 import { RequireAuthLayer } from '../../src/effect/auth.js'
-import { authorize } from '../../src/effect/services.js'
+import { authorize, BindingsService, type BindingsType } from '../../src/effect/services.js'
 import { dbMutation, dbTransaction } from '../../src/effect/database.js'
-import { EffectErrorObserverService, type EffectErrorEvent } from '../../src/effect/error-observer.js'
+import { background } from '../../src/effect/background.js'
+import { EffectErrorObserverService, reportEffectError, type EffectErrorEvent } from '../../src/effect/error-observer.js'
+import { DatabaseConstraintViolation, HttpError } from '../../src/effect/errors.js'
 import { defineMail, mail } from '../../src/effect/mail.js'
-import type { PopcomputerObserverBinding } from '../../src/effect/observer.js'
+import type { PopcomputerErrorObservedEvent, PopcomputerObserverBinding } from '../../src/effect/observer.js'
 import type { WebDeclaration } from '../../src/effect/register.js'
-import { invalid, json, notFound, redirect, redirectNow, render } from '../../src/effect/responses.js'
+import { forbidden, invalid, json, notFound, redirect, redirectNow, render } from '../../src/effect/responses.js'
 import {
   purgeCache,
   recordCacheTag,
@@ -884,5 +886,189 @@ describe('which requests formCommitted sees, and what it is given', () => {
       { title: 'CV', cover },
       { title: 'CV', cover, extra: { name: 'notes.txt', type, size: contents.length } },
     ])
+  })
+})
+
+describe('POPCOMPUTER_OBSERVER.errorObserved bridge', () => {
+  class UserDomainFailure extends S.TaggedError<UserDomainFailure>()('UserDomainFailure', {
+    message: S.String,
+  }) {}
+
+  test('forwards defects, 5xx, database/service/config errors, background failures, and reportEffectError while skipping routine 4xx', async () => {
+    const app = new Hono<{ Bindings: { POPCOMPUTER_OBSERVER?: PopcomputerObserverBinding } }>()
+    const { routes } = setupWeb(app, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+    }).services({})
+
+    routes
+      .post('/validate', action(form(S.Struct({ name: requiredString })), () => json(S.Struct({ ok: S.Boolean }), { ok: true })), {
+        name: 'err.validate',
+      })
+      .get('/not-found', action(notFound('Project')), { name: 'err.notFound' })
+      .get('/forbidden', action(forbidden('Nope')), { name: 'err.forbidden' })
+      .get('/rate-limited', action(Effect.fail(new HttpError({ status: 429, message: 'Slow down' }))), { name: 'err.rateLimit' })
+      .get('/protected', action(Effect.gen(function* () {
+        yield* authorize()
+        return yield* json(S.Struct({ ok: S.Boolean }), { ok: true })
+      })), { name: 'err.protected' })
+      .get('/defect', action(Effect.sync((): Response => {
+        const err = new Error('unexpected crash')
+        err.stack = `Error: unexpected crash\n${'at fn (src/app.ts:1:1)\n'.repeat(600)}`
+        throw err
+      })), { name: 'err.defect' })
+      .get('/server-error', action(Effect.fail(new HttpError({ status: 503, message: 'Upstream down' }))), { name: 'err.503' })
+      .get('/db-conflict', action(Effect.fail(new DatabaseConstraintViolation({
+        operation: 'mutation',
+        constraint: 'unique',
+        columns: ['slug'],
+        constraintName: 'projects_slug_unique',
+        cause: new Error('duplicate key'),
+      }))), { name: 'err.dbConflict' })
+      .get('/reported', action(Effect.gen(function* () {
+        yield* reportEffectError(new UserDomainFailure({ message: 'fallback triggered' }), {
+          metadata: {
+            area: 'billing',
+            apiKey: 'secret-value-123',
+            token: 'tok_live_abc',
+            longNote: 'x'.repeat(800),
+            attempt: 2,
+          },
+        })
+        return yield* json(S.Struct({ ok: S.Boolean }), { ok: true })
+      })), { name: 'err.reported' })
+      .get('/bg-fail', action(Effect.gen(function* () {
+        yield* background('sync.fail', Effect.die(new Error('background exploded')))
+        return yield* json(S.Struct({ ok: S.Boolean }), { ok: true })
+      })), { name: 'err.bgFail' })
+
+    const observer = testObserver()
+    const time = await testClock(new Date('2031-03-01T10:00:00.000Z'))
+    const env = () => testEnv(Layer.mergeAll(time.layer, signedIn({ id: 'usr-9' })), { POPCOMPUTER_OBSERVER: observer })
+
+    // Routine 4xx client responses must be skipped.
+    expect((await app.request('/validate', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ name: '' }) }, env())).status).toBe(422)
+    expect((await app.request('/not-found', { headers: { accept: 'application/json' } }, env())).status).toBe(404)
+    expect((await app.request('/forbidden', { headers: { accept: 'application/json' } }, env())).status).toBe(403)
+    expect((await app.request('/rate-limited', { headers: { accept: 'application/json' } }, env())).status).toBe(429)
+    expect((await app.request('/protected', { headers: { accept: 'application/json' } }, testEnv(time.layer, { POPCOMPUTER_OBSERVER: observer }))).status).toBe(401)
+    expect(observer.errors()).toEqual([])
+
+    // Defect -> forwarded with bounded stack <= 8192 bytes, userId, routePath, method.
+    expect((await app.request('/defect', { headers: { accept: 'application/json' } }, env())).status).toBe(500)
+    expect(observer.errors()).toHaveLength(1)
+    const defectEvent = observer.errors()[0]
+    expect(defectEvent).toMatchObject({
+      source: 'framework',
+      handling: 'unhandled',
+      kind: 'defect',
+      name: 'Error',
+      message: 'unexpected crash',
+      httpStatus: 500,
+      routePath: '/defect',
+      method: 'GET',
+      userId: 'usr-9',
+      occurredAt: '2031-03-01T10:00:00.000Z',
+    })
+    expect(new TextEncoder().encode(defectEvent?.stack ?? '').byteLength).toBeLessThanOrEqual(8192)
+
+    observer.clear()
+    expect(observer.errors()).toEqual([])
+
+    // 503 HttpError & 409 DatabaseConstraintViolation (category: 'database') -> forwarded.
+    expect((await app.request('/server-error', { headers: { accept: 'application/json' } }, env())).status).toBe(503)
+    expect((await app.request('/db-conflict', { headers: { accept: 'application/json' } }, env())).status).toBe(409)
+    expect(observer.errors()).toHaveLength(2)
+    expect(observer.errors()[0]?.httpStatus).toBe(503)
+    expect(observer.errors()[1]?.category).toBe('database')
+    expect(observer.errors()[1]?.httpStatus).toBe(409)
+
+    observer.clear()
+
+    // reportEffectError (source: 'user') -> forwarded with sanitized metadata.
+    expect((await app.request('/reported', { headers: { accept: 'application/json' } }, env())).status).toBe(200)
+    expect(observer.errors()).toHaveLength(1)
+    expect(observer.errors()[0]).toMatchObject({
+      source: 'user',
+      handling: 'handled',
+      kind: 'failure',
+      name: 'UserDomainFailure',
+      tag: 'UserDomainFailure',
+      routeId: 'err.reported',
+      userId: 'usr-9',
+      metadata: {
+        area: 'billing',
+        apiKey: '[REDACTED]',
+        token: '[REDACTED]',
+        attempt: 2,
+      },
+    })
+    expect(String(observer.errors()[0]?.metadata?.longNote).length).toBeLessThanOrEqual(512)
+
+    observer.clear()
+
+    // Background failure -> forwarded via observeOrLog.
+    expect((await app.request('/bg-fail', { headers: { accept: 'application/json' } }, env())).status).toBe(200)
+    expect(observer.errors()).toHaveLength(1)
+    expect(observer.errors()[0]).toMatchObject({
+      source: 'framework',
+      handling: 'unhandled',
+      kind: 'defect',
+      message: 'background exploded',
+      metadata: { operation: 'sync.fail' },
+    })
+  })
+
+  test('guards against recursion and logs via Effect.logError when errorObserved fails', async () => {
+    const app = new Hono<{ Bindings: { POPCOMPUTER_OBSERVER?: PopcomputerObserverBinding } }>()
+    const { routes } = setupWeb(app, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+    }).services({})
+
+    routes.get(
+      '/boom',
+      action(Effect.sync((): Response => {
+        throw new Error('primary failure')
+      })),
+      { name: 'err.boom' }
+    )
+
+    const loggedErrors: string[] = []
+    const loggedWarnings: string[] = []
+    const testLogger = Logger.make(({ logLevel, message }) => {
+      if (logLevel === 'Error') loggedErrors.push(String(message))
+      if (logLevel === 'Warn') loggedWarnings.push(String(message))
+    })
+
+    let calls = 0
+    const recursiveObserver: PopcomputerObserverBinding = {
+      formCommitted: async () => {},
+      mailSent: async () => {},
+      aiCompleted: async () => {},
+      errorObserved: async (_event: PopcomputerErrorObservedEvent) => {
+        calls += 1
+        // Attempt synchronous re-entry inside errorObserved: must not recurse even with BindingsService present.
+        Effect.runSync(
+          reportEffectError(new Error('re-entrant failure')).pipe(
+            Effect.provideService(BindingsService, { POPCOMPUTER_OBSERVER: recursiveObserver } as unknown as BindingsType)
+          )
+        )
+        throw new Error('observer sink failed')
+      },
+    }
+
+    const res = await app.request(
+      '/boom',
+      { headers: { accept: 'application/json' } },
+      testEnv(Logger.layer([testLogger]), { POPCOMPUTER_OBSERVER: recursiveObserver })
+    )
+
+    expect(res.status).toBe(500)
+    // Primary failure calls errorObserved once; synchronous re-entry inside errorObserved is blocked,
+    // and its thrown failure logs directly via Effect.logError without re-invoking errorObserved.
+    expect(calls).toBe(1)
+    expect(loggedErrors.some((msg) => msg.includes('Popcomputer observer errorObserved failed'))).toBe(true)
+    expect(loggedWarnings).toEqual([])
   })
 })

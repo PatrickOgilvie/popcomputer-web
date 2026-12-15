@@ -9,11 +9,18 @@
  */
 
 import { Cause, Context, DateTime, Effect, Option, Predicate, Redacted, Schema as S } from 'effect'
-import type { WebRequestContext } from '../request-context.js'
 import { ErrorCodes } from './error-catalog.js'
-import { observeOrLog } from './error-observer.js'
+import {
+  ObservedDefenseHolder,
+  observeOrLog,
+  readAuthUserId,
+  resolveObservedUserId,
+  type ObservedWebRequestContext,
+} from './error-observer.js'
 import { sensitiveFieldNamesOf, stripSensitiveFields } from './schema.js'
-import { BindingsService, ExecutionContextService } from './services.js'
+import { AuthUserService, BindingsService, ExecutionContextService } from './services.js'
+
+export { ObservedDefenseHolder, type ObservedWebRequestContext }
 
 /** Binding name Popcomputer injects on the hosted Worker's env. */
 export const POPCOMPUTER_OBSERVER_BINDING = 'POPCOMPUTER_OBSERVER'
@@ -58,6 +65,37 @@ export interface PopcomputerForeignRecordEvent {
   readonly method: string
   readonly key: string
   readonly userId: string
+}
+
+/** Server error observation forwarded from `EffectErrorObserverService` / `observeOrLog` when `errorObserved` is bound. */
+export interface PopcomputerErrorObservedEvent {
+  readonly source: 'framework' | 'user'
+  readonly handling: 'unhandled' | 'handled'
+  readonly kind: 'failure' | 'defect'
+  readonly name: string
+  readonly message: string
+  readonly stack?: string
+  readonly code?: string
+  readonly tag?: string
+  readonly category?: string
+  readonly httpStatus?: number
+  readonly routeId?: string
+  readonly routePath?: string
+  readonly method?: string
+  readonly requestId?: string
+  readonly userId?: string
+  readonly metadata?: Readonly<Record<string, string | number | boolean | null>>
+  readonly occurredAt: string
+}
+
+/** Custom product event observation emitted by `events.track.<name>(input)` when `eventTracked` is bound. */
+export interface PopcomputerProductEventObserved {
+  readonly event: string
+  readonly payload: Readonly<Record<string, unknown>>
+  readonly userId?: string
+  readonly routeId?: string
+  readonly requestId?: string
+  readonly occurredAt: string
 }
 
 /**
@@ -109,6 +147,8 @@ export interface PopcomputerObserverBinding {
   }): Promise<void>
   requestCompleted?(event: PopcomputerRequestObservedEvent): Promise<void>
   observeForeignRecord?(event: PopcomputerForeignRecordEvent): Promise<void>
+  errorObserved?(event: PopcomputerErrorObservedEvent): Promise<void>
+  eventTracked?(event: PopcomputerProductEventObserved): Promise<void>
 }
 
 /**
@@ -152,34 +192,6 @@ export interface ObservedValidationHolderCell {
  */
 export const ObservedValidationHolder = Context.Reference<ObservedValidationHolderCell | undefined>(
   '@popcomputer/web/ObservedValidationHolder',
-  { defaultValue: () => undefined }
-)
-
-/** Per-request defense observation fields shared with `WebRequestContext<E>` without variance in `E`. */
-export type ObservedWebRequestContext = Pick<
-  WebRequestContext,
-  | 'visitor'
-  | 'authUser'
-  | 'defenseObserved'
-  | 'defenseRoute'
-  | 'defenseRefusal'
-  | 'defenseUndeclaredFields'
-  | 'defenseMalformedParams'
-  | 'defenseGuardDeciding'
-  | 'defenseGuardRefused'
-  | 'defenseNoted'
-  | 'defenseInput'
-  | 'defenseRouteParams'
-  | 'defenseEmitted'
-  | 'defenseUserId'
->
-
-/**
- * Request-scoped holder exposing `WebRequestContext` to Effect auth seams only
- * when `POPCOMPUTER_OBSERVER.requestCompleted` is bound; otherwise `undefined`.
- */
-export const ObservedDefenseHolder = Context.Reference<ObservedWebRequestContext | undefined>(
-  '@popcomputer/web/ObservedDefenseHolder',
   { defaultValue: () => undefined }
 )
 
@@ -299,16 +311,6 @@ export function refusalOfError(error: unknown): RefusalKind | undefined {
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return (typeof value === 'object' || typeof value === 'function') && value !== null && typeof Reflect.get(value, 'then') === 'function'
-}
-
-function resolveObservedUserId(webCtx: ObservedWebRequestContext): string | undefined {
-  const authUser: unknown = webCtx.visitor?._tag === 'Member' ? webCtx.visitor.user : webCtx.authUser
-  const user: unknown = authUser instanceof Object ? Reflect.get(authUser, 'user') : undefined
-  const id: unknown = user instanceof Object ? Reflect.get(user, 'id') : undefined
-
-  if (typeof id === 'string' || typeof id === 'number' || typeof id === 'bigint') return String(id)
-
-  return webCtx.defenseUserId
 }
 
 /**
@@ -651,6 +653,48 @@ export function observeAiCompleted(event: {
         output,
         occurredAt,
       })
+    )
+  }).pipe(Effect.ignoreCause)
+}
+
+/**
+ * Emit `eventTracked` after a custom product event commits (or immediately outside a
+ * transaction). Strips sensitive fields using `observedRecord(schema, input)`
+ * before dispatching, and requires only `BindingsService`.
+ */
+export function observeEventTracked(event: {
+  readonly name: string
+  readonly schema: S.Top
+  readonly input: unknown
+}): Effect.Effect<void, never, BindingsService> {
+  return Effect.gen(function* () {
+    const bindings = yield* BindingsService
+    const target = readObserverMethod(bindings, 'eventTracked')
+
+    if (target === undefined) return
+
+    const payload = yield* observedRecord(event.schema, event.input)
+    const maybeAuth = yield* Effect.serviceOption(AuthUserService)
+    const maybeDefense = yield* Effect.serviceOption(ObservedDefenseHolder)
+    const defense = Option.isSome(maybeDefense) ? maybeDefense.value : undefined
+    const userId =
+      (Option.isSome(maybeAuth) ? readAuthUserId(maybeAuth.value) : undefined) ??
+      (defense !== undefined ? resolveObservedUserId(defense) : undefined)
+    const routeId = defense?.defenseRoute?.routeId
+    const occurredAt = yield* DateTime.now.pipe(Effect.map(DateTime.formatIso))
+
+    yield* dispatchObserver(
+      'popcomputer.observe.event',
+      { event: event.name },
+      'Popcomputer observer eventTracked failed',
+      () =>
+        target.fn.call(target.observer, {
+          event: event.name,
+          payload,
+          ...(userId !== undefined && { userId }),
+          ...(routeId !== undefined && { routeId }),
+          occurredAt,
+        })
     )
   }).pipe(Effect.ignoreCause)
 }

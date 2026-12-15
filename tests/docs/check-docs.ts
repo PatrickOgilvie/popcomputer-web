@@ -194,11 +194,12 @@ function buildFragment(
     ...(needsGenerator && !taken.has('Effect') ? ['Effect'] : []),
   ])]
   const fromEffect = new Set([...effectNames, 'S'])
+  const stubSet = new Set(stubNames)
   const prelude =
     [...entrypointValues]
       .map(([entrypoint, names]) =>
-        // A fragment's `web` is the application's, not the `web()` middleware.
-        importLine(free(names).filter((name) => !fromEffect.has(name) && name !== 'web'), entrypoint)
+        // A fragment's `web` is the application's, not the `web()` middleware, and doc-stubs names win when a fragment does not import the package export itself.
+        importLine(free(names).filter((name) => !fromEffect.has(name) && name !== 'web' && !stubSet.has(name)), entrypoint)
       )
       .join('') +
     importLine(effectNames, 'effect') +

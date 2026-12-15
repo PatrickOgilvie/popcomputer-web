@@ -95,6 +95,7 @@ and the lint rules name it where an action reaches for something else.
 | Send a message to a queue | `queue('REMINDERS', Schema)` in `src/queues.ts`, then `yield* reminders.send(message)` | [Scheduled and queued work](background.md#scheduled-and-queued-work) |
 | Send an email | `defineMail(mailer, { welcome: mail(Schema, compose) })` in `src/mail.ts`, passed as `setupWeb`'s `mail`, then `yield* emails.send.welcome(to, input)` | [Mail](mail.md) |
 | Ask an AI model for a typed answer | `defineAi(gateway, { triage: task({ takes, gives }, prompt) })` in `src/ai.ts`, passed as `setupWeb`'s `ai`, then `yield* ai.run.triage(input)` | [AI tasks](ai.md) |
+| Track custom product events | `defineEvents({ name: event(Schema) })` in `src/events.ts`, passed as `setupWeb`'s `events`, then `yield* events.track.name(input)` | [Product events](events.md) |
 | Run a durable multi-step workflow | `workflowSpec(name, { initial, states })`, `implementWorkflow(spec, handlers)`, `routes.workflow(flow)`, `routes.workflowHandler()`, `spec.start(...)` | [Workflows](workflows.md) |
 | Send an email from Better Auth's callbacks | `emails.sender(c.env).confirmAddress(to, input)` | [Sending](mail.md#sending) |
 | Cache computed data | `cache(key, effect, Schema, { ttl, tags })`, with `kvCache` in `web.services` | [The data cache](data-cache.md) |
@@ -127,6 +128,7 @@ and the lint rules name it where an action reaches for something else.
 | Run a Queue consumer, and see what was sent | `testBatch(bodies)`, `testQueue()` | [Scheduled and queued work](background.md#scheduled-and-queued-work) |
 | Keep sent emails and test mail failures | `testMailbox()` | [Testing mail](mail.md#testing) |
 | Keep AI tasks and return test answers | `testAi()` | [Testing AI](ai.md#testing) |
+| Record tracked product events | `testEvents()` | [Testing events](events.md#testing) |
 | Record post-commit form, mail and AI events | `testObserver()` | [Testing](testing.md) |
 | Test and fuzz a workflow state machine | `testWorkflows(app, env)`, `fuzzWorkflow(spec, driver)` | [Workflows](workflows.md#4-test-and-fuzz) |
 

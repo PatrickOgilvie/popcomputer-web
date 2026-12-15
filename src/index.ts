@@ -81,6 +81,7 @@ export type {
   WebMailJson,
   WebAiTaskJson,
   WebAiJson,
+  WebEventJson,
   WebTableColumnJson,
   WebTableRole,
   WebTableJson,
@@ -95,6 +96,7 @@ export type {
   WebJson,
   DeclaredMail,
   DeclaredAi,
+  DeclaredEventsJsonSource,
   DeclaredQueue,
   DeclaredAuth,
 } from './web-json.js'
@@ -104,6 +106,8 @@ export type {
   PopcomputerObserverBinding,
   PopcomputerRequestObservedEvent,
   PopcomputerForeignRecordEvent,
+  PopcomputerErrorObservedEvent,
+  PopcomputerProductEventObserved,
   RefusalKind,
 } from './effect/observer.js'
 export type {

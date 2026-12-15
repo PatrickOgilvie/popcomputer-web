@@ -25,8 +25,10 @@ import { ErrorResponse, errorResponseWith, type ErrorResponseBody } from './effe
 import type { AiBinding } from './effect/ai.js'
 import { MAIL_KIND_HEADER } from './effect/mail.js'
 import type {
+  PopcomputerErrorObservedEvent,
   PopcomputerForeignRecordEvent,
   PopcomputerObserverBinding,
+  PopcomputerProductEventObserved,
   PopcomputerRequestObservedEvent,
 } from './effect/observer.js'
 import { getAppWorkflowRegistry, type RouteRegistry } from './effect/route-registry.js'
@@ -1987,6 +1989,8 @@ export class TestObserver implements PopcomputerObserverBinding {
   #aiCalls: ObservedAiCall[] = []
   #requests: PopcomputerRequestObservedEvent[] = []
   #foreignRecords: PopcomputerForeignRecordEvent[] = []
+  #errors: PopcomputerErrorObservedEvent[] = []
+  #events: PopcomputerProductEventObserved[] = []
   #failure: unknown = undefined
 
   async formCommitted(event: ObservedForm): Promise<void> {
@@ -2019,6 +2023,18 @@ export class TestObserver implements PopcomputerObserverBinding {
     this.#foreignRecords.push(JSON.parse(JSON.stringify(event)) as PopcomputerForeignRecordEvent)
   }
 
+  async errorObserved(event: PopcomputerErrorObservedEvent): Promise<void> {
+    if (this.#failure !== undefined) throw this.#failure
+
+    this.#errors.push(JSON.parse(JSON.stringify(event)) as PopcomputerErrorObservedEvent)
+  }
+
+  async eventTracked(event: PopcomputerProductEventObserved): Promise<void> {
+    if (this.#failure !== undefined) throw this.#failure
+
+    this.#events.push(JSON.parse(JSON.stringify(event)) as PopcomputerProductEventObserved)
+  }
+
   /** Committed form observations, oldest first. */
   forms(): ReadonlyArray<ObservedForm> {
     return [...this.#forms]
@@ -2044,6 +2060,16 @@ export class TestObserver implements PopcomputerObserverBinding {
     return [...this.#foreignRecords]
   }
 
+  /** Server error observations, oldest first. */
+  errors(): ReadonlyArray<PopcomputerErrorObservedEvent> {
+    return [...this.#errors]
+  }
+
+  /** Tracked custom product events, oldest first. */
+  events(): ReadonlyArray<PopcomputerProductEventObserved> {
+    return [...this.#events]
+  }
+
   /** Clear recorded observations and reset any injected failure. */
   clear(): void {
     this.#forms = []
@@ -2051,6 +2077,8 @@ export class TestObserver implements PopcomputerObserverBinding {
     this.#aiCalls = []
     this.#requests = []
     this.#foreignRecords = []
+    this.#errors = []
+    this.#events = []
     this.#failure = undefined
   }
 
@@ -2063,6 +2091,59 @@ export class TestObserver implements PopcomputerObserverBinding {
 /** A `POPCOMPUTER_OBSERVER` binding for tests: see {@link TestObserver}. */
 export function testObserver(): TestObserver {
   return new TestObserver()
+}
+
+/**
+ * A lightweight `POPCOMPUTER_OBSERVER` binding for tests focused on custom
+ * product events tracked via `defineEvents`: captures `eventTracked` calls
+ * while ignoring other observer hooks.
+ *
+ * @example
+ * const tracked = testEvents()
+ * await app.request('/export', post, testEnv(signedIn(ada), { POPCOMPUTER_OBSERVER: tracked }))
+ * expect(tracked.events().map((e) => e.event)).toEqual(['exportDownloaded'])
+ */
+export class TestEvents implements PopcomputerObserverBinding {
+  #events: PopcomputerProductEventObserved[] = []
+  #failure: unknown = undefined
+
+  async formCommitted(): Promise<void> {}
+
+  async mailSent(): Promise<void> {}
+
+  async aiCompleted(): Promise<void> {}
+
+  async eventTracked(event: PopcomputerProductEventObserved): Promise<void> {
+    if (this.#failure !== undefined) throw this.#failure
+
+    this.#events.push(JSON.parse(JSON.stringify(event)) as PopcomputerProductEventObserved)
+  }
+
+  /** Tracked custom product events, oldest first. */
+  events(): ReadonlyArray<PopcomputerProductEventObserved> {
+    return [...this.#events]
+  }
+
+  /** Alias for `events()`: tracked custom product events, oldest first. */
+  tracked(): ReadonlyArray<PopcomputerProductEventObserved> {
+    return [...this.#events]
+  }
+
+  /** Clear tracked events and reset any injected failure. */
+  clear(): void {
+    this.#events = []
+    this.#failure = undefined
+  }
+
+  /** Reject every later `eventTracked` call with `error`, to verify callers still succeed. */
+  fail(error: unknown = new Error('The events observer is unavailable.')): void {
+    this.#failure = error
+  }
+}
+
+/** A `POPCOMPUTER_OBSERVER` binding for testing `defineEvents`: see {@link TestEvents}. */
+export function testEvents(): TestEvents {
+  return new TestEvents()
 }
 
 /** A single recorded step transition inside `testWorkflows`. */

@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.23.0] - 2026-12-15
+
+### Added
+
+- Optional `POPCOMPUTER_OBSERVER.errorObserved` and `eventTracked` hooks (`PopcomputerErrorObservedEvent`, `PopcomputerProductEventObserved`). `observeEffectErrorEvent` and `observeOrLog` bridge defects, 5xx errors, `database`/`configuration`/`service`/`internal` structured errors, unhandled background/workflow failures, and `reportEffectError` calls to `errorObserved` with bounded stacks (`<= 8 KiB`), sanitized metadata, and recursion protection, while skipping routine 4xx client errors.
+- `defineEvents` and `event` in `@popcomputer/web/effect` (`DeclaredEvents`, `EventDefinition`), `setupWeb`'s `events` option, and `WebEventJson` in `web.toJson().events`, stripping `sensitive(...)` and `Redacted` fields before dispatching to `eventTracked`.
+- `testEvents()` (`TestEvents`) and extended `testObserver()` (`errors()`, `events()`) in `@popcomputer/web/testing`, plus [Product events](docs/events.md).
+
 ## [1.22.0] - 2026-12-12
 
 ### Added

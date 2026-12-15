@@ -231,6 +231,8 @@ export interface WebJson {
   readonly mail?: WebMailJson
   /** setupWeb's `ai`: where the application's AI tasks are asked, and each task it runs. */
   readonly ai?: WebAiJson
+  /** setupWeb's `events`: custom product events declared with `defineEvents`. */
+  readonly events?: ReadonlyArray<WebEventJson>
   /** Drizzle tables declared in `setupWeb`'s `schema`. */
   readonly tables?: ReadonlyArray<WebTableJson>
   /** Queues consumed via `routes.queue(...)` or declared in `setupWeb`'s `queues`. */
@@ -272,6 +274,18 @@ export interface DeclaredQueue {
   readonly schema: S.Top
 }
 
+/** One custom product event declared with `defineEvents`. */
+export interface WebEventJson {
+  readonly name: string
+  readonly payload: JsonSchema
+  readonly sensitiveFields?: ReadonlyArray<string>
+}
+
+/** A `defineEvents` declaration, as far as `setupWeb` reads it. */
+export interface DeclaredEventsJsonSource {
+  readonly toJson: () => ReadonlyArray<WebEventJson>
+}
+
 /** Authentication options read by `webJsonOf` without retaining runtime closures or secrets. */
 export interface DeclaredAuth {
   readonly session?: unknown
@@ -292,6 +306,7 @@ interface Declared {
   readonly flash?: S.Top
   readonly mail?: DeclaredMail
   readonly ai?: DeclaredAi
+  readonly events?: DeclaredEventsJsonSource
   readonly schema?: object
   readonly bindings?: RouteBindingsConfig
   readonly auth?: DeclaredAuth
@@ -935,7 +950,7 @@ function workflowsOf(registry: RouteRegistry): ReadonlyArray<WebWorkflowJson> {
 /** The application as JSON: its declarations, and its route table as it stands. */
 export function webJsonOf(declared: Declared, registry: RouteRegistry): WebJson {
   const rows = registry.all()
-  const { env, paths, pages, shared, flash, mail, ai, schema, bindings, auth, queues: declaredQueues, outbound } = declared
+  const { env, paths, pages, shared, flash, mail, ai, events, schema, bindings, auth, queues: declaredQueues, outbound } = declared
   const outboundHosts = outbound?.hosts !== undefined ? validateEnvHosts(outbound.hosts) : undefined
   const tables = tablesOf(schema, bindings, auth)
   const queues = queuesOf(registry, declaredQueues)
@@ -944,6 +959,7 @@ export function webJsonOf(declared: Declared, registry: RouteRegistry): WebJson 
     cron: entry.cron,
   }))
   const workflows = workflowsOf(registry)
+  const manifestEvents = events?.toJson()
   const usersTable = tables.find((table) => table.role === 'user')?.name
   const sessionCookies = normalizeSessionCookies(auth?.sessionCookie)
   const hasWildcardRoutes = rows.some(isWildcardRoute)
@@ -1019,6 +1035,7 @@ export function webJsonOf(declared: Declared, registry: RouteRegistry): WebJson 
       },
     }),
     ...(outboundHosts !== undefined && { outbound: { hosts: outboundHosts } }),
+    ...(manifestEvents !== undefined && manifestEvents.length > 0 && { events: manifestEvents }),
     ...(workflows.length > 0 && { workflows }),
     ...(hasWildcardRoutes && { hasWildcardRoutes: true }),
     // toJson's rows are the registry's, in its order.

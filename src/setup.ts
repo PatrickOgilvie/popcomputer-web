@@ -54,7 +54,14 @@ import { getAppRouteRegistry } from './effect/route-registry.js'
 import { keptFrom } from './privacy.js'
 import { isFinished, replacingFinished } from './response-output.js'
 import { withoutSharedCaching } from './effect/response-cache.js'
-import { webJsonOf, type DeclaredAi, type DeclaredMail, type DeclaredQueue, type WebJson } from './web-json.js'
+import {
+  webJsonOf,
+  type DeclaredAi,
+  type DeclaredEventsJsonSource,
+  type DeclaredMail,
+  type DeclaredQueue,
+  type WebJson,
+} from './web-json.js'
 
 /** Better Auth-compatible owner for deferred promise work. */
 export interface AuthBackgroundTasks {
@@ -292,6 +299,11 @@ export interface WebSetupConfig<
    * queues consumed via `routes.queue(...)`.
    */
   readonly queues?: ReadonlyArray<DeclaredQueue>
+  /**
+   * Custom product events, as `defineEvents` declares them. Declared here so
+   * `web.toJson()` includes each event's name and payload schema.
+   */
+  readonly events?: DeclaredEventsJsonSource
 }
 
 /** The types a setup declares, as its result carries them for registration. */

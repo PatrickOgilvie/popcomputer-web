@@ -120,6 +120,12 @@ export {
   type AiTask,
   type AiTasks,
 } from './ai.js'
+export {
+  defineEvents,
+  event,
+  type DeclaredEvents,
+  type EventDefinition,
+} from './events.js'
 export type { EndpointAction } from './endpoint-action.js'
 export {
   state,

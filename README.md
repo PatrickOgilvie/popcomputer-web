@@ -107,6 +107,7 @@ Running:
 - [Background, scheduled and queued work](docs/background.md): `background`, Cron Triggers and Queues
 - [AI tasks](docs/ai.md): each task declared once with what it takes and gives back, run from actions and jobs, and an AI binding for tests
 - [Mail](docs/mail.md): each kind of email declared once, sent from actions, jobs and Better Auth's callbacks, and a mailbox for tests
+- [Product events](docs/events.md): custom product events declared once (`defineEvents`, `event`), stripped of sensitive fields and recorded by `testEvents()`
 - [Workflows](docs/workflows.md): persisted state-machine workflows (`workflowSpec`, `implementWorkflow`, `routes.workflow`) with `testWorkflows` and `fuzzWorkflow`
 
 Testing and reference:
