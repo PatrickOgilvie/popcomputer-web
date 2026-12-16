@@ -398,14 +398,22 @@ function routeFactsOf(route: RouteRow, registry: RouteRegistry): RouteFacts {
 
 /** Whether a route registered for `registered` answers a request's `method`. */
 const answersMethod = (registered: string, method: string): boolean =>
-  registered === method || registered === 'all'
+  registered === method || registered === 'all' || (method === 'head' && registered === 'get')
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
 
 /** A concrete path's params under a Hono pattern that `patternMatches` matched. */
 function paramsOf(pattern: string, path: string): Record<string, string> {
   const target = path.split('/')
 
   return Object.fromEntries(pattern.split('/').flatMap((segment, index) =>
-    segment.startsWith(':') ? [[segment.slice(1), decodeURIComponent(target[index] ?? '')]] : []
+    segment.startsWith(':') ? [[segment.slice(1), safeDecodeURIComponent(target[index] ?? '')]] : []
   ))
 }
 

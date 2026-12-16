@@ -20,7 +20,7 @@
         "drizzle-orm": "^0.45.4",
         "effect": "4.0.5",
         "esbuild": "^0.28.2",
-        "hono": "^4.13.13",
+        "hono": "^4.13.27",
         "miniflare": "4.20260730.0",
         "oxlint": "1.82.0",
         "postgres": "^3.4.9",
@@ -33,7 +33,7 @@
         "better-auth": ">=1.7.16 <1.8.0",
         "drizzle-orm": ">=0.45.2 <1.0.0",
         "effect": "^4.0.0",
-        "hono": "^4.13.5",
+        "hono": "^4.13.27",
         "miniflare": ">=4.0.0 <5.0.0",
         "typescript": ">=7.0.0 <8.0.0",
         "vite": ">=6.1.0",
@@ -429,7 +429,7 @@
 
     "fsevents": ["fsevents@2.3.3", "", { "os": "darwin", "hasInstallScript": true }, "sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw=="],
 
-    "hono": ["hono@4.13.13", "", {}, "sha512-CQ46U0ZkAGmbT/4UxdzzGJpacP2IeKgY4a5/tOI9AABbpOMfK739wfDXmv1usCk+3RkKj1hQy4/fjhiwa2xlrA=="],
+    "hono": ["hono@4.13.27", "", {}, "sha512-5C6wX4P3eIpQpE7bLNu5ED904q9OrKPP4DkXBlu/PAW20332ttTi/bbZF9j5PC60g7jkSxe6BOzkB6XLciq2mQ=="],
 
     "jose": ["jose@6.2.12", "", {}, "sha512-9NiFmJEex0sy2Dk58j2UGBSHgUs2ypF9eZSu4L6vjOX3Dp96Sw1F3uL+H+D1sx02jZZdzUT0HgvCy59CuvXcWw=="],
 

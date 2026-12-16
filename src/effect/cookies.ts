@@ -12,6 +12,7 @@
  */
 
 import { Clock, Context, Duration, Effect, Option, Schema as S } from 'effect'
+import { pathMatches } from '../cookie-jar.js'
 import { BindingsService } from './services.js'
 import type { BindingName } from './config.js'
 
@@ -59,6 +60,10 @@ export interface CookieJar {
    * session cookie, to whatever response the request ends with.
    */
   append(setCookie: string): void
+  /** The incoming request pathname, used to keep signed cookies within their path. */
+  readonly requestPath?: string
+  /** Fill any `{param}` placeholders in a cookie's declared `path` from the current route. */
+  resolvePath?(template: string, name: string): string
 }
 
 export class CookieService extends Context.Service<CookieService, CookieJar>()('@popcomputer/web/Cookies') {}
@@ -133,11 +138,38 @@ export function cookie<A, I>(name: string, schema: S.Codec<A, I, never, never>, 
     ? undefined
     : Math.floor(Duration.toSeconds(Duration.fromInputUnsafe(options.maxAge)))
 
+  const templatePath = options.path ?? '/'
+  const hasPathPlaceholder = /\{\w+\}/.test(templatePath)
+
+  const resolveForSet = (jar: CookieJar): string => {
+    if (jar.resolvePath !== undefined) return jar.resolvePath(templatePath, name)
+    if (hasPathPlaceholder) {
+      throw new Error(`Cookie '${name}' has the path ${templatePath}, but this request has no route parameters to fill it.`)
+    }
+    return templatePath
+  }
+
+  const resolveForRead = (jar: CookieJar): string | undefined => {
+    try {
+      const resolved = resolveForSet(jar)
+
+      if (resolved !== '/' && jar.requestPath !== undefined && !pathMatches(resolved, jar.requestPath)) {
+        return undefined
+      }
+
+      return resolved
+    } catch {
+      return undefined
+    }
+  }
+
   // A signed value is `value.signature`, or `value.expiry.signature` when it
-  // expires, the expiry in seconds since the epoch. The two sign different
-  // text, `name=value` and `name=value;expires=expiry`: a cookie value holds
-  // no `;`, so neither signature passes for the other, and a value signed
-  // before expiries were signed still reads.
+  // expires, the expiry in seconds since the epoch. NUL-delimited percent-
+  // encoded fields keep name, path, expiry and value unambiguous even after
+  // Hono URL-decodes inbound cookie values (so `%3Bexpires%3D` cannot forge
+  // an unexpiring payload, and a cookie minted for one path cannot verify on
+  // another). Root-path cookies signed under the legacy `name=value` format
+  // still read when the decoded value contains no `;`.
   const unsigned = (raw: string): string => {
     if (signing === undefined) return raw
 
@@ -146,7 +178,9 @@ export function cookie<A, I>(name: string, schema: S.Codec<A, I, never, never>, 
 
     return dated?.[1] ?? value
   }
-  const signedText = (value: string, expiry: string | undefined) =>
+  const signedText = (value: string, expiry: string | undefined, path: string) =>
+    `v1\0${encodeURIComponent(name)}\0${encodeURIComponent(path)}\0${expiry ?? ''}\0${encodeURIComponent(value)}`
+  const legacySignedText = (value: string, expiry: string | undefined) =>
     expiry === undefined ? `${name}=${value}` : `${name}=${value};expires=${expiry}`
 
   const secret: Effect.Effect<string, never, BindingsService> = Effect.flatMap(BindingsService, (bindings) => {
@@ -163,7 +197,7 @@ export function cookie<A, I>(name: string, schema: S.Codec<A, I, never, never>, 
       Effect.promise(async () => base64Url(await crypto.subtle.sign('HMAC', await hmacKey(key), encoder.encode(text))))
     )
 
-  const verified = (raw: string): Effect.Effect<Option.Option<string>, never, BindingsService> => {
+  const verified = (raw: string, path: string): Effect.Effect<Option.Option<string>, never, BindingsService> => {
     if (signing === undefined) return Effect.succeedSome(raw)
 
     const dot = raw.lastIndexOf('.')
@@ -181,23 +215,33 @@ export function cookie<A, I>(name: string, schema: S.Codec<A, I, never, never>, 
 
       // A value signed with its expiry reads until then, whatever the
       // declaration now says; one signed without reads as it always has.
-      if (dated !== null && (yield* verify(signedText(dated[1] ?? '', dated[2])))) {
-        const now = yield* Clock.currentTimeMillis
+      if (dated !== null) {
+        const payload = dated[1] ?? ''
+        const expiry = dated[2]
+        const valid = (yield* verify(signedText(payload, expiry, path)))
+          || (path === '/' && signedLifetime !== undefined && !payload.includes(';') && (yield* verify(legacySignedText(payload, expiry))))
 
-        return Number(dated[2]) * 1000 > now ? Option.some(dated[1] ?? '') : Option.none()
+        if (valid) {
+          const now = yield* Clock.currentTimeMillis
+
+          return Number(expiry) * 1000 > now ? Option.some(payload) : Option.none()
+        }
       }
 
-      return (yield* verify(signedText(signedPart, undefined))) ? Option.some(signedPart) : Option.none()
+      const valid = (yield* verify(signedText(signedPart, undefined, path)))
+        || (path === '/' && !signedPart.includes(';') && (yield* verify(legacySignedText(signedPart, undefined))))
+
+      return valid ? Option.some(signedPart) : Option.none()
     })
   }
 
-  const withSignature = (stored: string): Effect.Effect<string, never, BindingsService> =>
+  const withSignature = (stored: string, path: string): Effect.Effect<string, never, BindingsService> =>
     Effect.gen(function* () {
-      if (signedLifetime === undefined) return `${stored}.${yield* signatureOf(signedText(stored, undefined))}`
+      if (signedLifetime === undefined) return `${stored}.${yield* signatureOf(signedText(stored, undefined, path))}`
 
       const expiry = String(Math.floor((yield* Clock.currentTimeMillis) / 1000) + signedLifetime)
 
-      return `${stored}.${expiry}.${yield* signatureOf(signedText(stored, expiry))}`
+      return `${stored}.${expiry}.${yield* signatureOf(signedText(stored, expiry, path))}`
     })
 
   return {
@@ -206,15 +250,29 @@ export function cookie<A, I>(name: string, schema: S.Codec<A, I, never, never>, 
     read: Effect.flatMap(CookieService, (jar) => {
       const raw = jar.get(name)
 
-      return raw === undefined ? Effect.succeedNone : Effect.map(verified(raw), Option.flatMap(parse))
+      if (raw === undefined) return Effect.succeedNone
+      if (signing === undefined) return Effect.succeed(parse(raw))
+
+      const path = resolveForRead(jar)
+
+      return path === undefined ? Effect.succeedNone : Effect.map(verified(raw, path), Option.flatMap(parse))
     }),
     set: (value) => Effect.flatMap(CookieService, (jar) =>
       encode(value).pipe(
         Effect.mapError((issue) => new Error(`The value for cookie '${name}' does not match its schema: ${issue.message}`)),
         Effect.orDie,
         Effect.map((encoded) => (typeof encoded === 'string' && !encoded.startsWith('"') ? encoded : JSON.stringify(encoded))),
-        Effect.flatMap((stored) => (signing === undefined ? Effect.succeed(stored) : withSignature(stored))),
-        Effect.map((stored) => jar.set({ name, value: stored, options }))
+        Effect.flatMap((stored) => {
+          if (signing === undefined) return Effect.succeed({ stored, writeOptions: options })
+
+          const path = resolveForSet(jar)
+
+          return Effect.map(withSignature(stored, path), (signed) => ({
+            stored: signed,
+            writeOptions: { ...options, path },
+          }))
+        }),
+        Effect.map(({ stored, writeOptions }) => jar.set({ name, value: stored, options: writeOptions }))
       )
     ),
     clear: Effect.map(CookieService, (jar) => jar.set({ name, value: '', options: { ...options, maxAge: 0 } })),

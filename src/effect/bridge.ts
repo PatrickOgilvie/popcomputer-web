@@ -223,10 +223,31 @@ export function serviceRequestContext<E extends Env>(c: HonoContext<E>): HonoCon
  * page dynamic, since cookies are not part of the page cache's key, and a set
  * cookie waits in the request context until web() writes it on the response.
  */
+function resolveCookiePath<E extends Env>(c: HonoContext<E>, template: string, name: string): string {
+  if (!/\{\w+\}/.test(template)) return template
+
+  const routeParams = c.req.param()
+  const params: Readonly<Record<string, string>> = S.is(S.String)(routeParams) ? {} : routeParams
+
+  // A declared path's placeholders are filled from the route setting or reading it.
+  return template.replace(/\{(\w+)\}/g, (_placeholder, param: string) => {
+    const filled = params[param]
+
+    if (filled === undefined) {
+      throw new Error(`Cookie '${name}' has the path ${template}, but this route has no {${param}} to fill it.`)
+    }
+
+    return encodeURIComponent(filled)
+  })
+}
+
 function createCookieJar<E extends Env>(c: HonoContext<E>): CookieJar {
-  const secure = new URL(c.req.url).protocol === 'https:'
+  const url = new URL(c.req.url)
+  const secure = url.protocol === 'https:'
 
   return {
+    requestPath: url.pathname,
+    resolvePath: (template, name) => resolveCookiePath(c, template, name),
     get: (name) => {
       markPageDynamic(c)
 
@@ -234,18 +255,7 @@ function createCookieJar<E extends Env>(c: HonoContext<E>): CookieJar {
     },
     set: ({ name, value, options }) => {
       const maxAge = options.maxAge === undefined ? undefined : Math.floor(Duration.toSeconds(Duration.fromInputUnsafe(options.maxAge)))
-      const routeParams = c.req.param()
-      const params: Readonly<Record<string, string>> = S.is(S.String)(routeParams) ? {} : routeParams
-      // A declared path's placeholders are filled from the route setting it.
-      const path = (options.path ?? '/').replace(/\{(\w+)\}/g, (_placeholder, param: string) => {
-        const filled = params[param]
-
-        if (filled === undefined) {
-          throw new Error(`Cookie '${name}' has the path ${options.path}, but this route has no {${param}} to fill it.`)
-        }
-
-        return encodeURIComponent(filled)
-      })
+      const path = resolveCookiePath(c, options.path ?? '/', name)
 
       queueCookie(c, serialize(name, value, {
         path,

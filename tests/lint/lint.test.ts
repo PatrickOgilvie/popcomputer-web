@@ -142,6 +142,10 @@ describe('@popcomputer/web/lint', () => {
     expect(found(lint('invalid-workflows.ts'))).toEqual(expected('invalid-workflows.ts').sort())
   })
 
+  test('reports undeclared outbound network calls and raw bound route params', () => {
+    expect(found(lint('invalid-outbound.ts'))).toEqual(expected('invalid-outbound.ts').sort())
+  })
+
   test("reports by where a file sits: shared state in the Worker's modules", () => {
     expect(appFiles).toContain('.app/src/routes.test.ts')
     expect(foundInApp(lint(...appFiles))).toEqual(expectedInApp())

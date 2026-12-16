@@ -411,19 +411,27 @@ export function debtCommand(args: ReadonlyArray<string>, cwd: string = process.c
 function runDebtCommand(args: ReadonlyArray<string>, cwd: string): DebtAnswer {
   const ledgerIndex = args.indexOf('--ledger')
   const name = ledgerIndex === -1 ? DEFAULT_LEDGER : args[ledgerIndex + 1] ?? DEFAULT_LEDGER
+  const baseIndex = args.indexOf('--base')
+  const baseRef = baseIndex === -1 ? undefined : args[baseIndex + 1]
+  if (baseIndex !== -1 && (baseRef === undefined || baseRef === '' || baseRef.startsWith('-'))) {
+    throw new RepositoryUnreadableError('`--base` requires a git commit or ref that does not start with `-`.')
+  }
   const path = resolve(cwd, name)
-  // HEAD's ledger is the one every count is held to, however the path is spelled.
+  // HEAD's ledger (or `--base`'s on a commit-range check) is the one every count is held to, however the path is spelled.
   const repository = findRepository(cwd)
   const head = repository?.head
-  const committed = repository === undefined ? undefined : committedLedger(repository, path, cwd)
-  const marking = markFile(repository, path)
+  const resolvedBase = baseRef !== undefined && repository !== undefined
+    ? runGit(cwd, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${baseRef}^{commit}`]).stdout.toString('utf8').trim()
+    : undefined
+  const committed = repository === undefined ? undefined : committedLedger(repository, path, cwd, resolvedBase ?? 'HEAD')
+  const marking = resolvedBase === undefined ? markFile(repository, path) : undefined
   const mark = marking === undefined ? undefined : readLedger(marking)
 
   if (args.includes('--check')) {
     // The gate checks the commit about to be made: the index, not the working tree.
     const ledger = repository === undefined ? readLedger(path) : stagedLedger(repository, path, cwd)
     const directives = (repository === undefined ? scanDebt : scanStagedDebt)(cwd, ledger?.ignore ?? [])
-    return checkAnswer(checkDebt(directives, ledger, committed, head, mark), name, repository !== undefined)
+    return checkAnswer(checkDebt(directives, ledger, committed, resolvedBase ?? head, mark), name, repository !== undefined, baseRef)
   }
 
   const working = readLedger(path)
@@ -448,7 +456,7 @@ function runDebtCommand(args: ReadonlyArray<string>, cwd: string): DebtAnswer {
   return answer(0, [...directives.map(describeDirective), `${directives.length === 0 ? '' : '\n'}${total}.`])
 }
 
-function checkAnswer(verdict: DebtCheck, name: string, staged: boolean): DebtAnswer {
+function checkAnswer(verdict: DebtCheck, name: string, staged: boolean, baseRef?: string): DebtAnswer {
   switch (verdict._tag) {
     case 'Missing':
       return answer(1, [], [
@@ -458,9 +466,10 @@ function checkAnswer(verdict: DebtCheck, name: string, staged: boolean): DebtAns
     case 'Raised': {
       const { ledger, committed } = verdict
       const ignored = ledger.ignore.filter((pattern) => !committed.ignore.includes(pattern))
+      const baselineLabel = baseRef ?? 'HEAD'
       return answer(1, [], [
-        `${name} raises the debt HEAD records: it counts ${count(ledger.directives.length)} against ${committed.directives.length}` +
-          `${ignored.length === 0 ? '' : `, and leaves out ${ignored.join(', ')}`}, and \`--allow-increase\` did not write it on HEAD.\n`,
+        `${name} raises the debt ${baselineLabel} records: it counts ${count(ledger.directives.length)} against ${committed.directives.length}` +
+          `${ignored.length === 0 ? '' : `, and leaves out ${ignored.join(', ')}`}, and \`--allow-increase\` did not write it on ${baselineLabel}.\n`,
         'Run `popweb-fence debt --update`, which holds the ledger to the one HEAD records, and fix the code each rule reports.' +
           ' Only the owner raises the count, with `popweb-fence debt --update --allow-increase`.',
       ])
@@ -534,17 +543,20 @@ export function findRepository(cwd: string = process.cwd()): Repository | undefi
   return { root, gitDir, head: head.status === 0 ? head.stdout.toString('utf8').trim() : undefined }
 }
 
-/** The ledger HEAD holds at this path, however the path is spelled: relative, absolute, through a symbolic link, or in another case. */
-export function committedLedger(repository: Repository, path: string, cwd: string = process.cwd()): DebtLedger | undefined {
+/** The ledger `ref` (default `HEAD`) holds at this path, however the path is spelled: relative, absolute, through a symbolic link, or in another case. */
+export function committedLedger(repository: Repository, path: string, cwd: string = process.cwd(), ref: string = 'HEAD'): DebtLedger | undefined {
   const at = repositoryPath(repository, resolve(cwd, path))
-  if (repository.head === undefined || at === undefined) return undefined
+  if ((ref === 'HEAD' && repository.head === undefined) || at === undefined) return undefined
+  if (ref.startsWith('-')) {
+    throw new RepositoryUnreadableError(`Refusing git ref "${ref}" starting with '-'.`)
+  }
 
-  // macOS and Windows name one file in any case, and git's tree in one: the spelling HEAD holds, the exact one first.
-  const names = runGit(cwd, ['ls-tree', '-z', '--name-only', '--full-tree', 'HEAD', '--', `${posix.dirname(at)}/`])
+  // macOS and Windows name one file in any case, and git's tree in one: the spelling `ref` holds, the exact one first.
+  const names = runGit(cwd, ['ls-tree', '-z', '--name-only', '--full-tree', ref, '--', `${posix.dirname(at)}/`])
     .stdout.toString('utf8')
     .split('\0')
   const spelling = names.find((name) => name === at) ?? names.find((name) => name.toLowerCase() === at.toLowerCase())
-  const [content] = spelling === undefined ? [] : readObjects(cwd, [`HEAD:${spelling}`])
+  const [content] = spelling === undefined ? [] : readObjects(cwd, [`${ref}:${spelling}`])
   return content === undefined ? undefined : parseLedger(content.toString('utf8'))
 }
 

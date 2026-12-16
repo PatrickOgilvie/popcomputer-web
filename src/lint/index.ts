@@ -49,6 +49,7 @@ import {
 } from './database.js'
 import { requireDisableReason } from './directives.js'
 import { noFloatingEffect } from './effects.js'
+import { noUndeclaredOutbound, requireBoundModel } from './outbound.js'
 import { explainSecurityLoosening } from './security.js'
 import { noDroppedRouteBuilder } from './routes.js'
 import { noStubWorkflowHandler, noUnregisteredWorkflowStart } from './workflows.js'
@@ -87,6 +88,8 @@ export const rules: Readonly<Record<string, LintRule>> = {
   'explain-security-loosening': explainSecurityLoosening,
   'no-stub-workflow-handler': noStubWorkflowHandler,
   'no-unregistered-workflow-start': noUnregisteredWorkflowStart,
+  'no-undeclared-outbound': noUndeclaredOutbound,
+  'require-bound-model': requireBoundModel,
 }
 
 /** The plugin Oxlint's `jsPlugins` or ESLint's `plugins` loads. */

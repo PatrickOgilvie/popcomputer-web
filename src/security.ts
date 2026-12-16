@@ -169,8 +169,9 @@ export function originRefusal<E extends Env>(c: Context<E>, config: VerifyOrigin
     return config.requireOrigin ? 'Origin verification failed.' : undefined
   }
 
-  // Prefer Origin; fall back to the origin of the Referer.
-  const headerOrigin = c.req.header('Origin') ?? originOf(c.req.header('Referer'))
+  // Prefer a non-empty Origin; fall back to the origin of the Referer.
+  const rawOrigin = c.req.header('Origin')
+  const headerOrigin = (rawOrigin !== undefined && rawOrigin !== '' ? rawOrigin : undefined) ?? originOf(c.req.header('Referer'))
 
   if (!headerOrigin) {
     return config.requireOrigin ? 'The request has no Origin header.' : undefined

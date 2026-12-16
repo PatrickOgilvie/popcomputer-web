@@ -277,13 +277,13 @@ const CACHEABLE_METHODS = new Set(['GET', 'HEAD'])
 
 /**
  * Workers Cache answers before the Worker runs, so a cached response must
- * name every request header it depends on: the Inertia variant, and the
- * cookies that sign a visitor in or carry a flashed form error. Workers Cache
- * compares each named header exactly as sent: requests without cookies share
- * one copy, and a request with cookies is served only an entry stored for the
- * identical Cookie header.
+ * name every request header it depends on: the Inertia variant, cookies, and
+ * Authorization headers so a bearer-authenticated request never receives an
+ * anonymous public entry. Workers Cache compares each named header exactly as
+ * sent: requests without credentials share one copy, and a request carrying
+ * credentials is served only an entry stored for the identical header.
  */
-const CACHED_RESPONSE_VARY = `${HEADERS.INERTIA}, Cookie`
+const CACHED_RESPONSE_VARY = `${HEADERS.INERTIA}, Cookie, Authorization`
 
 /**
  * Decide the cache headers for a response. Pure: all request/response facts

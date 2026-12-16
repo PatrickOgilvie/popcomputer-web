@@ -22,7 +22,7 @@ import { isComponentPath, isPagePath, isTestFile, isToolingPath, projectPath } f
 const WEB_REACT = '@popcomputer/web/react'
 
 /** A module a file loads, and whether only its types, which the build erases. */
-interface ModuleSource {
+export interface ModuleSource {
   readonly node: AstNode
   readonly source: string
   readonly typeOnly: boolean
@@ -69,7 +69,7 @@ function moduleSource(node: AstNode): ModuleSource | undefined {
 }
 
 /** A visitor that hands each module the file loads to `found`. */
-function visitModules(found: (source: ModuleSource) => void): Record<(typeof MODULE_NODES)[number], (node: AstNode) => void> {
+export function visitModules(found: (source: ModuleSource) => void): Record<(typeof MODULE_NODES)[number], (node: AstNode) => void> {
   const visit = (node: AstNode) => {
     const source = moduleSource(node)
 

@@ -75,7 +75,7 @@ describe('cache route option', () => {
     const res = await app.request('/pricing')
     expect(res.status).toBe(200)
     expect(res.headers.get('Cache-Control')).toBe('public, max-age=300')
-    expect(res.headers.get('Vary')).toBe('X-Inertia, Cookie')
+    expect(res.headers.get('Vary')).toBe('X-Inertia, Cookie, Authorization')
   })
 
   test('cached responses add cookies to the headers a response already varies on', async () => {
@@ -88,7 +88,7 @@ describe('cache route option', () => {
     )
 
     const res = await app.request('/feed')
-    expect(res.headers.get('Vary')).toBe('Accept, X-Inertia, Cookie')
+    expect(res.headers.get('Vary')).toBe('Accept, X-Inertia, Cookie, Authorization')
   })
 
   test('staleWhileRevalidate renders into Cache-Control', async () => {
@@ -635,7 +635,7 @@ describe('cache route option', () => {
       'public, max-age=300, stale-while-revalidate=3600'
     )
     expect(res.headers.get('Cache-Tag')).toBe('marketing,popweb:page')
-    expect(res.headers.get('Vary')).toBe('X-Inertia, Cookie')
+    expect(res.headers.get('Vary')).toBe('X-Inertia, Cookie, Authorization')
   })
 
   test('Inertia page objects follow the same page policy', async () => {

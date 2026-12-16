@@ -13,7 +13,7 @@ export const archiveAll = action(Effect.gen(function* () {
   yield* dbTransaction(Effect.gen(function* () {
     const project = yield* bound('project')
     yield* dbMutation((db) => db.update(projects).set({ name: 'x' }).where(eq(projects.id, project.id)))
-    yield* Effect.promise(() => fetch('https://hooks.example/archived')) // expect: no-external-work-in-transaction no-external-work-in-transaction
+    yield* Effect.promise(() => fetch('https://hooks.example/archived')) // expect: no-external-work-in-transaction no-external-work-in-transaction no-undeclared-outbound
     yield* background('notify', Effect.void) // expect: no-external-work-in-transaction
     yield* cacheSet('projects', 1, { ttl: '1 minute' }) // expect: no-external-work-in-transaction
     yield* Effect.sleep('1 second') // expect: no-external-work-in-transaction

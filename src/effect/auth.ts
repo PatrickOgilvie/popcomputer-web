@@ -36,6 +36,7 @@ import { bodyOf } from './better-auth-body.js'
 import { schemaExport, tableOfSchema } from './table-schema.js'
 import { withLayerFact } from './layer-facts.js'
 import { wantsJson } from './negotiation.js'
+import { webUrl } from '../locations.js'
 import type { PagePropValue } from '../types.js'
 
 
@@ -173,6 +174,26 @@ function parseUrl(value: string | undefined): URL | undefined {
 function isLocalPath(value: string): boolean {
   return value.startsWith('/') && !value.startsWith('//') && !value.startsWith('/\\') && !/[\u0000-\u001f]/.test(value) &&
     !new URL(value, 'https://localhost').pathname.startsWith('//')
+}
+
+/** Rejects non-web schemes (such as `javascript:`) and protocol-relative `//host` or `/\host` targets. */
+function assertSafeRedirectLocation(location: string, requestUrl: string): Effect.Effect<void> {
+  const trimmed = location.trim()
+  const protocolRelative = trimmed.startsWith('//') || trimmed.startsWith('/\\')
+  const isExplicitHttp = /^https?:\/\//i.test(trimmed)
+
+  if (protocolRelative || webUrl(location, requestUrl) === undefined || (!isExplicitHttp && trimmed.startsWith('/') && !isLocalPath(trimmed))) {
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(trimmed.replace(/[\t\n\r]/g, ''))?.[1]
+    const label = protocolRelative
+      ? 'a protocol-relative URL'
+      : scheme === undefined || /^https?$/i.test(scheme)
+        ? 'an unreadable URL'
+        : `a ${scheme.toLowerCase()}: URL`
+
+    return Effect.die(new Error(`A redirect leads to a local path or an http: or https: URL, not ${label}.`))
+  }
+
+  return Effect.void
 }
 
 /**
@@ -1046,12 +1067,14 @@ export function betterAuthRedirect<
   RequestService | AuthService | R
 > {
   return Effect.gen(function* () {
+    const request = yield* RequestService
     const { result, response } = yield* callEndpoint(endpoint, input, definedErrors(options.errors))
 
     // SAFETY: the endpoint's JSON body is what auth.api's endpoint returns.
     const typed = result as BetterAuthEndpointResult<Name>
     const destination = typeof options.redirectTo === 'string' ? options.redirectTo : options.redirectTo(typed)
     const location = Effect.isEffect(destination) ? yield* destination : destination
+    yield* assertSafeRedirectLocation(location, request.url)
     const headers = new Headers({ Location: location })
     const jar = yield* Effect.serviceOption(CookieService)
 
@@ -1257,13 +1280,33 @@ export function betterAuthHandler(
       }
 
       const own = ENDPOINT_INPUT_KEYS.get(path)
-      const refused = inputUserFields(options).filter((field) =>
-        !settable.has(field) && own?.has(field) !== true && Object.hasOwn(body, field))
+      const userFields = inputUserFields(options)
+      const refused = new Set(userFields.filter((field) =>
+        !settable.has(field) && own?.has(field) !== true && Object.hasOwn(body, field)))
 
-      if (refused.length > 0) {
+      // Better Auth's `username` plugin runs a `/sign-up/email` before-hook that
+      // copies `displayUsername` into `username` when `username` is omitted, and
+      // `username` into `displayUsername` when `displayUsername` is omitted.
+      const plugins: unknown = Reflect.get(options, 'plugins')
+      const hasUsernamePlugin = Array.isArray(plugins) && plugins.some((plugin) =>
+        plugin instanceof Object && Reflect.get(plugin, 'id') === 'username')
+      if (path === '/sign-up/email' && hasUsernamePlugin) {
+        const hasDisplay = Object.hasOwn(body, 'displayUsername') && typeof Reflect.get(body, 'displayUsername') === 'string'
+        const rawUsername: unknown = Reflect.get(body, 'username')
+        const rawDisplay: unknown = Reflect.get(body, 'displayUsername')
+
+        if (hasDisplay && rawUsername === undefined && userFields.includes('username') && !settable.has('username')) {
+          refused.add('username')
+        }
+        if (Object.hasOwn(body, 'username') && Boolean(rawUsername) && !rawDisplay && userFields.includes('displayUsername') && !settable.has('displayUsername')) {
+          refused.add('displayUsername')
+        }
+      }
+
+      if (refused.size > 0) {
         return yield* new HttpError({
           status: 400,
-          message: `This request sets ${refused.join(', ')}, which visitors may not set through this API.`,
+          message: `This request sets ${[...refused].join(', ')}, which visitors may not set through this API.`,
         })
       }
     }
@@ -1392,7 +1435,9 @@ export function betterAuthLogoutAction<const Path extends string = '/'>(
       Effect.orElseSucceed(() => undefined)
     )
 
-    const headers = new Headers({ Location: config.redirectTo ?? '/' })
+    const location = config.redirectTo ?? '/'
+    yield* assertSafeRedirectLocation(location, request.url)
+    const headers = new Headers({ Location: location })
 
     if (answered !== undefined) appendSetCookies(headers, answered.headers)
 

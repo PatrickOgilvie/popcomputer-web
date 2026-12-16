@@ -97,6 +97,7 @@ const owned = routeBinding(tasks, { ownedBy: 'userId' })
 export const web = setupWeb(new Hono(), {
   version: '1',
   render: (page) => JSON.stringify(page),
+  outbound: { hosts: ['hooks.example'] },
   bindings: {
     project: routeBinding(projects, { ownedBy: 'userId' }),
     showcase: routeBinding(projects, { publicWhen: { isPublic: true } }),
