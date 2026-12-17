@@ -431,7 +431,10 @@ function runDebtCommand(args: ReadonlyArray<string>, cwd: string): DebtAnswer {
     // The gate checks the commit about to be made: the index, not the working tree.
     const ledger = repository === undefined ? readLedger(path) : stagedLedger(repository, path, cwd)
     const directives = (repository === undefined ? scanDebt : scanStagedDebt)(cwd, ledger?.ignore ?? [])
-    return checkAnswer(checkDebt(directives, ledger, committed, resolvedBase ?? head, mark), name, repository !== undefined, baseRef)
+    // On a commit-range check (a builder's clone) the local mark file never exists,
+    // so the committed `raisedFrom` naming the base is the owner's raise.
+    const checkMark = resolvedBase !== undefined && ledger?.raisedFrom === resolvedBase ? ledger : mark
+    return checkAnswer(checkDebt(directives, ledger, committed, resolvedBase ?? head, checkMark), name, repository !== undefined, baseRef)
   }
 
   const working = readLedger(path)
