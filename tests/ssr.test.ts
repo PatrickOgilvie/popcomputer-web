@@ -8,7 +8,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { Head, usePage } from '@inertiajs/react'
+import { Head, usePage, type ResolvedComponent } from '@inertiajs/react'
 import { Effect, Layer } from 'effect'
 import { Hono } from 'hono'
 import { createElement, Fragment, type ReactElement } from 'react'
@@ -48,7 +48,7 @@ function ErrorPage({ status }: { readonly status: number }): ReactElement {
   return createElement('h1', null, `Error ${status}`)
 }
 
-const components: Readonly<Record<string, (props: never) => ReactElement>> = {
+const components: Readonly<Record<string, ResolvedComponent>> = {
   Pricing,
   Dashboard,
   Broken,

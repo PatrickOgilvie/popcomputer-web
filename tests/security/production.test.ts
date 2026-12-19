@@ -332,8 +332,9 @@ describe('the libraries the package composes', () => {
 
   test('start at the first releases with the security fixes for the parts it uses', () => {
     const floors: ReadonlyArray<readonly [string, string, string]> = [
-      // Cookie attributes (CVE-2026-29086, CVE-2026-47675), body parsing (CVE-2026-56763, CVE-2026-84364).
-      ['hono', '4.13.4', '4.13.5'],
+      // Cookie attributes (CVE-2026-29086, CVE-2026-47675), body parsing (CVE-2026-56763, CVE-2026-84364),
+      // fixed in 4.13.5; 1.23.1 raised the floor to 4.13.27, the release its cookie and routing hardening ran on.
+      ['hono', '4.13.4', '4.13.27'],
       // Quoting in sql.identifier() and .as() (CVE-2026-39356).
       ['drizzle-orm', '0.45.1', '0.45.2'],
       // OAuth state accepted as a magic link token (GHSA-965c-763c-88jm, 1.7.7); email-change
