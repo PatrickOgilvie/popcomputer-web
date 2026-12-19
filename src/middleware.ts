@@ -72,6 +72,10 @@ async function drawOnServer(
 
     return { mode: 'server', rendered, ms: performance.now() - started }
   } catch (error) {
+    // A failed server draw still answers with the client document, but no
+    // shared cache may keep that empty shell for later visitors.
+    recordPrivacy(c, 'ssr-fallback')
+
     await reportThrough(c, observeOrLog({
       source: 'user',
       handling: 'handled',

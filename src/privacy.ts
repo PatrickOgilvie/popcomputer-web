@@ -32,6 +32,8 @@ export type PrivacyReason =
   | 'data'
   /** The page went to a signed-in visitor: no cache keeps it. */
   | 'signed-in'
+  /** Drawing the page on the server failed: no shared cache keeps the client-only fallback. */
+  | 'ssr-fallback'
 
 /** A cache that would share a response between visitors. */
 export type SharedCache = 'page' | 'route'
@@ -42,6 +44,7 @@ const KEEPS_OUT = {
   guard: new Set<SharedCache>(['page']),
   data: new Set<SharedCache>(['page']),
   'signed-in': new Set<SharedCache>(['page', 'route']),
+  'ssr-fallback': new Set<SharedCache>(['page', 'route']),
 } satisfies Readonly<Record<PrivacyReason, ReadonlySet<SharedCache>>>
 
 /** Record why the request's response may not be shared. */

@@ -555,6 +555,7 @@ function storedCopy(response: Response, ttl: number): Response {
   stored.headers.set('Cache-Control', `public, max-age=${ttl}`)
   stored.headers.delete('Vary')
   stored.headers.delete(PAGE_CACHE_HEADER)
+  stored.headers.delete('Server-Timing')
 
   return stored
 }

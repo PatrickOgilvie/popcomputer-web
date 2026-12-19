@@ -7,7 +7,7 @@
  * are drawn where.
  */
 
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { Head, usePage, type ResolvedComponent } from '@inertiajs/react'
 import { Effect, Layer } from 'effect'
 import { Hono } from 'hono'
@@ -17,6 +17,7 @@ import { RequireAuthLayer } from '../src/effect/auth.js'
 import { EffectErrorObserverService, type EffectErrorEvent } from '../src/effect/error-observer.js'
 import { render } from '../src/effect/responses.js'
 import { createTemplate } from '../src/helpers.js'
+import { PAGE_CACHE_HEADER, type PageCacheStore } from '../src/page-cache.js'
 import { serverRenderer } from '../src/react-server.js'
 import { setupWeb } from '../src/setup.js'
 import { readDocument, signedIn, testEnv } from '../src/testing.js'
@@ -208,5 +209,108 @@ describe('the route table', () => {
     expect(json.serverRendering).toBe(true)
     expect(ssrOf).toEqual({ '/pricing': true, '/map': false, '/broken': true, '/dashboard': false, '/reports': true })
     expect(createApp({ ssr: false }).web.toJson().serverRendering).toBeUndefined()
+  })
+})
+
+/** An in-memory stand-in for caches.default. */
+class MemoryCache implements PageCacheStore {
+  readonly entries = new Map<string, Response>()
+  private readonly pending: Promise<void>[] = []
+
+  async match(request: Request): Promise<Response | undefined> {
+    return this.entries.get(request.url)?.clone()
+  }
+
+  put(request: Request, response: Response): Promise<void> {
+    const stored = response.arrayBuffer().then((body) => {
+      this.entries.set(request.url, new Response(body, response))
+    })
+    this.pending.push(stored)
+
+    return stored
+  }
+
+  async settled(): Promise<void> {
+    await Promise.all(this.pending)
+  }
+}
+
+describe('caching server-rendered pages', () => {
+  afterEach(() => {
+    Reflect.deleteProperty(globalThis, 'caches')
+  })
+
+  test('keeps no fallback response in the page cache or in a route cache', async () => {
+    const cache = new MemoryCache()
+    Reflect.set(globalThis, 'caches', { default: cache })
+
+    let fail = true
+    const Flaky = () => {
+      if (fail) throw new Error('transient render failure')
+
+      return createElement('h1', null, 'Recovered on the server')
+    }
+    const app = new Hono()
+    const web = setupWeb(app, {
+      version: '1',
+      render: createTemplate({ title: 'Acme', scripts: ['/main.js'] }),
+      ssr: serverRenderer({ resolve: () => Flaky }),
+    })
+    web.routes
+      .get('/flaky', action(render('Flaky')))
+      .get('/cached-flaky', action(render('Flaky')), { cache: { maxAge: 300, tags: ['flaky'] } })
+
+    const observer = Layer.succeed(EffectErrorObserverService, { observe: () => Effect.void })
+
+    // First request fails SSR: answered as 200 fallback, never cached by page cache or CDN cache.
+    const first = await app.request('/flaky', {}, testEnv(observer))
+    const firstDoc = await readDocument(first)
+    await cache.settled()
+
+    expect(first.status).toBe(200)
+    expect(firstDoc.mode).toBe('fallback')
+    expect(first.headers.get(PAGE_CACHE_HEADER)).toBe('DYNAMIC')
+    expect(cache.entries.size).toBe(0)
+
+    const cachedRouteFirst = await app.request('/cached-flaky', {}, testEnv(observer))
+    const cachedRouteDoc = await readDocument(cachedRouteFirst)
+
+    expect(cachedRouteFirst.status).toBe(200)
+    expect(cachedRouteDoc.mode).toBe('fallback')
+    expect(cachedRouteFirst.headers.get('Cloudflare-CDN-Cache-Control')).toBeNull()
+
+    // Once rendering recovers, the next request draws on the server and caches normally.
+    fail = false
+    const second = await app.request('/flaky', {}, testEnv(observer))
+    const secondDoc = await readDocument(second)
+    await cache.settled()
+
+    expect(secondDoc.mode).toBe('server')
+    expect(secondDoc.text).toContain('Recovered on the server')
+    expect(second.headers.get(PAGE_CACHE_HEADER)).toBe('MISS')
+    expect(cache.entries.size).toBe(1)
+  })
+
+  test('keeps X-Popweb-Render: server on a cache HIT and omits stale Server-Timing', async () => {
+    const cache = new MemoryCache()
+    Reflect.set(globalThis, 'caches', { default: cache })
+
+    const { app } = createApp()
+
+    const miss = await app.request('/pricing')
+    const missDoc = await readDocument(miss)
+    await cache.settled()
+
+    expect(miss.headers.get(PAGE_CACHE_HEADER)).toBe('MISS')
+    expect(missDoc.mode).toBe('server')
+    expect(miss.headers.get('Server-Timing')).toMatch(/^ssr;dur=\d+(\.\d)?$/)
+
+    const hit = await app.request('/pricing')
+    const hitDoc = await readDocument(hit)
+
+    expect(hit.headers.get(PAGE_CACHE_HEADER)).toBe('HIT')
+    expect(hitDoc.mode).toBe('server')
+    expect(hitDoc.text).toContain('The Team plan')
+    expect(hit.headers.get('Server-Timing')).toBeNull()
   })
 })

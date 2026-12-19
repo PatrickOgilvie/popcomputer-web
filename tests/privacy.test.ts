@@ -23,6 +23,8 @@ describe('each reason', () => {
     // A binding or the database: a route's own option keeps data reads for its time.
     ['data', { page: true, route: false }],
     ['signed-in', { page: true, route: true }],
+    // A failed server draw still answers the client document, but no shared cache keeps it.
+    ['ssr-fallback', { page: true, route: true }],
   ]
 
   test.each(kept)('%s keeps the response out of the caches it names', async (reason, expected) => {

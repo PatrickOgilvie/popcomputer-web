@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.1] - 2026-12-19
+
+### Fixed
+
+- Server rendering fallback responses (`X-Popweb-Render: fallback`) are no longer stored in the default page cache or marked shareable by a route's `cache` option (`ssr-fallback` privacy reason), so a transient SSR error never caches an empty client shell.
+- Cached server-rendered pages strip `Server-Timing` on storage so cache hits (`X-Popweb-Cache: HIT`) keep `X-Popweb-Render: server` without reporting stale miss render timings.
+- Tightened `no-browser-globals-in-render`: reports browser globals read inside synchronous render hooks (`useMemo`, lazy `useState`, `useReducer` init), inside JSX expression containers (`<Host container={document} />`), in default parameter initializers or renamed destructuring keys, and under unrelated or inverted `typeof` checks; allows early-return `if (typeof window === 'undefined') return ...` guards.
+
 ## [1.24.0] - 2026-12-19
 
 ### Added
