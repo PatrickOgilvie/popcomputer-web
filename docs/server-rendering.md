@@ -44,6 +44,7 @@ take:
 import type { ReactElement } from 'react'
 import type { PageName } from '@popcomputer/web/effect'
 import type { WebPage } from '@popcomputer/web/react'
+import type { ServerRendererOptions } from '@popcomputer/web/react-server'
 import Login from './pages/Auth/Login'
 import VerifyEmail from './pages/Auth/VerifyEmail'
 import Dashboard from './pages/Dashboard'
@@ -62,13 +63,17 @@ const components: { readonly [Name in PageName]: WebPage<Name> } = {
 const isPage = (name: string): name is PageName => name in components
 
 /** What the server and the browser both draw a page with. */
-export const inertia = {
+export const inertia: Required<ServerRendererOptions> = {
   title: (title: string) => (title ? `${title} · Acme` : 'Acme'),
   resolve: (name: string) => (isPage(name) ? components[name] : ErrorPage),
   // What every page sits in: providers, or a component beside every page.
   wrap: (app: ReactElement) => <div className="app">{app}</div>,
 }
 ```
+
+Its type is written out, not inferred: the pages' types read setupWeb's
+registration, so an inferred `inertia` makes `web`'s type read itself
+(`'web' implicitly has type 'any'`, TS7022).
 
 Give setupWeb the renderer `serverRenderer` makes from it.
 `@popcomputer/web/react-server` loads `react-dom/server`, so only the Worker
