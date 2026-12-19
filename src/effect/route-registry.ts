@@ -94,6 +94,12 @@ export interface RouteMetadata {
    * before it. A page that reads request state is still not kept.
    */
   readonly pageCache?: boolean
+  /**
+   * Whether its pages are drawn on the server when setupWeb has an `ssr`:
+   * its `ssr` option, or else whether guests reach it, so a page only
+   * signed-in visitors reach is drawn in the browser.
+   */
+  readonly ssr?: boolean
   /** The Cache-Tags it purges once its action succeeds: `'records'` for its records' (`purges: true`). */
   readonly purges?: 'records' | readonly string[]
   /** Its `form` option: the page a failed form goes back to without a Referer. */
@@ -116,7 +122,7 @@ export interface RouteMetadata {
 /** A registered route: its row of the route table, every column filled. */
 export type RouteRow = RouteMetadata & Required<Pick<
   RouteMetadata,
-  'routePath' | 'models' | 'answers' | 'cache' | 'pageCache' | 'purges' | 'visitors' | 'guards' | 'middleware'
+  'routePath' | 'models' | 'answers' | 'cache' | 'pageCache' | 'ssr' | 'purges' | 'visitors' | 'guards' | 'middleware'
 >>
 
 /**
@@ -133,6 +139,8 @@ export interface RouteMetadataJson {
   answers: 'page' | 'json'
   cache: RouteCacheOptions | 'private' | 'no-store' | 'default'
   pageCache: boolean
+  /** Whether its pages are drawn on the server when the application has a server renderer (`WebJson.serverRendering`). */
+  ssr: boolean
   purges: 'records' | readonly string[]
   /** The page a failed form goes back to without a Referer: its `form` option, or the page at its own path. */
   form?: string
@@ -230,6 +238,7 @@ export function accessOf(route: RouteRow): RouteAccess {
  */
 export function routeRowOf(metadata: RouteMetadata): RouteRow {
   return Object.freeze({
+    ssr: drawnOnServerByDefault(metadata.answers ?? 'page', metadata.visitors ?? 'anyone'),
     routePath: metadata.path,
     models: [],
     answers: 'page',
@@ -241,6 +250,15 @@ export function routeRowOf(metadata: RouteMetadata): RouteRow {
     middleware: 0,
     ...metadata,
   })
+}
+
+/**
+ * Whether a route without an `ssr` option has its pages drawn on the server:
+ * one answering pages that guests reach, where crawlers and first visits
+ * are. A page only signed-in visitors reach is drawn in the browser.
+ */
+export function drawnOnServerByDefault(answers: 'page' | 'json', visitors: RouteVisitors): boolean {
+  return answers === 'page' && visitors !== 'signed-in'
 }
 
 /**
@@ -542,6 +560,7 @@ export class RouteRegistry {
         answers: route.answers,
         cache: route.cache,
         pageCache: route.pageCache,
+        ssr: route.ssr,
         purges: route.purges,
         ...(form !== undefined && { form }),
         visitors: route.visitors,

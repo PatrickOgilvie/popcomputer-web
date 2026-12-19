@@ -8,9 +8,14 @@ import type {
   WebConfig,
   WebInstance,
   PageObject,
+  RenderMode,
   RenderOptions,
+  ServerRendered,
+  ServerRenderer,
 } from './types.js'
-import { HEADERS } from './types.js'
+import { HEADERS, RENDER_MODE_HEADER } from './types.js'
+import { observeOrLog } from './effect/error-observer.js'
+import { reportThrough } from './effect/report.js'
 import { openWebContext, visitorOf } from './request-context.js'
 import { openFlash } from './flash.js'
 import { applyDefaultCacheControl, observedRequestContext } from './page-cache.js'
@@ -29,6 +34,54 @@ declare module 'hono' {
 
 interface ValidationErrorBag {
   [field: string]: string | Readonly<Record<string, string>>
+}
+
+/** How a page document was drawn, and the server's HTML when it drew it. */
+interface Drawn {
+  readonly mode: RenderMode
+  readonly rendered?: ServerRendered
+  /** How long drawing it on the server took, in milliseconds. */
+  readonly ms?: number
+}
+
+/**
+ * Draw a page document's HTML on the server when setupWeb has an `ssr` and
+ * the page is one to draw there: its route's `ssr`, which says whether guests
+ * reach it, or, where no route matched, as for an unknown path's error page,
+ * whether the visitor is signed out. Drawing it is never what fails a page:
+ * an error the renderer throws is reported, and the browser draws the page,
+ * as it does without `ssr`.
+ */
+// oxlint-disable-next-line effecttsgo/async-function -- The renderer is a promise-returning React render inside the Hono render path; a failure is reported and answered with the client-drawn page.
+async function drawOnServer(
+  c: Context,
+  ssr: ServerRenderer | undefined,
+  page: PageObject,
+  signedIn: boolean
+): Promise<Drawn> {
+  if (ssr === undefined) return { mode: 'client' }
+
+  const drawHere = openWebContext(c).routeSsr ?? !signedIn
+
+  if (!drawHere) return { mode: 'client' }
+
+  const started = performance.now()
+
+  try {
+    const rendered = await ssr(page)
+
+    return { mode: 'server', rendered, ms: performance.now() - started }
+  } catch (error) {
+    await reportThrough(c, observeOrLog({
+      source: 'user',
+      handling: 'handled',
+      kind: 'defect',
+      error,
+      metadata: { operation: 'ssr', component: page.component },
+    }, `Drawing ${page.component} on the server failed; the browser draws it`))
+
+    return { mode: 'fallback' }
+  }
 }
 
 // oxlint-disable-next-line effecttsgo/async-function -- Hono middleware and renderer contracts use native next()/Response promises; typed Effect work stays inside that request boundary.
@@ -251,13 +304,16 @@ export function web(config: WebConfig): MiddlewareHandler {
           })
         }
 
+        const drawn = await drawOnServer(c, config.ssr, page, signedIn)
         // A template that reads a request header, such as Accept-Language,
         // makes the document depend on what no cache key holds.
-        const html = await config.render(page, observedRequestContext(c))
+        const html = await config.render(page, observedRequestContext(c), drawn.rendered)
 
         return c.html(html, status, {
           'Vary': HEADERS.INERTIA,
           [PAGE_MARK]: mark,
+          [RENDER_MODE_HEADER]: drawn.mode,
+          ...(drawn.ms !== undefined && { 'Server-Timing': `ssr;dur=${drawn.ms.toFixed(1)}` }),
         })
       },
     } satisfies WebInstance

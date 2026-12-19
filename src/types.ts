@@ -37,6 +37,25 @@ export interface PageObject<TProps extends object = PageProps> {
   flash?: Readonly<Record<string, unknown>>
 }
 
+/** A page drawn on the server: the HTML inside the root element, and the head tags its `<Head>` gave. */
+export interface ServerRendered {
+  readonly html: string
+  readonly head: ReadonlyArray<string>
+}
+
+/** Draws a page object's HTML on the server, as `serverRenderer(...)` makes one. */
+export type ServerRenderer = (page: PageObject) => Promise<ServerRendered>
+
+/**
+ * How a page answer's document was drawn, as `X-Popweb-Render` says:
+ * `server` with its HTML, `client` as an empty root the browser draws,
+ * `fallback` when drawing it on the server failed and the browser draws it.
+ */
+export type RenderMode = 'server' | 'client' | 'fallback'
+
+/** The response header naming a page document's RenderMode. */
+export const RENDER_MODE_HEADER = 'X-Popweb-Render'
+
 export interface WebConfig {
   /**
    * The asset version: a client holding another version reloads the page in
@@ -49,7 +68,15 @@ export interface WebConfig {
    * failure, an unknown path's included, is the JSON error envelope, and
    * rendering a page is a configuration error.
    */
-  render?: (page: PageObject, ctx?: Context) => string | Promise<string>
+  render?: (page: PageObject, ctx?: Context, rendered?: ServerRendered) => string | Promise<string>
+  /**
+   * Draws a page's HTML on the server for the first load, which the browser
+   * then hydrates: `serverRenderer(...)` from `@popcomputer/web/react-server`.
+   * Pages a guest can reach render with it; a page only signed-in visitors
+   * reach stays drawn in the browser, as each route's `ssr` option can
+   * change. Without it, every page is drawn in the browser.
+   */
+  ssr?: ServerRenderer
   /**
    * How pages keep their props in the browser's history. Pages rendered to a
    * signed-in request are encrypted there unless this says otherwise, and the

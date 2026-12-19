@@ -59,10 +59,14 @@ export {
 export type {
   HistoryConfig,
   PageObject,
+  RenderMode,
+  ServerRendered,
+  ServerRenderer,
   WebConfig,
   WebInstance,
   RenderOptions,
 } from './types.js'
+export { RENDER_MODE_HEADER } from './types.js'
 
 // Helpers
 export {

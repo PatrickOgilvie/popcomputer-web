@@ -579,6 +579,7 @@ function createSetupMiddleware<
   const webConfig: WebConfig = {
     version: config.version,
     render: config.render,
+    ssr: config.ssr,
     history: config.history,
   }
   // Each application checks bindings against its own declaration, so another

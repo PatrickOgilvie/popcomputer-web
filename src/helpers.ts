@@ -2,7 +2,7 @@
 
 import type { Context } from 'hono'
 import { Schema as S } from 'effect'
-import type { PageObject } from './types.js'
+import type { PageObject, ServerRendered } from './types.js'
 import { ConfigurationError } from './effect/errors.js'
 
 export interface AssetManifestEntry {
@@ -75,6 +75,11 @@ export function serializePage(page: PageObject): string {
 
 /**
  * Creates a template renderer function.
+ *
+ * Given a page drawn on the server (setupWeb's `ssr`), the template writes its
+ * HTML inside the root element, marked `data-server-rendered` so the client
+ * hydrates it, and its `<Head>` tags after the template's own head; a title
+ * among them takes the place of the template's.
  * 
  * Can accept either static options or a function that receives context
  * for environment-aware configuration.
@@ -103,8 +108,8 @@ export function serializePage(page: PageObject): string {
  */
 export function createTemplate(
   options: TemplateOptions | ((ctx: Context) => TemplateOptions)
-): (page: PageObject, ctx?: Context) => string {
-  return (page: PageObject, ctx?: Context) => {
+): (page: PageObject, ctx?: Context, rendered?: ServerRendered) => string {
+  return (page: PageObject, ctx?: Context, rendered?: ServerRendered) => {
     // If options is a function but no context provided, throw helpful error
     let resolvedOptions: TemplateOptions
 
@@ -139,6 +144,14 @@ export function createTemplate(
       .join('\n    ')
 
     const pageJson = serializePage(page)
+    const renderedHead = rendered?.head.join('\n    ') ?? ''
+    // The page's own <Head> title is the document's: the template's is its default.
+    const titleTag = rendered !== undefined && rendered.head.some(isTitleTag)
+      ? ''
+      : `<title inertia>${escapeHtml(title)}</title>`
+    const root = rendered === undefined
+      ? `<div id="${escapeHtml(rootId)}"></div>`
+      : `<div id="${escapeHtml(rootId)}" data-server-rendered="true">${rendered.html}</div>`
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -146,17 +159,23 @@ export function createTemplate(
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <script>${ASSET_RELOAD_SCRIPT}</script>
-    <title inertia>${escapeHtml(title)}</title>
+    ${titleTag}
     ${styleTags}
     ${head}
+    ${renderedHead}
   </head>
   <body>
     <script data-page="${escapeHtml(rootId)}" type="application/json">${pageJson}</script>
-    <div id="${escapeHtml(rootId)}"></div>
+    ${root}
     ${scriptTags}
   </body>
 </html>`
   }
+}
+
+/** Whether a head tag Inertia's `<Head>` drew on the server is the page's title. */
+function isTitleTag(tag: string): boolean {
+  return /^\s*<title[\s>]/i.test(tag)
 }
 
 function escapeHtml(str: string): string {

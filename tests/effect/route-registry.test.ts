@@ -167,6 +167,7 @@ describe('RouteRegistry', () => {
           answers: 'page',
           cache: 'default',
           pageCache: false,
+          ssr: true,
           purges: [],
           visitors: 'anyone',
           guards: 0,

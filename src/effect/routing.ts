@@ -78,6 +78,7 @@ import type { PathParamName } from '../paths.js'
 import type { RouteRegistry } from './route-registry.js'
 import {
   accessOf,
+  drawnOnServerByDefault,
   getAppRouteRegistry,
   getAppWorkflowRegistry,
   routeRowOf,
@@ -382,6 +383,7 @@ function routeFactsOf(route: RouteRow, registry: RouteRegistry): RouteFacts {
     }
 
     context.routeBodyLimit = route.input?.options.bodyLimit
+    context.routeSsr = route.ssr
 
     if (context.defenseObserved === true) {
       context.defenseRoute = {
@@ -702,6 +704,20 @@ export interface EffectRouteOptions {
    * `purgeCache(...tags)`.
    */
   purges?: true | readonly CacheTag[]
+  /**
+   * Whether its pages are drawn on the server on a first load, when setupWeb
+   * has an `ssr`. Left out, a page guests reach is drawn on the server and
+   * one only signed-in visitors reach (`RequireAuthLayer`) in the browser.
+   * `false` for a public page built around a library that needs the
+   * browser, such as a map; `true` for a signed-in page whose first paint
+   * matters.
+   *
+   * @example
+   * ```typescript
+   * routes.get(paths.storeMap, showStoreMap, { ssr: false })
+   * ```
+   */
+  ssr?: boolean
   /**
    * Mark this route as sensitive (e.g. admin, billing, credential, or security
    * routes). Emitted in `web.toJson().routes[].sensitive` and included in
@@ -1820,6 +1836,8 @@ export class EffectRouteBuilder<
 
     this.registry.assertNameFree(options?.name)
 
+    const visitors = visitorsOf(this.layers)
+
     // The route's row: every fact its registration states, which its
     // handler is derived from. The registry holds it once Hono has accepted
     // the route, so the table lists no route that does not answer.
@@ -1843,7 +1861,8 @@ export class EffectRouteBuilder<
       pageCache: options?.cache === undefined && bindings.length === 0 && this.middlewares.length === 0 && guards === 0,
       purges: options?.purges === true ? 'records' : options?.purges ?? [],
       form: options?.form,
-      visitors: visitorsOf(this.layers),
+      visitors,
+      ssr: options?.ssr ?? drawnOnServerByDefault(this.answersJson ? 'json' : 'page', visitors),
       guards,
       middleware: this.middlewares.length,
       params: options?.params,

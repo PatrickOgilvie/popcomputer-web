@@ -51,6 +51,7 @@ import { requireDisableReason } from './directives.js'
 import { noFloatingEffect } from './effects.js'
 import { noUndeclaredOutbound, requireBoundModel } from './outbound.js'
 import { explainSecurityLoosening } from './security.js'
+import { noBrowserGlobalsInRender } from './rendering.js'
 import { noDroppedRouteBuilder } from './routes.js'
 import { noStubWorkflowHandler, noUnregisteredWorkflowStart } from './workflows.js'
 
@@ -84,6 +85,7 @@ export const rules: Readonly<Record<string, LintRule>> = {
   'no-module-level-mutable-state': noModuleLevelMutableState,
   'no-testing-in-production': noTestingInProduction,
   'no-server-imports-in-pages': noServerImportsInPages,
+  'no-browser-globals-in-render': noBrowserGlobalsInRender,
   'require-disable-reason': requireDisableReason,
   'explain-security-loosening': explainSecurityLoosening,
   'no-stub-workflow-handler': noStubWorkflowHandler,

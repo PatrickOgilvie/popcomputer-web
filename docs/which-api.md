@@ -99,6 +99,8 @@ and the lint rules name it where an action reaches for something else.
 | Run a durable multi-step workflow | `workflowSpec(name, { initial, states })`, `implementWorkflow(spec, handlers)`, `routes.workflow(flow)`, `routes.workflowHandler()`, `spec.start(...)` | [Workflows](workflows.md) |
 | Send an email from Better Auth's callbacks | `emails.sender(c.env).confirmAddress(to, input)` | [Sending](mail.md#sending) |
 | Cache computed data | `cache(key, effect, Schema, { ttl, tags })`, with `kvCache` in `web.services` | [The data cache](data-cache.md) |
+| Send a page's HTML on its first load, for crawlers and first paint | setupWeb's `ssr: serverRenderer(...)`, a route's `ssr` | [Server rendering](server-rendering.md) |
+| Read a first load's HTML in a test | `readDocument(response)` | [Server rendering](server-rendering.md#testing) |
 | Cache a public page for a time | the route's `cache` option | [Workers Cache](page-cache.md#time-based-caching-with-workers-cache) |
 | Refresh cached pages and data after a write | `purges: true`, `purgeCache(recordCacheTag(table, id))` | [Workers Cache](page-cache.md#time-based-caching-with-workers-cache) |
 | Tag a cached page with records it read | `tagCache(recordCacheTag(table, id))` | [Workers Cache](page-cache.md#time-based-caching-with-workers-cache) |

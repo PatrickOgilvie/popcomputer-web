@@ -20,23 +20,32 @@ import type { Plugin } from 'vite'
  * (`react`), or in Node and Bun alone (`lint`, `fence`, `testing`, `fuzz`,
  * `vite`), and fail to bundle for a Worker.
  */
-const WORKER_ENTRIES = ['', '/effect', '/schema', '/auth', '/paths', '/endpoint', '/drizzle', '/cache', '/env']
+const WORKER_ENTRIES = ['', '/effect', '/schema', '/auth', '/react-server', '/paths', '/endpoint', '/drizzle', '/cache', '/env']
   .map((entry) => `@popcomputer/web${entry}`)
 
 /**
- * The entries a Worker imports that Vite can bundle where this package is
- * installed: `@popcomputer/web/drizzle` imports drizzle-orm, an optional peer
- * the others load only when a route binding runs, so it is left out where
- * drizzle-orm does not resolve from here, as Vite would resolve it.
+ * Each entry that imports optional peers, and the peers it imports: where one
+ * does not resolve from here, as Vite would resolve it, the entry cannot
+ * bundle. The others load drizzle-orm only when a route binding runs.
  */
-function bundledWorkerEntries(): ReadonlyArray<string> {
-  try {
-    import.meta.resolve('drizzle-orm')
+const PEERS_OF: Readonly<Record<string, ReadonlyArray<string>>> = {
+  '@popcomputer/web/drizzle': ['drizzle-orm'],
+  '@popcomputer/web/react-server': ['@inertiajs/react', 'react', 'react-dom/server'],
+}
 
-    return WORKER_ENTRIES
+const resolves = (specifier: string): boolean => {
+  try {
+    import.meta.resolve(specifier)
+
+    return true
   } catch {
-    return WORKER_ENTRIES.filter((entry) => entry !== '@popcomputer/web/drizzle')
+    return false
   }
+}
+
+/** The entries a Worker imports that Vite can bundle where this package is installed. */
+function bundledWorkerEntries(): ReadonlyArray<string> {
+  return WORKER_ENTRIES.filter((entry) => (PEERS_OF[entry] ?? []).every(resolves))
 }
 
 /**

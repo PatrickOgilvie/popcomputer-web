@@ -20,6 +20,7 @@ import { whenTestCaseEnds, whenTestEnds } from './test-case.js'
 import { held, receive, sent, type CookieJar } from './cookie-jar.js'
 import { hostTag, POOL_DIRECTORY, removePoolDirectory, sweepAbandonedPools } from './test-pools.js'
 import type { PageName } from './effect/pages.js'
+import { RENDER_MODE_HEADER, type RenderMode } from './types.js'
 import type { ErrorPageProps, FlashData, PagePropsFor } from './react.js'
 import { ErrorResponse, errorResponseWith, type ErrorResponseBody } from './effect/error-response.js'
 import type { AiBinding } from './effect/ai.js'
@@ -1480,6 +1481,64 @@ export async function readPage<Component extends PageName>(
   // SAFETY: the page is the registered component, whose props render encoded
   // through its schema, which PagePropsFor mirrors.
   return page as TestPage<Component>
+}
+
+/** A first load's HTML document, as `readDocument` reads it. */
+export interface TestDocument {
+  /** How it was drawn: `server`, `client` (the browser draws it) or `fallback` (drawing it on the server failed). */
+  readonly mode: RenderMode
+  /** The page object it carries, which the browser reads. */
+  readonly component: string
+  /** What the server drew inside the root element; empty when the browser draws it. */
+  readonly html: string
+  /** The document's text, without tags: what a crawler that runs no JavaScript reads. */
+  readonly text: string
+  /** The whole document. */
+  readonly document: string
+}
+
+/**
+ * Read a first load's HTML document: a request without the X-Inertia
+ * header, as a crawler or a new tab sends. With setupWeb's `ssr`, a page
+ * guests reach is drawn on the server, so `html` and `text` hold the page;
+ * a page only signed-in visitors reach is drawn in the browser (`client`).
+ * Without `ssr`, every document reads `client`.
+ *
+ * @example
+ * ```ts
+ * const page = await readDocument(await app.request('/pricing', {}, env))
+ * expect(page.mode).toBe('server')
+ * expect(page.text).toContain('Pricing')
+ * ```
+ */
+export async function readDocument(response: Response): Promise<TestDocument> {
+  const document = await response.text()
+  const pageJson = /<script data-page="[^"]*" type="application\/json">([\s\S]*?)<\/script>/.exec(document)?.[1]
+
+  if (pageJson === undefined) {
+    const location = response.headers.get('Location')
+
+    throw new Error(
+      `Expected a page's HTML document, but the response is ${response.status}` +
+        (location ? ` to ${location}` : ` ${response.headers.get('Content-Type') ?? ''}`) +
+        '. Request the document without the X-Inertia header.'
+    )
+  }
+
+  const page: unknown = JSON.parse(pageJson)
+  const component: unknown = page instanceof Object ? Reflect.get(page, 'component') : undefined
+  const header = response.headers.get(RENDER_MODE_HEADER)
+  const mode: RenderMode = header === 'server' || header === 'fallback' ? header : 'client'
+  const html = /<div id="[^"]*" data-server-rendered="true">([\s\S]*)<\/div>\s*(?:<script|<\/body>)/.exec(document)?.[1] ?? ''
+  const body = document.slice(document.indexOf('</script>', document.indexOf('data-page=')) + '</script>'.length)
+  const text = body
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  return { mode, component: String(component), html, text, document }
 }
 
 /** The real time `settle` waits with no sleep starting or ending before it moves the clock. */

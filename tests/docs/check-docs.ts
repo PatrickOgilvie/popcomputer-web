@@ -67,6 +67,7 @@ const ENTRYPOINTS: Readonly<Record<string, string>> = {
   '@popcomputer/web/cache': 'cache',
   '@popcomputer/web/testing': 'testing',
   '@popcomputer/web/react': 'react',
+  '@popcomputer/web/react-server': 'react-server',
   '@popcomputer/web/paths': 'paths',
   '@popcomputer/web/endpoint': 'endpoint',
   '@popcomputer/web/env': 'env',

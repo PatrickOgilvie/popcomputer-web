@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.0] - 2026-12-19
+
+### Added
+
+- Server rendering. `setupWeb`'s `ssr`, made by `serverRenderer({ resolve, title, wrap })` from the new `@popcomputer/web/react-server` entrypoint, draws a page's HTML on its first load through Inertia 3's own server rendering, and the browser hydrates it. A page guests reach is drawn on the server; one only signed-in visitors reach (`RequireAuthLayer`) is drawn in the browser; a route's new `ssr` option changes either. `createTemplate` writes the HTML inside the root element, marked `data-server-rendered`, with the page's `<Head>` tags, and still writes the page object with `serializePage`. A page that throws while the server draws it is reported to the error observer (operation `ssr`) and answered for the browser to draw, never as a failed request; `brokenPromises` names it. Every page document carries `X-Popweb-Render` (`server`, `client` or `fallback`, `RENDER_MODE_HEADER`), and one the server drew `Server-Timing: ssr;dur=…`. Without `ssr`, nothing changes. See [Server rendering](docs/server-rendering.md).
+- `web.toJson()`: each route's `ssr`, and `serverRendering: true` when the application has an `ssr`.
+- `readDocument(response)` in `@popcomputer/web/testing`: a first load's render mode, component, server HTML and the text a crawler reads.
+- The lint rule `no-browser-globals-in-render`: a page or component that reads `window`, `document`, `localStorage`, `sessionStorage`, `navigator` or `matchMedia` at its module's top level or in a component's or hook's body, which fails on the server.
+- `@inertiajs/react`, `react` and `react-dom` are optional peer dependencies, needed only by `@popcomputer/web/react-server`.
+
 ## [1.23.0] - 2026-12-15
 
 ### Added

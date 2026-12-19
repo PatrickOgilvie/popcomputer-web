@@ -1043,7 +1043,9 @@ function namedHosts(sent: FuzzRequest, siteHost: string): Set<string> {
  *   `?redirect=//evil.test`, by its Location or its X-Inertia-Location;
  * - no request makes a defect, in its action, a layer, shared props or its
  *   background work, and no background work fails: `sendFuzzRequest`
- *   records what the error observer sees, which no answer may show.
+ *   records what the error observer sees, which no answer may show;
+ * - no page setupWeb's `ssr` draws on the server fails to draw there, which
+ *   the visitor never sees, since the browser then draws it.
  */
 export function brokenPromises(sent: FuzzRequest, answer: FuzzAnswer, options: PromisesOptions = {}): string[] {
   const broken: string[] = []
@@ -1100,7 +1102,10 @@ export function brokenPromises(sent: FuzzRequest, answer: FuzzAnswer, options: P
   for (const event of answer.observed) {
     const operation = event.metadata?.operation
 
-    if (event.kind === 'defect') broken.push(`made a defect${Predicate.isString(operation) ? ` in ${operation}` : ''}: ${described(event.error)}`)
+    if (event.kind === 'defect' && operation === 'ssr') {
+      // The page still answered, drawn in the browser, so only the observer shows it.
+      broken.push(`could not draw ${String(event.metadata?.component ?? 'the page')} on the server: ${described(event.error)}`)
+    } else if (event.kind === 'defect') broken.push(`made a defect${Predicate.isString(operation) ? ` in ${operation}` : ''}: ${described(event.error)}`)
     // Background work names its operation; an action's failure the error page answered names none.
     else if (event.handling === 'unhandled' && Predicate.isString(operation)) broken.push(`its background work ${operation} failed: ${described(event.error)}`)
   }

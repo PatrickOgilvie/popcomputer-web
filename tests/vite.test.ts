@@ -71,7 +71,7 @@ afterEach(() => server?.close())
 
 /** The package's entries, as an application's node_modules holds them, each made from this repository's source. */
 const entries = {
-  '.': 'index', './effect': 'effect/index', './schema': 'schema', './auth': 'auth', './paths': 'paths',
+  '.': 'index', './effect': 'effect/index', './schema': 'schema', './auth': 'auth', './react-server': 'react-server', './paths': 'paths',
   './endpoint': 'endpoint', './drizzle': 'drizzle', './cache': 'cache', './env': 'env',
 } satisfies Readonly<Record<string, string>>
 

@@ -249,6 +249,11 @@ export interface WebJson {
   readonly workflows?: ReadonlyArray<WebWorkflowJson>
   /** True when non-Better-Auth catch-all or wildcard routes are registered. */
   readonly hasWildcardRoutes?: boolean
+  /**
+   * True when setupWeb has an `ssr`: a route whose `ssr` is true then has its
+   * first loads drawn on the server. Left out, every page is drawn in the browser.
+   */
+  readonly serverRendering?: true
   /** Every registered route, in the order registered. */
   readonly routes: ReadonlyArray<WebRouteJson>
 }
@@ -314,6 +319,8 @@ interface Declared {
   readonly outbound?: {
     readonly hosts?: ReadonlyArray<string>
   }
+  /** setupWeb's `ssr`: whether pages are drawn on the server, not how. */
+  readonly ssr?: unknown
 }
 
 /** A schema's values as they leave the server. */
@@ -950,7 +957,7 @@ function workflowsOf(registry: RouteRegistry): ReadonlyArray<WebWorkflowJson> {
 /** The application as JSON: its declarations, and its route table as it stands. */
 export function webJsonOf(declared: Declared, registry: RouteRegistry): WebJson {
   const rows = registry.all()
-  const { env, paths, pages, shared, flash, mail, ai, events, schema, bindings, auth, queues: declaredQueues, outbound } = declared
+  const { env, paths, pages, shared, flash, mail, ai, events, schema, bindings, auth, queues: declaredQueues, outbound, ssr } = declared
   const outboundHosts = outbound?.hosts !== undefined ? validateEnvHosts(outbound.hosts) : undefined
   const tables = tablesOf(schema, bindings, auth)
   const queues = queuesOf(registry, declaredQueues)
@@ -1038,6 +1045,7 @@ export function webJsonOf(declared: Declared, registry: RouteRegistry): WebJson 
     ...(manifestEvents !== undefined && manifestEvents.length > 0 && { events: manifestEvents }),
     ...(workflows.length > 0 && { workflows }),
     ...(hasWildcardRoutes && { hasWildcardRoutes: true }),
+    ...(ssr !== undefined && { serverRendering: true as const }),
     // toJson's rows are the registry's, in its order.
     routes: registry.toJson().flatMap((json, index) => {
       const row = rows[index]

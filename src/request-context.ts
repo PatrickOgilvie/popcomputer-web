@@ -163,6 +163,12 @@ export interface WebRequestContext<E extends Env = Env> {
    * action's `form(Schema, { bodyLimit })`, before setupWeb's `bodyLimit`.
    */
   routeBodyLimit?: number
+  /**
+   * The route's registration: whether its pages are drawn on the server when
+   * setupWeb has an `ssr`, its `ssr` option or else whether guests reach it.
+   * Undefined where no route matched, as for an unknown path's error page.
+   */
+  routeSsr?: boolean
   /** response-output.ts — whether the response has been finished with what the request queued. */
   output?: { finished: boolean }
   /** Application cookies an action set, which finishing the response writes. */

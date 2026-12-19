@@ -51,7 +51,12 @@ another setup, such as the one `bun init` writes for `Bun.serve` and
    `errors` follow. Type a form's fields as `FormInput<typeof Schema>`, from
    the schema its action validates. Declare props shared with every
    page in `shared`, computed when a page renders by
-   `routes.provide(shareProps(effect))`, and flash values in `flash`.
+   `routes.provide(shareProps(effect))`, and flash values in `flash`. Give
+   setupWeb `ssr: serverRenderer(options)` from
+   `@popcomputer/web/react-server`, with the options the browser's
+   `createInertiaApp` takes from one shared module, so pages guests reach
+   arrive as HTML crawlers read; read browser globals only in effects and
+   handlers (`docs/server-rendering.md`).
 4. **End every branch with a response helper:** `return yield* render(...)`,
    `redirect(...)`, `back(...)`, `json(Schema, value)`, `jsonOrRender(...)`,
    `file(...)`, `notFound(...)`, `forbidden(...)`, `invalid(...)` or
