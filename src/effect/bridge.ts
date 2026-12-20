@@ -45,6 +45,7 @@ import { readTestLayer } from './test-env.js'
 import type { RouteBindingsConfig } from './binding.js'
 import type { DeclaredFields, PageSchemas } from './pages.js'
 import { observeOrLog } from './error-observer.js'
+import { createObserverLogger, readRequestId, withObserverLogger } from './observer-logger.js'
 import { reportRelease, reportThrough, type ReportingRuntime } from './report.js'
 import { BodyTooLarge, DEFAULT_BODY_LIMIT, isStreamedAsRead, readBody, streamsAsRead } from './body-limit.js'
 import { setupOf, WebSetupService } from '../web-setup.js'
@@ -951,7 +952,19 @@ export function createEffectBridge<E extends Env, CustomServices = never>(
     // releases.
     let runtime: ManagedRuntime.ManagedRuntime<never, Config.ConfigError> | undefined
     let released = false
-    const requestRuntime = () => released ? undefined : runtime ??= ManagedRuntime.make(layer)
+    const requestRuntime = () => {
+      if (released) return undefined
+
+      return runtime ??= ManagedRuntime.make(
+        withObserverLogger(
+          layer,
+          createObserverLogger(c.env, {
+            requestId: readRequestId(c.req.raw),
+            webCtx: requestCtx,
+          })
+        )
+      )
+    }
 
     requestCtx.requestRuntime = requestRuntime
     Object.defineProperty(requestCtx, 'runtime', {

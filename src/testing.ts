@@ -28,6 +28,7 @@ import { MAIL_KIND_HEADER } from './effect/mail.js'
 import type {
   PopcomputerErrorObservedEvent,
   PopcomputerForeignRecordEvent,
+  PopcomputerLogObservedEvent,
   PopcomputerObserverBinding,
   PopcomputerProductEventObserved,
   PopcomputerRequestObservedEvent,
@@ -2034,7 +2035,8 @@ export interface ObservedAiCall {
 
 /**
  * A `POPCOMPUTER_OBSERVER` binding for tests: keeps committed forms, sent
- * emails, and completed AI tasks in memory so tests can verify event payloads,
+ * emails, completed AI tasks, requests, foreign records, errors, tracked
+ * events, and structured logs in memory so tests can verify event payloads,
  * sensitive-field redaction, and non-blocking error behavior.
  *
  * @example
@@ -2050,6 +2052,7 @@ export class TestObserver implements PopcomputerObserverBinding {
   #foreignRecords: PopcomputerForeignRecordEvent[] = []
   #errors: PopcomputerErrorObservedEvent[] = []
   #events: PopcomputerProductEventObserved[] = []
+  #logs: PopcomputerLogObservedEvent[] = []
   #failure: unknown = undefined
 
   async formCommitted(event: ObservedForm): Promise<void> {
@@ -2094,6 +2097,12 @@ export class TestObserver implements PopcomputerObserverBinding {
     this.#events.push(JSON.parse(JSON.stringify(event)) as PopcomputerProductEventObserved)
   }
 
+  async logObserved(event: PopcomputerLogObservedEvent): Promise<void> {
+    if (this.#failure !== undefined) throw this.#failure
+
+    this.#logs.push(JSON.parse(JSON.stringify(event)) as PopcomputerLogObservedEvent)
+  }
+
   /** Committed form observations, oldest first. */
   forms(): ReadonlyArray<ObservedForm> {
     return [...this.#forms]
@@ -2129,6 +2138,11 @@ export class TestObserver implements PopcomputerObserverBinding {
     return [...this.#events]
   }
 
+  /** Structured log observations, oldest first. */
+  logs(): ReadonlyArray<PopcomputerLogObservedEvent> {
+    return [...this.#logs]
+  }
+
   /** Clear recorded observations and reset any injected failure. */
   clear(): void {
     this.#forms = []
@@ -2138,6 +2152,7 @@ export class TestObserver implements PopcomputerObserverBinding {
     this.#foreignRecords = []
     this.#errors = []
     this.#events = []
+    this.#logs = []
     this.#failure = undefined
   }
 

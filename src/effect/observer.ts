@@ -98,6 +98,24 @@ export interface PopcomputerProductEventObserved {
   readonly occurredAt: string
 }
 
+/** Normalized severity level emitted to `POPCOMPUTER_OBSERVER.logObserved`. */
+export type PopcomputerLogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'fatal'
+
+/** Structured log observation emitted from Effect's `Logger` when `logObserved` is bound. */
+export interface PopcomputerLogObservedEvent {
+  readonly level: PopcomputerLogLevel
+  readonly severityNumber: number
+  readonly message: string
+  readonly attributes?: Readonly<Record<string, string | number | boolean | null>>
+  readonly spans?: ReadonlyArray<{ readonly name: string; readonly durationMs: number }>
+  readonly routeId?: string
+  readonly routePath?: string
+  readonly method?: string
+  readonly requestId?: string
+  readonly userId?: string
+  readonly occurredAt: string
+}
+
 /**
  * Optional host runtime observer binding (`POPCOMPUTER_OBSERVER`).
  * Popcomputer injects this inside Dynamic Workers; outside Popcomputer it is
@@ -149,6 +167,7 @@ export interface PopcomputerObserverBinding {
   observeForeignRecord?(event: PopcomputerForeignRecordEvent): Promise<void>
   errorObserved?(event: PopcomputerErrorObservedEvent): Promise<void>
   eventTracked?(event: PopcomputerProductEventObserved): Promise<void>
+  logObserved?(event: PopcomputerLogObservedEvent): Promise<void>
 }
 
 /**
@@ -200,6 +219,9 @@ export const observesRequests = (bindings: unknown): boolean => readObserverMeth
 
 /** Whether `bindings` carry an observer with `observeForeignRecord`. */
 export const observesForeignRecords = (bindings: unknown): boolean => readObserverMethod(bindings, 'observeForeignRecord') !== undefined
+
+/** Whether `bindings` carry an observer with `logObserved`. */
+export const observesLogs = (bindings: unknown): boolean => readObserverMethod(bindings, 'logObserved') !== undefined
 
 const DEFENSE_NOTES_MOST = 16
 const INPUT_GUESSED_SIGNAL = 'input.guessed'
@@ -486,7 +508,12 @@ function readObserverCandidate(bindings: unknown): unknown {
   return Object.getOwnPropertyDescriptor(bindings, POPCOMPUTER_OBSERVER_BINDING)?.value
 }
 
-function readObserverMethod<Name extends keyof PopcomputerObserverBinding>(
+/**
+ * Read a bound method on `POPCOMPUTER_OBSERVER` from raw bindings, or `undefined` when absent.
+ *
+ * @internal
+ */
+export function readObserverMethod<Name extends keyof PopcomputerObserverBinding>(
   bindings: unknown,
   method: Name
 ): { readonly observer: PopcomputerObserverBinding; readonly fn: NonNullable<PopcomputerObserverBinding[Name]> } | undefined {

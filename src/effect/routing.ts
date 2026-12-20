@@ -115,6 +115,12 @@ import {
   observesForms,
   observesRequests,
 } from './observer.js'
+import {
+  createObserverLogger,
+  observerLoggerLayer,
+  readRequestId,
+  withObserverLogger,
+} from './observer-logger.js'
 
 /**
  * Type for Effect-based route handlers.
@@ -954,12 +960,16 @@ export class EffectRouteBuilder<
     effect: Effect.Effect<A, Err, R>,
     layers: ReadonlyArray<Layer.Layer<never, AppError, never>>
   ): Promise<A> {
+    const observerLogger = createObserverLogger(c.env, { isRequest: false })
     const requestLayer = openWebContext(c).requestLayer ?? Layer.empty
-    let fullLayer: Layer.Layer<never, AppError, never> = Layer.mergeAll(
-      requestLayer,
-      Layer.succeed(PendingPurges, makePendingPurges()),
-      Layer.succeed(PendingCacheTags, makePendingCacheTags()),
-      workBeganLayer(openWebContext(c).testServices)
+    let fullLayer: Layer.Layer<never, AppError, never> = withObserverLogger(
+      Layer.mergeAll(
+        requestLayer,
+        Layer.succeed(PendingPurges, makePendingPurges()),
+        Layer.succeed(PendingCacheTags, makePendingCacheTags()),
+        workBeganLayer(openWebContext(c).testServices)
+      ),
+      observerLogger
     )
 
     for (const layer of layers) {
@@ -971,6 +981,10 @@ export class EffectRouteBuilder<
 
     if (testServices !== undefined) {
       fullLayer = Layer.provideMerge(Layer.succeedContext(testServices), fullLayer)
+    }
+
+    if (observerLogger !== undefined && (layers.length > 0 || testServices !== undefined)) {
+      fullLayer = withObserverLogger(fullLayer, observerLogger)
     }
 
     // What the job names with purgeCache is purged once it succeeds, or once
@@ -1107,7 +1121,8 @@ export class EffectRouteBuilder<
       ): Promise<void> => {
         const baseLayer = Layer.succeed(BindingsService, (env ?? {}) as BindingsType)
         const testLayer = testServices !== undefined ? Layer.succeedContext(testServices) : readTestLayer(env)
-        const layer = testLayer === undefined ? baseLayer : Layer.provideMerge(testLayer, baseLayer)
+        const withTest = testLayer === undefined ? baseLayer : Layer.provideMerge(testLayer, baseLayer)
+        const layer = withObserverLogger(withTest, createObserverLogger(env, { isRequest: false }))
 
         await Effect.runPromise(
           observeOrLog(
@@ -1285,7 +1300,14 @@ export class EffectRouteBuilder<
           continue
         }
 
-        if (!logged) await Effect.runPromise(Effect.logError(retrying, ran.failure))
+        if (!logged) {
+          const logLayer = observerLoggerLayer(env, { isRequest: false })
+          const logEffect = logLayer === Layer.empty
+            ? Effect.logError(retrying, ran.failure)
+            : Effect.logError(retrying, ran.failure).pipe(Effect.provide(logLayer))
+
+          await Effect.runPromise(logEffect)
+        }
 
         message.retry()
       }
@@ -1701,15 +1723,31 @@ export class EffectRouteBuilder<
           : undefined,
       }))
 
+      const observerLogger = createObserverLogger(
+        c.env,
+        route.routePath === RUN_PATH
+          ? { isRequest: false }
+          : {
+              routeId,
+              routePath: route.routePath,
+              method: c.req.method,
+              requestId: readRequestId(c.req.raw),
+              webCtx,
+            }
+      )
+
       let fullLayer: Layer.Layer<never, AppError, never> = Layer.provideMerge(
         boundModelsLayer,
-        Layer.mergeAll(
-          contextLayer,
-          Layer.succeed(PendingPurges, makePendingPurges()),
-          Layer.succeed(PendingCacheTags, makePendingCacheTags()),
-          Layer.succeed(SharedComputations, []),
-          // Before the records load, on the clock the action reads.
-          workBeganLayer(webCtx.testServices)
+        withObserverLogger(
+          Layer.mergeAll(
+            contextLayer,
+            Layer.succeed(PendingPurges, makePendingPurges()),
+            Layer.succeed(PendingCacheTags, makePendingCacheTags()),
+            Layer.succeed(SharedComputations, []),
+            // Before the records load, on the clock the action reads.
+            workBeganLayer(webCtx.testServices)
+          ),
+          observerLogger
         )
       )
 
@@ -1739,6 +1777,10 @@ export class EffectRouteBuilder<
           Layer.merge(Layer.succeedContext(testServices), Layer.succeed(GivenByTest, testServices)),
           fullLayer
         )
+      }
+
+      if (observerLogger !== undefined && (layers.length > 0 || testServices !== undefined)) {
+        fullLayer = withObserverLogger(fullLayer, observerLogger)
       }
 
       // Whether the action left with redirectNow rather than answering.

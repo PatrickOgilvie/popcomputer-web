@@ -112,6 +112,8 @@ export type {
   PopcomputerForeignRecordEvent,
   PopcomputerErrorObservedEvent,
   PopcomputerProductEventObserved,
+  PopcomputerLogLevel,
+  PopcomputerLogObservedEvent,
   RefusalKind,
 } from './effect/observer.js'
 export type {

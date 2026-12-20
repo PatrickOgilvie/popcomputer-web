@@ -248,21 +248,39 @@ export function baseCorrectnessLint(overrides: Readonly<Record<string, RuleEntry
   }
 }
 
+const DEFAULT_RELAXED_TEST_FILES = [
+  '**/*.test.ts',
+  '**/*.test.tsx',
+  '**/*.spec.ts',
+  '**/*.spec.tsx',
+  '**/*.tear.ts',
+  '**/*.tear.tsx',
+  '**/test/**',
+  '**/tests/**',
+  '**/__tests__/**',
+  '**/*test-support*',
+] as const
+
+export interface AntiSlopLintOptions extends PresetOptions {
+  /** Globs for test files where mock-cast rules (`no-chained-type-assertions`, `require-safety-comment-for-type-assertion`, `no-unknown-parameters`, `no-unknown-returns`) are relaxed. */
+  readonly testFiles?: ReadonlyArray<string>
+}
+
 /**
- * The 15 `anti-slop` TypeScript rules (with `SAFETY:`, `BOUNDARY:`, `TEST-SEAM:` support).
+ * The `anti-slop` TypeScript rules (with `SAFETY:`, `BOUNDARY:`, `TEST-SEAM:` support).
  * Pass `{ ratchet: 'scripts/lint-ratchet.json' }` to ratchet existing debt to zero without regressions.
  */
-export function antiSlopLint(options: PresetOptions = {}): LintConfigFragment {
+export function antiSlopLint(options: AntiSlopLintOptions = {}): LintConfigFragment {
   const defaults: Record<string, RuleEntry> = {
     'no-chained-type-assertions': 'error',
-    'no-conditional-empty-object-spread': 'error',
+    'no-conditional-empty-object-spread': 'off',
     'no-known-value-widening': 'error',
     'no-module-mocking': ['error', { allowWithTestSeamComment: true }],
     'no-object-parameters': 'error',
     'no-reflect-apply': 'error',
     'no-reflect-get': 'error',
     'no-runtime-typeof': ['error', { allowInTypeGuards: true, allowInBoundaryFunctions: true, checkUnknownOnly: true }],
-    'no-shape-in-symbol-names': 'error',
+    'no-shape-in-symbol-names': 'off',
     'no-unknown-parameters': ['error', { allowInBoundaryFunctions: true, allowWithBoundaryComment: true }],
     'no-unknown-returns': ['error', { allowWithBoundaryComment: true }],
     'no-unknown-type-aliases': 'error',
@@ -277,9 +295,21 @@ export function antiSlopLint(options: PresetOptions = {}): LintConfigFragment {
     configured[`${ANTI_SLOP_PLUGIN_NAME}/${name}`] = attachRatchet(base, options.ratchet)
   }
 
+  const testFiles = [...(options.testFiles ?? DEFAULT_RELAXED_TEST_FILES)]
   return {
     jsPlugins: [{ name: ANTI_SLOP_PLUGIN_NAME, specifier: '@popcomputer/web/lint/anti-slop' }],
     rules: configured,
+    overrides: [
+      {
+        files: testFiles,
+        rules: {
+          [`${ANTI_SLOP_PLUGIN_NAME}/no-chained-type-assertions`]: 'off',
+          [`${ANTI_SLOP_PLUGIN_NAME}/require-safety-comment-for-type-assertion`]: 'off',
+          [`${ANTI_SLOP_PLUGIN_NAME}/no-unknown-parameters`]: 'off',
+          [`${ANTI_SLOP_PLUGIN_NAME}/no-unknown-returns`]: 'off',
+        },
+      },
+    ],
   }
 }
 
@@ -335,6 +365,8 @@ export interface EffectStrictLintOptions extends PresetOptions {
   readonly mountEffectFiles?: ReadonlyArray<string>
   /** Globs for scripts/tooling where `no-try-catch` and `no-manual-undefined-map` are relaxed. */
   readonly scriptFiles?: ReadonlyArray<string>
+  /** Globs for test files where Effect-runtime strictness rules (`no-try-catch`, `no-date-parse`, `no-effect-die`, `no-effect-or-die`, `no-yield-in-loop`, `no-throw-in-effect`) are relaxed. */
+  readonly testFiles?: ReadonlyArray<string>
 }
 
 /**
@@ -363,6 +395,7 @@ export function effectStrictLint(options: EffectStrictLintOptions = {}): LintCon
   }
 
   const scriptFiles = [...(options.scriptFiles ?? ['scripts/**', '**/scripts/**', '**/*.config.ts', '**/*.config.mts'])]
+  const testFiles = [...(options.testFiles ?? DEFAULT_RELAXED_TEST_FILES)]
   return {
     jsPlugins: [{ name: EFFECT_STRICT_PLUGIN_NAME, specifier: '@popcomputer/web/lint/effect-strict' }],
     rules: configured,
@@ -372,6 +405,18 @@ export function effectStrictLint(options: EffectStrictLintOptions = {}): LintCon
         rules: {
           [`${EFFECT_STRICT_PLUGIN_NAME}/no-try-catch`]: 'off',
           [`${EFFECT_STRICT_PLUGIN_NAME}/no-manual-undefined-map`]: 'off',
+        },
+      },
+      {
+        files: testFiles,
+        rules: {
+          [`${EFFECT_STRICT_PLUGIN_NAME}/no-try-catch`]: 'off',
+          [`${EFFECT_STRICT_PLUGIN_NAME}/no-date-parse`]: 'off',
+          [`${EFFECT_STRICT_PLUGIN_NAME}/no-effect-die`]: 'off',
+          [`${EFFECT_STRICT_PLUGIN_NAME}/no-effect-or-die`]: 'off',
+          [`${EFFECT_STRICT_PLUGIN_NAME}/no-yield-in-loop`]: 'off',
+          [`${EFFECT_STRICT_PLUGIN_NAME}/no-throw-in-effect`]: 'off',
+          'typescript/no-non-null-assertion': 'off',
         },
       },
     ],

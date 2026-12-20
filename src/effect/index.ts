@@ -82,6 +82,13 @@ export {
   type EffectErrorEvent,
 } from './error-observer.js'
 
+// Host Observer types
+export type {
+  PopcomputerObserverBinding,
+  PopcomputerLogLevel,
+  PopcomputerLogObservedEvent,
+} from './observer.js'
+
 // Validation
 export {
   createBodyParseValidationError,

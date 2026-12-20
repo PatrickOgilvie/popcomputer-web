@@ -200,6 +200,23 @@ describe('folded lint presets & ratchet', () => {
       'test-slop',
       'ui-craft',
     ])
+    // Low-ROI anti-slop rules default off; high-signal rules stay strict
+    expect(cfg.rules?.['anti-slop/no-shape-in-symbol-names']).toBe('off')
+    expect(cfg.rules?.['anti-slop/no-conditional-empty-object-spread']).toBe('off')
+    expect(cfg.rules?.['anti-slop/no-unsafe-dictionary-type']).toBe('error')
+    expect(cfg.rules?.['anti-slop/no-widen-then-assert']).toBe('error')
+    // Both effectStrictLint and antiSlopLint relax noisy rules in test files while keeping test-slop strict
+    const testEffectOverride = cfg.overrides?.find(
+      (o) => o.rules?.['effect-strict/no-try-catch'] === 'off' && o.rules?.['effect-strict/no-date-parse'] === 'off',
+    )
+    expect(testEffectOverride?.files).toContain('**/*.test.ts')
+    expect(testEffectOverride?.files).toContain('**/test/**')
+    const testAntiSlopOverride = cfg.overrides?.find(
+      (o) =>
+        o.rules?.['anti-slop/no-chained-type-assertions'] === 'off' &&
+        o.rules?.['anti-slop/require-safety-comment-for-type-assertion'] === 'off',
+    )
+    expect(testAntiSlopOverride?.files).toContain('**/*.test.ts')
   })
 })
 
