@@ -1,6 +1,6 @@
 {
   "name": "@popcomputer/web",
-  "version": "1.25.1",
+  "version": "1.26.0",
   "description": "A batteries-included Effect framework for full-stack apps on Cloudflare Workers: Hono, Inertia and React, Better Auth and Drizzle, with secure defaults.",
   "type": "module",
   "main": "./dist/index.js",
@@ -52,6 +52,31 @@
       "import": "./dist/lint/index.js",
       "default": "./dist/lint/index.js"
     },
+    "./lint/anti-slop": {
+      "types": "./dist/lint/anti-slop.d.ts",
+      "import": "./dist/lint/anti-slop.js",
+      "default": "./dist/lint/anti-slop.js"
+    },
+    "./lint/test-slop": {
+      "types": "./dist/lint/test-slop.d.ts",
+      "import": "./dist/lint/test-slop.js",
+      "default": "./dist/lint/test-slop.js"
+    },
+    "./lint/effect-strict": {
+      "types": "./dist/lint/effect-strict.d.ts",
+      "import": "./dist/lint/effect-strict.js",
+      "default": "./dist/lint/effect-strict.js"
+    },
+    "./lint/ui-craft": {
+      "types": "./dist/lint/ui-craft.d.ts",
+      "import": "./dist/lint/ui-craft.js",
+      "default": "./dist/lint/ui-craft.js"
+    },
+    "./audit": {
+      "types": "./dist/audit/index.d.ts",
+      "import": "./dist/audit/index.js",
+      "default": "./dist/audit/index.js"
+    },
     "./drizzle": {
       "types": "./dist/drizzle.d.ts",
       "import": "./dist/drizzle.js",
@@ -89,6 +114,7 @@
     }
   },
   "bin": {
+    "popweb-audit": "dist/audit/cli.js",
     "popweb-fence": "dist/fence/cli.js",
     "popweb-mutate": "dist/mutate.js"
   },

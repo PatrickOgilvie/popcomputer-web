@@ -489,3 +489,85 @@ export class EnvInvalid extends S.TaggedError<EnvInvalid>()('EnvInvalid', {
     return { ...base, message: this.message, fixes: [{ description: hint }, ...base.fixes] }
   }
 }
+
+/** One environment's hashed secret fingerprints (values are never stored or printed). */
+export interface SecretEnvironmentSnapshot {
+  readonly environment: string
+  readonly isProduction?: boolean
+  readonly fingerprints: ReadonlyMap<string, string>
+}
+
+export type SecretDriftEntry =
+  | { readonly kind: 'undeclared'; readonly key: string; readonly environments: ReadonlyArray<string> }
+  | { readonly kind: 'shared'; readonly key: string; readonly environment: string; readonly prodEnvironments: ReadonlyArray<string> }
+  | { readonly kind: 'unread'; readonly key: string; readonly environments: ReadonlyArray<string> }
+  | { readonly kind: 'placeholder'; readonly key: string; readonly environment: string }
+
+/**
+ * Pure secret-drift comparison across hashed environment snapshots and an `EnvDeclaration`.
+ * Values are compared by cryptographic fingerprint only, so secret values never leave the caller.
+ */
+export function checkSecretDrift(
+  declaration: EnvDeclaration,
+  snapshots: ReadonlyArray<SecretEnvironmentSnapshot>,
+  options: {
+    readonly isRead?: (key: string) => boolean
+    readonly placeholderFingerprints?: ReadonlySet<string>
+  } = {},
+): SecretDriftEntry[] {
+  const declared = new Set(Object.keys(declaration.entries))
+  const isRead = options.isRead ?? (() => true)
+  const placeholders = options.placeholderFingerprints ?? new Set<string>()
+  const entries: SecretDriftEntry[] = []
+
+  const keyEnvs = new Map<string, string[]>()
+  const prodByKeyHash = new Map<string, string[]>()
+
+  for (const snap of snapshots) {
+    for (const [key, hash] of snap.fingerprints) {
+      const envs = keyEnvs.get(key) ?? []
+      envs.push(snap.environment)
+      keyEnvs.set(key, envs)
+
+      if (placeholders.has(hash)) {
+        entries.push({ kind: 'placeholder', key, environment: snap.environment })
+      }
+      if (snap.isProduction === true) {
+        const composite = `${key}\u0000${hash}`
+        const prods = prodByKeyHash.get(composite) ?? []
+        prods.push(snap.environment)
+        prodByKeyHash.set(composite, prods)
+      }
+    }
+  }
+
+  // Flag non-production environments reusing a production secret fingerprint.
+  for (const snap of snapshots) {
+    if (snap.isProduction === true) continue
+    for (const [key, hash] of snap.fingerprints) {
+      const prods = prodByKeyHash.get(`${key}\u0000${hash}`)
+      if (prods !== undefined && prods.length > 0) {
+        entries.push({ kind: 'shared', key, environment: snap.environment, prodEnvironments: prods })
+      }
+    }
+  }
+
+  // Flag keys present in snapshots that are not declared in `defineEnv(...)` or unread in code.
+  for (const [key, environments] of [...keyEnvs.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    if (!declared.has(key)) {
+      entries.push({ kind: 'undeclared', key, environments })
+    }
+    if (!isRead(key)) {
+      entries.push({ kind: 'unread', key, environments })
+    }
+  }
+
+  // Flag declared keys that no code in the repository reads.
+  for (const key of Object.keys(declaration.entries).sort()) {
+    if (!keyEnvs.has(key) && !isRead(key)) {
+      entries.push({ kind: 'unread', key, environments: ['src/env.ts'] })
+    }
+  }
+
+  return entries
+}

@@ -98,40 +98,92 @@ export interface DisableDirective {
   readonly justification: string
 }
 
-/** A fix: the replacement of a node's text. */
+/** A fix: the replacement or insertion of source text. */
 export interface Fixer {
   replaceText(node: AstNode, text: string): unknown
+  replaceTextRange?(range: readonly [number, number], text: string): unknown
+  insertTextAfterRange?(range: readonly [number, number], text: string): unknown
 }
 
-/** What a rule reports: the node, the message's id and its data, and a fix. */
+/** Source location for a diagnostic that does not target a specific AST node. */
+export interface SourceLocation {
+  readonly start: { readonly line: number; readonly column: number }
+  readonly end: { readonly line: number; readonly column: number }
+}
+
+/** What a rule reports: the node (or loc), the message's id and its data, and a fix. */
 export interface Report {
-  readonly node: AstNode | Comment
+  readonly node?: AstNode | Comment
+  readonly loc?: SourceLocation
   readonly messageId: string
-  readonly data?: Readonly<Record<string, string>>
+  readonly data?: Readonly<Record<string, string | number>>
   readonly fix?: (fixer: Fixer) => unknown
+}
+
+/** Scope analysis variable record exposed by Oxlint and ESLint. */
+export interface ScopeVariable {
+  readonly name: string
+  readonly identifiers: ReadonlyArray<AstNode & { readonly typeAnnotation?: AstNode & { readonly typeAnnotation?: AstNode } }>
+  readonly defs: ReadonlyArray<{
+    readonly type: string
+    readonly node: AstNode
+    readonly parent?: AstNode | null
+  }>
+  readonly references: ReadonlyArray<{
+    readonly identifier: AstNode & { readonly start?: number; readonly end?: number }
+    readonly resolved: ScopeVariable | null
+    readonly init?: boolean
+    isWrite(): boolean
+  }>
+}
+
+/** Scope record exposed by Oxlint and ESLint. */
+export interface ScopeInfo {
+  readonly upper: ScopeInfo | null
+  readonly block: AstNode
+  readonly set: ReadonlyMap<string, ScopeVariable>
+  readonly variables: ReadonlyArray<ScopeVariable>
+  readonly references: ReadonlyArray<{
+    readonly identifier: AstNode & { readonly start?: number; readonly end?: number }
+    readonly resolved: ScopeVariable | null
+  }>
 }
 
 /** The rule's view of the file it checks. */
 export interface RuleContext {
+  /** The rule's full id (`plugin/rule`), when provided by the runner. */
+  readonly id?: string
   /** The file's absolute path. */
   readonly filename: string
   /** The directory the linter runs in, which file paths are read from. */
   readonly cwd: string
+  /** Per-rule configuration options passed from the linter config. */
+  readonly options?: ReadonlyArray<unknown>
   readonly sourceCode: {
+    readonly text: string
+    readonly visitorKeys?: Readonly<Record<string, ReadonlyArray<string>>>
+    readonly scopeManager?: { readonly scopes: ReadonlyArray<ScopeInfo> }
+    getText(node?: AstNode): string
     getAllComments(): ReadonlyArray<Comment>
+    getCommentsBefore?(node: AstNode): ReadonlyArray<Comment>
+    getCommentsInside?(node: AstNode): ReadonlyArray<Comment>
+    getScope?(node: AstNode): ScopeInfo | null
+    isGlobalReference?(node: AstNode): boolean
     /** Oxlint's and ESLint's own parse of the file's disable directives. */
     getDisableDirectives?(): { readonly directives: ReadonlyArray<DisableDirective> }
   }
   report(report: Report): void
 }
 
-/** A rule: its messages, and the visitor it builds for each file. */
+/** A rule: its messages, optional schema, and the visitor it builds for each file. */
 export interface LintRule {
   readonly meta: {
     readonly type: 'problem' | 'suggestion'
     readonly docs: { readonly description: string }
     readonly messages: Readonly<Record<string, string>>
     readonly fixable?: 'code'
+    readonly schema?: ReadonlyArray<unknown>
+    readonly defaultOptions?: ReadonlyArray<unknown>
   }
   create(context: RuleContext): Readonly<Record<string, (node: never) => void>>
 }
