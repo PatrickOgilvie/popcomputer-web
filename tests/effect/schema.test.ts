@@ -95,6 +95,11 @@ describe('String Types', () => {
       expect(decode(trimmed, '  hello  ')).toBe('hello')
       expect(decode(trimmed, '\t\ntest\n\t')).toBe('test')
     })
+
+    test('rejects null bytes', () => {
+      expect(() => decode(trimmed, '\0')).toThrow('Must not contain null bytes.')
+      expect(() => decode(trimmed, 'hello\0world')).toThrow('Must not contain null bytes.')
+    })
   })
 
   describe('nullableString', () => {
@@ -120,6 +125,12 @@ describe('String Types', () => {
       expect(decode(nullableString, undefined)).toBeNull()
       expect(decode(nullableString, null)).toBeNull()
     })
+
+    test('rejects null bytes', () => {
+      expect(() => decode(nullableString, '\0')).toThrow('Must not contain null bytes.')
+      expect(() => decode(nullableString, '  \0  ')).toThrow('Must not contain null bytes.')
+      expect(() => decode(nullableString, 'abc\0def')).toThrow('Must not contain null bytes.')
+    })
   })
 
   describe('requiredString', () => {
@@ -135,6 +146,16 @@ describe('String Types', () => {
     test('fails on whitespace-only strings', () => {
       const exit = decodeEither(requiredString, '   ')
       expect(exit._tag).toBe('Failure')
+    })
+
+    test('rejects null bytes', () => {
+      expect(() => decode(requiredString, '\0')).toThrow('Must not contain null bytes.')
+      expect(() => decode(requiredString, 'user\0id')).toThrow('Must not contain null bytes.')
+      expect(() => decode(required('Name is required'), 'a\0b')).toThrow('Must not contain null bytes.')
+      expect(() => decode(email, 'a\0@example.com')).toThrow('Must not contain null bytes.')
+      expect(() => decode(nullableEmail, 'a\0@example.com')).toThrow('Must not contain null bytes.')
+      expect(() => decode(url, 'https://example.com/\0')).toThrow('Must not contain null bytes.')
+      expect(() => decode(nullableUrl, 'https://example.com/\0')).toThrow('Must not contain null bytes.')
     })
   })
 

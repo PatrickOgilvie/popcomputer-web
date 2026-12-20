@@ -46,6 +46,8 @@ export interface WebRequestContext<E extends Env = Env> {
   setup?: WebSetup
   /** webServices() / setupWeb's `database` factory. */
   db?: DatabaseType
+  /** setupWeb() / webServices() — disposes the request-scoped database client after background work and runtime teardown settle. */
+  disposeDb?: () => Promise<void>
   /** webServices() / setupWeb's `auth.client` factory. */
   auth?: AuthType
   /** loadUser() — present only when the request carries a valid session */
@@ -278,6 +280,46 @@ export interface WebProvidedServices {
 
 
 /**
+ * Build an idempotent disposer for a request-scoped database client from an
+ * explicit `dispose` hook or `db[Symbol.asyncDispose]()`, if present.
+ *
+ * @internal
+ */
+export function databaseDisposer<DB extends object>(
+  db: DB,
+  dispose?: (db: DB) => Promise<void> | void
+): (() => Promise<void>) | undefined {
+  if (dispose !== undefined) {
+    return () => Promise.resolve(dispose(db))
+  }
+
+  const asyncDispose: unknown = Reflect.get(db, Symbol.asyncDispose)
+
+  if (asyncDispose instanceof Function) {
+    return () => Promise.resolve(Reflect.apply(asyncDispose, db, []))
+  }
+
+  return undefined
+}
+
+/**
+ * Take and clear the request's database disposer so it runs at most once.
+ *
+ * @internal
+ */
+export function takeDatabaseDisposer<E extends Env>(
+  ctx: WebRequestContext<E>
+): (() => Promise<void>) | undefined {
+  const disposeDb = ctx.disposeDb
+
+  if (disposeDb === undefined) return undefined
+
+  ctx.disposeDb = undefined
+
+  return disposeDb
+}
+
+/**
  * Wire the database and auth clients for apps composing middleware manually
  * (without setupWeb). This is the only supported way to provide them —
  * effectBridge and route model binding read what this middleware sets.
@@ -298,13 +340,28 @@ export function webServices<E extends Env>(
 
     if (services.db !== undefined) {
       ctx.db = services.db
+      const disposer = databaseDisposer(services.db)
+
+      if (disposer !== undefined) {
+        ctx.disposeDb = disposer
+      }
     }
 
     if (services.auth !== undefined) {
       ctx.auth = services.auth
     }
 
-    await next()
+    try {
+      await next()
+    } finally {
+      const disposeDb = takeDatabaseDisposer(ctx)
+
+      if (ctx.backgroundSupervisor !== undefined) {
+        await ctx.backgroundSupervisor.settle(disposeDb ?? (() => Promise.resolve()))
+      } else if (disposeDb !== undefined) {
+        await disposeDb()
+      }
+    }
   }
 }
 

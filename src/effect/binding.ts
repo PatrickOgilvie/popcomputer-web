@@ -1239,6 +1239,12 @@ export function paramFormatOfColumn(columnType: string): ParamFormat | undefined
   return undefined
 }
 
+const nonNullParamString = S.String.check(
+  S.makeFilter((value: string) => !value.includes('\0'), {
+    message: 'Must not contain null bytes.',
+  })
+)
+
 /**
  * Map a Drizzle column type to an Effect Schema for URL param validation.
  * URL params are always strings, so numeric types use string-to-number transforms.
@@ -1295,7 +1301,7 @@ export function columnTypeToSchema(
     case 'MySqlChar':
     case 'SQLiteText':
     default:
-      return S.String
+      return nonNullParamString
   }
 }
 

@@ -5,7 +5,7 @@
  * cooling it down before its password is checked.
  */
 
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
 import { PGlite } from '@electric-sql/pglite'
 import { betterAuth } from 'better-auth'
@@ -770,4 +770,112 @@ describe('the counts on Postgres', () => {
     expect(checked).toBe(0)
     await client.close()
   })
+
+  test('sweepSignInFailures uses indexed prefix range bounds and deletes >5000 rows in 5000-row batches on Postgres and SQLite', async () => {
+    // 1. Postgres (PGlite)
+    {
+      const { client, db, limits } = await postgres()
+      const totalSpent = 5_200
+      const spentRows = Array.from({ length: totalSpent }, (_, i) => ({
+        id: `spent-${i}`,
+        key: `sign-in:hash-${String(i).padStart(5, '0')}`,
+        count: 5,
+        lastRequest: 0,
+      }))
+      const keptRows = [
+        // Active (not spent) sign-in row
+        { id: 'keep-active', key: 'sign-in:active', count: 1, lastRequest: Date.now() },
+        // Boundary keys outside ['sign-in:', 'sign-in;') even though lastRequest = 0
+        { id: 'keep-semicolon', key: 'sign-in;after', count: 5, lastRequest: 0 },
+        { id: 'keep-im', key: 'sign-im:before', count: 5, lastRequest: 0 },
+        { id: 'keep-exact', key: 'sign-in', count: 5, lastRequest: 0 },
+        { id: 'keep-other', key: 'other:spent', count: 5, lastRequest: 0 },
+      ]
+
+      for (let i = 0; i < spentRows.length; i += 1000) {
+        await db.insert(pgRateLimit).values(spentRows.slice(i, i + 1000))
+      }
+      await db.insert(pgRateLimit).values(keptRows)
+
+      const executedSql: string[] = []
+      const origQuery = client.query.bind(client)
+      const querySpy = spyOn(client, 'query').mockImplementation(((sqlText: string, params?: unknown[]) => {
+        if (typeof sqlText === 'string' && sqlText.toLowerCase().includes('delete')) {
+          executedSql.push(sqlText)
+        }
+        return origQuery(sqlText, params)
+      }) as typeof client.query)
+      const deleteSpy = spyOn(db, 'delete')
+
+      await Effect.runPromise(sweepSignInFailures.pipe(
+        Effect.provideService(SignInLimits, limits),
+        // SAFETY: the counts need only Drizzle's query builder, which PGlite's client has.
+        Effect.provideService(DatabaseService, db as never)
+      ))
+
+      expect(deleteSpy).toHaveBeenCalledTimes(2)
+      querySpy.mockRestore()
+      deleteSpy.mockRestore()
+
+      const remaining = await db.select().from(pgRateLimit)
+      expect(remaining.map((r) => r.id).sort()).toEqual([
+        'keep-active',
+        'keep-exact',
+        'keep-im',
+        'keep-other',
+        'keep-semicolon',
+      ])
+      expect(executedSql).toHaveLength(2)
+      expect(executedSql[0]?.toLowerCase()).toContain(' like ')
+      expect(executedSql[0]).not.toContain('>=')
+      expect(executedSql[0]?.toLowerCase()).toContain('limit')
+      await client.close()
+    }
+
+    // 2. SQLite (bun:sqlite)
+    {
+      const sqlite = new Database(':memory:')
+      sqlite.run('CREATE TABLE rate_limit (id TEXT PRIMARY KEY, key TEXT NOT NULL UNIQUE, count INTEGER NOT NULL, last_request INTEGER NOT NULL)')
+      const db = drizzle(sqlite, { schema: { rateLimit } })
+      const limits = activeSignInLimits(
+        { limiter: 'SIGN_IN_LIMITER', table: rateLimit, failures: { max: 2, window: '15 minutes', cooldown: '1 minute' } },
+        { SIGN_IN_LIMITER: testRateLimiter({ limit: 100 }) }
+      )
+      const totalSpent = 5_100
+      const spentRows = Array.from({ length: totalSpent }, (_, i) => ({
+        id: `spent-${i}`,
+        key: `sign-in:hash-${String(i).padStart(5, '0')}`,
+        count: 5,
+        lastRequest: 0,
+      }))
+
+      for (let i = 0; i < spentRows.length; i += 500) {
+        await db.insert(rateLimit).values(spentRows.slice(i, i + 500))
+      }
+      await db.insert(rateLimit).values([
+        { id: 'keep-active', key: 'sign-in:active', count: 1, lastRequest: Date.now() },
+        { id: 'keep-semicolon', key: 'sign-in;after', count: 5, lastRequest: 0 },
+        { id: 'keep-other', key: 'other:spent', count: 5, lastRequest: 0 },
+      ])
+
+      const deleteSpy = spyOn(db, 'delete')
+
+      await Effect.runPromise(sweepSignInFailures.pipe(
+        Effect.provideService(SignInLimits, limits),
+        // SAFETY: the counts need only Drizzle's query builder, which SQLite's client has.
+        Effect.provideService(DatabaseService, db as never)
+      ))
+
+      expect(deleteSpy).toHaveBeenCalledTimes(2)
+      deleteSpy.mockRestore()
+
+      const remaining = db.select().from(rateLimit).all()
+      expect(remaining.map((r) => r.id).sort()).toEqual([
+        'keep-active',
+        'keep-other',
+        'keep-semicolon',
+      ])
+      sqlite.close()
+    }
+  }, 30_000)
 })

@@ -205,6 +205,96 @@ describe('routes.scheduled', () => {
     expect(ran).toEqual(['0 3 * * *'])
     await expect(scheduled({ cron: '*/5 * * * *', scheduledTime: 0 }, { REGION: 'weur' })).rejects.toMatchObject({ _tag: 'SweepFailed' })
   })
+
+  test('disposes a shared tick db once after all matching named schedules and background work finish', async () => {
+    const events: string[] = []
+    let created = 0
+    const app = new Hono<{ Bindings: { readonly REGION: string } }>()
+    const { routes } = setupWeb(app, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+      database: () => {
+        created += 1
+        const db = {
+          region: 'weur',
+          open: true,
+          [Symbol.asyncDispose]: async () => {
+            events.push('db.dispose')
+            db.open = false
+          },
+        }
+        events.push(`db.create:${created}`)
+
+        return db
+      },
+    })
+
+    const scheduled = routes.scheduled({
+      first: {
+        cron: '*/5 * * * *',
+        run: () => Effect.gen(function* () {
+          const db = yield* DatabaseService as unknown as Context.Service<DatabaseService, { open: boolean }>
+          events.push(`first:open=${String(db.open)}`)
+          yield* background('first-bg', Effect.sleep('10 millis').pipe(
+            Effect.andThen(Effect.sync(() => void events.push(`first-bg:open=${String(db.open)}`)))
+          ))
+        }),
+      },
+      failing: {
+        cron: '*/5 * * * *',
+        run: () => Effect.fail(new SweepFailed({ reason: 'boom' })),
+      },
+      third: {
+        cron: '*/5 * * * *',
+        run: () => Effect.gen(function* () {
+          const db = yield* DatabaseService as unknown as Context.Service<DatabaseService, { open: boolean }>
+          events.push(`third:open=${String(db.open)}`)
+        }),
+      },
+    })
+
+    const waiting: Promise<unknown>[] = []
+    const ctx = { waitUntil: (promise: Promise<unknown>) => void waiting.push(promise), passThroughOnException: () => {}, props: {} }
+
+    await expect(scheduled({ cron: '*/5 * * * *', scheduledTime: 0 }, { REGION: 'weur' }, ctx)).rejects.toBeInstanceOf(AggregateError)
+
+    expect(created).toBe(1)
+    expect(events).not.toContain('db.dispose')
+
+    while (waiting.length > 0) await Promise.allSettled(waiting.splice(0))
+
+    expect(events).toEqual([
+      'db.create:1',
+      'first:open=true',
+      'third:open=true',
+      'first-bg:open=true',
+      'db.dispose',
+    ])
+  })
+
+  test('disposes a job db if prepareServices throws before the job runs', async () => {
+    const events: string[] = []
+    const app = new Hono<{ Bindings: { readonly REGION: string } }>()
+    const { routes } = setupWeb(app, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+      database: () => ({
+        region: 'weur',
+        [Symbol.asyncDispose]: () => {
+          events.push('db.dispose')
+        },
+      }),
+      auth: {
+        client: () => {
+          events.push('auth.throw')
+          throw new Error('auth init failed')
+        },
+      },
+    })
+
+    await expect(routes.run(Effect.void, { REGION: 'weur' })).rejects.toThrow('auth init failed')
+    expect(events).toEqual(['auth.throw', 'db.dispose'])
+  })
 })
 
 describe('routes.queue', () => {

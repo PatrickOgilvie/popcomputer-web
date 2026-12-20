@@ -32,7 +32,7 @@
  * A success deletes the row.
  */
 
-import type { Column, SQL, Table } from 'drizzle-orm'
+import type { Column, SQL, SQLWrapper, Table } from 'drizzle-orm'
 import { Cause, Clock, Context, Duration, Effect, Option } from 'effect'
 import { AuthRateLimitError, HttpError } from './errors.js'
 import { loadDrizzle } from './binding.js'
@@ -440,13 +440,23 @@ const limit = (limits: ActiveSignInLimits, key: string, limitedBy: 'address' | '
 
 /** A Drizzle client's query builder, as the counts are read and written through it whatever the dialect. */
 interface CountsClient {
-  select(fields: object): { from(table: Table): { where(condition: unknown): { limit(count: number): PromiseLike<ReadonlyArray<{ count: number; lastRequest: number }>> } } }
+  select(fields: object): {
+    from(table: Table): {
+      where(condition: unknown): {
+        limit(count: number): PromiseLike<ReadonlyArray<{ count: number; lastRequest: number }>> & SQLWrapper
+      }
+    }
+  }
   insert(table: Table): {
     values(row: object): {
       onConflictDoUpdate(config: { target: Column; set: object; setWhere: SQL }): { returning(fields: object): PromiseLike<ReadonlyArray<{ count: number }>> }
     }
   }
-  delete(table: Table): { where(condition: unknown): PromiseLike<unknown> }
+  delete(table: Table): {
+    where(condition: unknown): PromiseLike<unknown> & {
+      returning(fields: object): PromiseLike<ReadonlyArray<{ id: unknown }>>
+    }
+  }
 }
 
 /** The request's database, which keeps the counts: without one the limits cannot run, a defect. */
@@ -617,23 +627,64 @@ export function withinSignInLimits<E, R>(
   })
 }
 
+const SWEEP_BATCH_SIZE = 5000
+const DEFAULT_SWEEP_MAX_BATCHES = 20
+
+/** Options for bounding a single {@link sweepSignInFailuresWithOptions} run. */
+export interface SweepSignInFailuresOptions {
+  /** Maximum number of batches (5,000 rows each) to delete in one run. Default 20 (100,000 rows). */
+  readonly maxBatches?: number
+}
+
+/**
+ * Delete the counts that are spent: a window has passed since the end of
+ * their cooldown, bounded by `maxBatches` (default 20 batches = 100,000 rows).
+ */
+export const sweepSignInFailuresWithOptions = (
+  options?: SweepSignInFailuresOptions
+): Effect.Effect<void> =>
+  Effect.gen(function* () {
+    const configured = yield* Effect.serviceOption(SignInLimits)
+
+    if (Option.isNone(configured)) {
+      return yield* Effect.die(new Error("sweepSignInFailures sweeps the counts of setupWeb's auth.signInLimits, which is not configured."))
+    }
+
+    const limits = configured.value
+    const db = yield* countsDatabase
+    const { and, gte, inArray, like, lt, sql } = yield* drizzle
+    const now = yield* Clock.currentTimeMillis
+    const table = limits.table
+    const isPg = table.key.columnType.startsWith('Pg')
+    // On Postgres (en_US.UTF-8 collation), `like(table.key, 'sign-in:%')` uses
+    // the text_pattern_ops index and avoids collation-dependent >= / < bounds.
+    // On SQLite, lexicographic bounds ['sign-in:', 'sign-in;') match prefix 'sign-in:' via B-tree.
+    const prefixCondition = isPg
+      ? like(table.key, 'sign-in:%')
+      : and(gte(table.key, 'sign-in:'), lt(table.key, 'sign-in;'))
+    const spent = and(prefixCondition, rowStates(limits, table, now, sql).spent)
+    const maxBatches = Math.max(1, Math.floor(options?.maxBatches ?? DEFAULT_SWEEP_MAX_BATCHES))
+
+    for (let batch = 0; batch < maxBatches; batch += 1) {
+      const deleted = yield* writeCounts(db, (counts) =>
+        counts
+          .delete(table)
+          .where(
+            inArray(
+              table.id,
+              counts.select({ id: table.id }).from(table).where(spent).limit(SWEEP_BATCH_SIZE)
+            )
+          )
+          .returning({ id: table.id })
+      )
+
+      if (deleted.length < SWEEP_BATCH_SIZE) break
+    }
+  })
+
 /**
  * Delete the counts that are spent: a window has passed since the end of
  * their cooldown. Run it from a Cron Trigger, so made-up addresses do not
  * keep rows: `scheduled: routes.scheduled(() => sweepSignInFailures)`.
  */
-export const sweepSignInFailures: Effect.Effect<void> = Effect.gen(function* () {
-  const configured = yield* Effect.serviceOption(SignInLimits)
-
-  if (Option.isNone(configured)) {
-    return yield* Effect.die(new Error("sweepSignInFailures sweeps the counts of setupWeb's auth.signInLimits, which is not configured."))
-  }
-
-  const limits = configured.value
-  const db = yield* countsDatabase
-  const { and, like, sql } = yield* drizzle
-  const now = yield* Clock.currentTimeMillis
-  const table = limits.table
-
-  yield* writeCounts(db, (counts) => counts.delete(table).where(and(like(table.key, 'sign-in:%'), rowStates(limits, table, now, sql).spent)))
-})
+export const sweepSignInFailures: Effect.Effect<void> = sweepSignInFailuresWithOptions()

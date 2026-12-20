@@ -13,7 +13,7 @@ import { ResponseHeaders } from './response-headers.js'
 import type { Context as HonoContext, MiddlewareHandler, Env } from 'hono'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import type { RequestServicesLayer, WebRequestContext } from '../request-context.js'
-import { openWebContext } from '../request-context.js'
+import { openWebContext, takeDatabaseDisposer } from '../request-context.js'
 import { Visitor } from '../visitor.js'
 import { HEADER_READS, markPageDynamic, observedRequestContext, trackDatabase } from '../page-cache.js'
 import {
@@ -405,13 +405,27 @@ export function disposeRequestRuntime<E extends Env, R, RuntimeError>(
 }
 
 /**
- * Finish background promises when outer middleware exits before the Effect
- * bridge can own request teardown.
+ * Finish background promises and dispose any request-scoped database when outer
+ * middleware or job teardown completes. When a stream (`holdUntilSent`) or
+ * background task is still active, disposal is chained onto the supervisor's
+ * `settled` promise so it runs only after all active work completes.
  */
 export function drainRequestBackground<E extends Env>(
   c: HonoContext<E>
 ): Promise<void> {
-  return openWebContext(c).backgroundSupervisor?.settle(() => Promise.resolve()) ?? Promise.resolve()
+  const requestCtx = openWebContext(c)
+  const disposeDb = takeDatabaseDisposer(requestCtx)
+  const supervisor = requestCtx.backgroundSupervisor
+
+  if (supervisor === undefined) {
+    return disposeDb === undefined
+      ? Promise.resolve()
+      : Promise.resolve()
+          .then(disposeDb)
+          .then(undefined, (cause: unknown) => reportRelease(c, Exit.die(cause)))
+  }
+
+  return supervisor.settle(disposeDb ?? (() => Promise.resolve()))
 }
 
 /**

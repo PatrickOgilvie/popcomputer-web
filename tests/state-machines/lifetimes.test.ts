@@ -16,11 +16,11 @@ import { guard } from '../../src/effect/guard.js'
 import { file, flash, json, redirect, redirectNow } from '../../src/effect/responses.js'
 import { responseHeader } from '../../src/effect/response-headers.js'
 import { effectRoutes } from '../../src/effect/routing.js'
-import { ExecutionContextService } from '../../src/effect/services.js'
+import { ExecutionContextService, DatabaseService } from '../../src/effect/services.js'
 import { setupWeb } from '../../src/setup.js'
 import { testBatch, testEnv } from '../../src/testing.js'
 import { web } from '../../src/middleware.js'
-import { webContext } from '../../src/request-context.js'
+import { webContext, webServices } from '../../src/request-context.js'
 import { purgeCache } from '../../src/effect/response-cache.js'
 
 class Held extends Context.Service<Held, { readonly open: () => boolean }>()('test/Held') {}
@@ -658,6 +658,315 @@ describe('the response output', () => {
     expect(asJson.status).toBe(500)
     expect(asJson.headers.get('Location')).toBeNull()
     expect(asJson.headers.getSetCookie()).toEqual([])
+  })
+})
+
+describe('request-scoped database disposal', () => {
+  interface DisposablePoolDb {
+    open: boolean
+    readonly events: string[]
+    [Symbol.asyncDispose]: () => Promise<void>
+  }
+
+  const makeDisposableDb = (events: string[], options: { readonly rejectOnDispose?: boolean } = {}): DisposablePoolDb => {
+    const db: DisposablePoolDb = {
+      open: true,
+      events,
+      [Symbol.asyncDispose]: async () => {
+        events.push('db.dispose:start')
+        await Promise.resolve()
+        db.open = false
+        events.push('db.dispose:end')
+        if (options.rejectOnDispose === true) throw new Error('pool.end failed')
+      },
+    }
+
+    return db
+  }
+
+  const makeWorker = () => {
+    const waiting: Promise<unknown>[] = []
+
+    return {
+      context: { waitUntil: (promise: Promise<unknown>) => void waiting.push(promise), passThroughOnException: () => {}, props: {} },
+      settled: async () => {
+        while (waiting.length > 0) await Promise.allSettled(waiting.splice(0))
+      },
+    }
+  }
+
+  test('calls db[Symbol.asyncDispose]() after request completes and route runtime finalizers finish', async () => {
+    const events: string[] = []
+    const app = new Hono()
+    const orderLayer = Layer.effect(
+      Held,
+      Effect.acquireRelease(
+        Effect.flatMap(DatabaseService, (db) =>
+          Effect.sync(() => {
+            const pool = db as unknown as DisposablePoolDb
+            events.push(`acquire:open=${String(pool.open)}`)
+
+            return Held.of({ open: () => pool.open })
+          })
+        ),
+        () => Effect.flatMap(DatabaseService, (db) =>
+          Effect.sync(() => {
+            const pool = db as unknown as DisposablePoolDb
+            events.push(`finalizer:open=${String(pool.open)}`)
+          })
+        )
+      )
+    )
+    const { routes } = setupWeb(app, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+      database: () => {
+        events.push('db.create')
+
+        return makeDisposableDb(events)
+      },
+    })
+
+    routes.provide(orderLayer).get('/ok', action(Effect.flatMap(Held, (service) => json({ open: service.open() }))))
+
+    const res = await app.request('/ok', api, testEnv({}))
+
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ open: true })
+    expect(events).toEqual([
+      'db.create',
+      'acquire:open=true',
+      'finalizer:open=true',
+      'db.dispose:start',
+      'db.dispose:end',
+    ])
+  })
+
+  test('supports config.disposeDatabase and disposes db even when auth setup throws', async () => {
+    const events: string[] = []
+    const disposed: unknown[] = []
+    const app = new Hono()
+
+    setupWeb(app, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+      database: () => ({ id: 'pool-1', open: true }),
+      disposeDatabase: async (db) => {
+        events.push(`disposeDatabase:${db.id}`)
+        disposed.push(db)
+      },
+      auth: {
+        client: () => {
+          events.push('auth.throw')
+          throw new Error('auth initialization failed')
+        },
+      },
+    })
+
+    const res = await app.request('/any', api, testEnv({}))
+
+    expect(res.status).toBe(500)
+    expect(events).toEqual(['auth.throw', 'disposeDatabase:pool-1'])
+    expect(disposed).toHaveLength(1)
+  })
+
+  test('does not dispose externally owned testEnv(..., { database }) instances', async () => {
+    const events: string[] = []
+    const externalDb = makeDisposableDb(events)
+    const app = new Hono()
+    const { routes } = setupWeb(app, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+      database: () => makeDisposableDb(events),
+    })
+
+    routes.get('/ping', action(Effect.flatMap(DatabaseService, (db) => json({ open: (db as unknown as DisposablePoolDb).open }))))
+
+    // SAFETY: lifetimes.test.ts leaves Register.web unconfigured; passing the disposable stub via testEnv exercises the externally owned database bypass.
+    const res1 = await app.request('/ping', api, testEnv({}, { database: externalDb as never }))
+    const res2 = await app.request('/ping', api, testEnv({}, { database: externalDb as never }))
+
+    expect(await res1.json()).toEqual({ open: true })
+    expect(await res2.json()).toEqual({ open: true })
+    expect(externalDb.open).toBe(true)
+    expect(events).toEqual([])
+  })
+
+  test('defers db[Symbol.asyncDispose]() until a streamed file()/SSE response finishes, both inline and in a Worker', async () => {
+    for (const inWorker of [false, true]) {
+      const events: string[] = []
+      const worker = makeWorker()
+      let currentDb: DisposablePoolDb | undefined
+      const app = new Hono()
+      const { routes } = setupWeb(app, {
+        version: '1',
+        render: (page) => JSON.stringify(page),
+        database: () => {
+          currentDb = makeDisposableDb(events)
+
+          return currentDb
+        },
+      })
+
+      const stream = Stream.fromIterable(['chunk-1\n', 'chunk-2\n', 'chunk-3\n']).pipe(
+        Stream.mapEffect((chunk) =>
+          Effect.flatMap(DatabaseService, (db) =>
+            Effect.sync(() => {
+              const pool = db as unknown as DisposablePoolDb
+              events.push(`chunk:open=${String(pool.open)}`)
+
+              return chunk
+            })
+          )
+        )
+      )
+
+      routes.get('/sse', action(file(stream, { contentType: 'text/event-stream; charset=utf-8' })))
+
+      const res = await app.request('/sse', api, testEnv({}), inWorker ? worker.context : undefined)
+
+      expect(res.status).toBe(200)
+      // Stream has not been consumed yet, so pool.end() MUST NOT have been called!
+      expect(currentDb?.open).toBe(true)
+      expect(events).not.toContain('db.dispose:start')
+
+      expect(await res.text()).toBe('chunk-1\nchunk-2\nchunk-3\n')
+      if (inWorker) {
+        await worker.settled()
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+
+      expect(currentDb?.open).toBe(false)
+      expect(events).toEqual([
+        'chunk:open=true',
+        'chunk:open=true',
+        'chunk:open=true',
+        'db.dispose:start',
+        'db.dispose:end',
+      ])
+    }
+  })
+
+  test('disposes db when a streamed response is cancelled, answered to HEAD, or replaced by middleware error', async () => {
+    // 1. Client cancels stream mid-way in a Worker
+    {
+      const events: string[] = []
+      const worker = makeWorker()
+      const app = new Hono()
+      const { routes } = setupWeb(app, {
+        version: '1',
+        render: (page) => JSON.stringify(page),
+        database: () => makeDisposableDb(events),
+      })
+      const endless = Stream.make('tick\n').pipe(Stream.forever)
+      routes.get('/stream', action(file(endless, { contentType: 'text/event-stream' })))
+
+      const res = await app.request('/stream', api, testEnv({}), worker.context)
+      expect(events).toEqual([])
+      await res.body?.cancel('client disconnected')
+      await worker.settled()
+      expect(events).toEqual(['db.dispose:start', 'db.dispose:end'])
+    }
+
+    // 2. HEAD request drops the body
+    {
+      const events: string[] = []
+      const worker = makeWorker()
+      const app = new Hono()
+      const { routes } = setupWeb(app, {
+        version: '1',
+        render: (page) => JSON.stringify(page),
+        database: () => makeDisposableDb(events),
+      })
+      routes.get('/stream', action(file(Stream.make('a', 'b'), { contentType: 'text/csv' })))
+
+      const res = await app.request('/stream', { method: 'HEAD' }, testEnv({}), worker.context)
+      expect(res.status).toBe(200)
+      await worker.settled()
+      expect(events).toEqual(['db.dispose:start', 'db.dispose:end'])
+    }
+
+    // 3. Middleware throws after streaming route answers
+    {
+      const events: string[] = []
+      const worker = makeWorker()
+      const app = new Hono()
+      const { routes } = setupWeb(app, {
+        version: '1',
+        render: (page) => JSON.stringify(page),
+        database: () => makeDisposableDb(events),
+        middleware: [async (_c, next) => {
+          await next()
+          throw new Error('post-route middleware failure')
+        }],
+      })
+      routes.get('/stream', action(file(Stream.make('a', 'b'), { contentType: 'text/csv' })))
+
+      const res = await app.request('/stream', api, testEnv({}), worker.context)
+      expect(res.status).toBe(500)
+      await res.text()
+      await worker.settled()
+      expect(events).toEqual(['db.dispose:start', 'db.dispose:end'])
+    }
+  })
+
+  test('defers db[Symbol.asyncDispose]() until Worker background() tasks finish', async () => {
+    const events: string[] = []
+    const worker = makeWorker()
+    let currentDb: DisposablePoolDb | undefined
+    const app = new Hono()
+    const { routes } = setupWeb(app, {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+      database: () => {
+        currentDb = makeDisposableDb(events)
+
+        return currentDb
+      },
+    })
+
+    routes.post('/bg', action(Effect.gen(function* () {
+      yield* background('bg-db-work', Effect.sleep('10 millis').pipe(
+        Effect.andThen(DatabaseService),
+        Effect.andThen((db) => Effect.sync(() => {
+          const pool = db as unknown as DisposablePoolDb
+          events.push(`bg:open=${String(pool.open)}`)
+        }))
+      ))
+
+      return yield* json({ queued: true })
+    })))
+
+    const res = await app.request('/bg', { method: 'POST', ...api }, testEnv({}), worker.context)
+
+    expect(res.status).toBe(200)
+    expect(currentDb?.open).toBe(true)
+    expect(events).toEqual([])
+
+    await worker.settled()
+
+    expect(currentDb?.open).toBe(false)
+    expect(events).toEqual(['bg:open=true', 'db.dispose:start', 'db.dispose:end'])
+  })
+
+  test('disposes db on a manual stack using webServices() + effectBridge()', async () => {
+    const events: string[] = []
+    const app = new Hono()
+
+    app.use('*', web({ version: '1', render: (page) => JSON.stringify(page) }))
+    // SAFETY: lifetimes.test.ts leaves Register.web unconfigured; casting exercises webServices() database disposal without altering the file's module augmentation.
+    app.use('*', webServices(() => ({ db: makeDisposableDb(events) as never })))
+    app.use('*', effectBridge())
+
+    const routes = effectRoutes(app)
+    routes.get('/manual', action(Effect.flatMap(DatabaseService, (db) => json({ open: (db as unknown as DisposablePoolDb).open }))))
+
+    const res = await app.request('/manual', api)
+
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ open: true })
+    expect(events).toEqual(['db.dispose:start', 'db.dispose:end'])
   })
 })
 

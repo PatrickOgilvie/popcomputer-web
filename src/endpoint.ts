@@ -69,6 +69,11 @@ export interface EndpointSpec {
   readonly query?: EndpointSchema
   /** The request body, JSON or a form, which the action receives as `body`. */
   readonly body?: EndpointSchema
+  /**
+   * Maximum request body size in bytes read before parsing `body`.
+   * Defaults to the application's configured `bodyLimit` (1 MiB).
+   */
+  readonly bodyLimit?: number
   /** Request headers the endpoint reads, by lowercase name, which the action receives as `headers`. */
   readonly headers?: EndpointSchema
   /**

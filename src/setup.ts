@@ -9,7 +9,7 @@ import { activeSignInLimits, assertSignInLimitsConfig, signInLimitsStorageError,
 import { originRefusal, securityHeaders, verifyOrigin, type SecurityHeadersConfig, type VerifyOriginConfig } from './security.js'
 import type { WebConfig } from './types.js'
 import { defaultPublicUserFor, loadUserMiddleware, shareAuthMiddleware, usersTableOf } from './effect/auth.js'
-import { openWebContext } from './request-context.js'
+import { databaseDisposer, openWebContext } from './request-context.js'
 import { readTestDatabase } from './effect/test-env.js'
 import { observedRequestContext, pageCache, privateByDefault } from './page-cache.js'
 import type {
@@ -187,6 +187,12 @@ interface WebSetupOptions<E extends Env> extends WebConfig {
   pageCache?: boolean
 
   /**
+   * Query parameter names permitted in edge page cache keys. Requests with any
+   * other query string bypass the page cache (`X-Popweb-Cache: BYPASS`).
+   */
+  cacheQueryAllowlist?: ReadonlyArray<string> | ReadonlySet<string>
+
+  /**
    * The Worker's vars and secrets, as `defineEnv` from
    * `@popcomputer/web/env` declares them. Each isolate checks its bindings
    * against it on its first request, Cron run or queue batch, before the
@@ -258,6 +264,14 @@ export interface WebSetupConfig<
    * ```
    */
   readonly database?: (c: Context<E>) => DB
+  /**
+   * Optional teardown for request-scoped databases returned by `database`.
+   * When omitted, `setupWeb` calls `db[Symbol.asyncDispose]?.()` once the
+   * request's background work, streamed responses, and runtime teardown have
+   * settled. Externally owned databases supplied via `testEnv(..., { database })`
+   * are not disposed.
+   */
+  readonly disposeDatabase?: (db: NoInfer<DB>) => Promise<void> | void
   /** Authentication. The client factory receives the request's database when one is configured. */
   // NoInfer: DB comes from `database` alone, never from the client's parameters.
   readonly auth?: WebAuthOptions<E, Auth, AuthClientServices<NoInfer<DB>>, User, PublicUser, NoInfer<RoutePath<Paths>>>
@@ -614,6 +628,14 @@ function createSetupMiddleware<
     if (db !== undefined) {
       // SAFETY: Setup owns this request-scoped value and stores it under the matching private key, preserving the generic contract on retrieval.
       requestCtx.db = db as DatabaseType
+
+      if (testDatabase === undefined) {
+        const disposer = databaseDisposer(db, config.disposeDatabase)
+
+        if (disposer !== undefined) {
+          requestCtx.disposeDb = disposer
+        }
+      }
     }
 
     if (config.auth?.client !== undefined) {
@@ -761,6 +783,7 @@ function createSetupMiddleware<
       : [
           pageCache<E>({
             version: config.version ?? '',
+            cacheQueryAllowlist: config.cacheQueryAllowlist,
           }),
         ]),
     setupServices,
@@ -794,11 +817,40 @@ function createSetupMiddleware<
   const prepareJob = (c: Context<E>): Promise<JobPreparation> => {
     useSetup(c, setup)
 
-    const failure = envRefusal(c.env) ?? prepareServices(c)
+    const envError = envRefusal(c.env)
 
-    if (failure !== undefined) return Promise.resolve({ failure })
+    if (envError !== undefined) return Promise.resolve({ failure: envError })
 
-    return bridge.prepare(c).then((release) => ({ release }))
+    let failure: Error | undefined
+
+    try {
+      failure = prepareServices(c)
+    } catch (error) {
+      return drainRequestBackground(c).then(() => {
+        throw error
+      })
+    }
+
+    if (failure !== undefined) {
+      return drainRequestBackground(c).then(() => ({ failure }))
+    }
+
+    return bridge.prepare(c).then(
+      (release) => ({
+        // oxlint-disable-next-line effecttsgo/async-function -- JobPreparation.release settles native Worker/Effect promises at the Hono boundary.
+        release: async () => {
+          try {
+            await release()
+          } finally {
+            await drainRequestBackground(c)
+          }
+        },
+      }),
+      (error: unknown) =>
+        drainRequestBackground(c).then(() => {
+          throw error
+        })
+    )
   }
 
   // A member's error is answered where it was thrown, so the members around

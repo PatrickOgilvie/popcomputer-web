@@ -51,4 +51,24 @@ describe('a malformed path parameter', () => {
     expect(malformed.status).toBe(404)
     expect(await pageOf(malformed)).toEqual(await pageOf(missing))
   })
+
+  test('rejects null bytes (%00) in text-column route params with 404 before running any action', async () => {
+    const app = new Hono()
+    const workspaces = sqliteTable('workspaces', { id: text('id').primaryKey(), slug: text('slug').notNull() })
+    let ran = false
+
+    effectRoutes(app, {
+      schema: { workspaces },
+      bindings: { workspace: routeBinding(workspaces, { public: true }) },
+    }).get('/workspaces/{workspace}', Effect.sync(() => {
+      ran = true
+
+      return new Response('found')
+    }))
+
+    const res = await app.request('/workspaces/ws%00bad', { headers: { Accept: 'application/json' } })
+
+    expect(res.status).toBe(404)
+    expect(ran).toBe(false)
+  })
 })

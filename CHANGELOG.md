@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.25.0] - 2026-12-20
+
+### Added
+
+- Per-job error isolation (`AggregateError` aggregation + optional `timeoutMs`) and shared tick layer preparation across named `routes.scheduled` entries sharing a cron expression.
+- `cacheQueryAllowlist` option on `pageCache` to prevent Workers Cache cardinality bloat on unallowlisted query strings.
+
 ## [1.24.1] - 2026-12-19
 
 ### Fixed

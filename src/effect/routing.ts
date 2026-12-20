@@ -4,7 +4,7 @@
  * Laravel-style routing with Effect handlers.
  */
 
-import { Cause, Context as EffectContext, Effect, Exit, Layer, ManagedRuntime, Option, Predicate, Schema as S, Scope } from 'effect'
+import { Cause, Context as EffectContext, Duration, Effect, Exit, Layer, ManagedRuntime, Option, Predicate, Schema as S, Scope } from 'effect'
 import { Context as HonoRequestContext } from 'hono'
 import type { Context as HonoContext, ExecutionContext, Hono, MiddlewareHandler, Env } from 'hono'
 import { renderErrorResponse, runEffectWithRuntime } from './handler.js'
@@ -54,14 +54,16 @@ import { AuthUserService, RequestService, type DatabaseService } from './service
 import { isGuard } from './guard.js'
 import { RouteRecords, routeModelsLayer, routeModelsOnce, type RouteModels } from './route-models.js'
 import { workBeganLayer } from './work-began.js'
-import type {
-  AuthService,
-  ExecutionContextService,
-  PageService,
-  RequestStateService,
-  ResponseFactoryService,
+import {
   BindingsService,
+  type AuthService,
+  type BindingsType,
+  type ExecutionContextService,
+  type PageService,
+  type RequestStateService,
+  type ResponseFactoryService,
 } from './services.js'
+import { readTestLayer } from './test-env.js'
 import {
   parseBindings,
   toHonoPath,
@@ -204,6 +206,7 @@ export interface ScheduledEvent {
 /** One named Cron Trigger entry for `routes.scheduled({ ... })`. */
 export interface ScheduleEntry<R = unknown, Err = unknown> {
   readonly cron: string
+  readonly timeoutMs?: number
   readonly run: (event: ScheduledEvent) => Effect.Effect<unknown, Err, R>
 }
 
@@ -215,10 +218,12 @@ export type NamedSchedules<
 > = {
   readonly [K in keyof T]: T[K] extends {
     readonly cron: string
+    readonly timeoutMs?: number
     readonly run: (event: ScheduledEvent) => Effect.Effect<unknown, infer Err, infer R>
   }
     ? {
         readonly cron: string
+        readonly timeoutMs?: number
         readonly run: (event: ScheduledEvent) => Effect.Effect<unknown, Err, R> & RunCheck<R | Needs, Services>
       }
     : never
@@ -937,6 +942,18 @@ export class EffectRouteBuilder<
 
     if ('failure' in prepared) throw prepared.failure
 
+    try {
+      return await this.runPreparedWithLayers(c, effect, layers)
+    } finally {
+      await prepared.release()
+    }
+  }
+
+  private async runPreparedWithLayers<A, Err, R>(
+    c: HonoRequestContext<E>,
+    effect: Effect.Effect<A, Err, R>,
+    layers: ReadonlyArray<Layer.Layer<never, AppError, never>>
+  ): Promise<A> {
     const requestLayer = openWebContext(c).requestLayer ?? Layer.empty
     let fullLayer: Layer.Layer<never, AppError, never> = Layer.mergeAll(
       requestLayer,
@@ -972,7 +989,6 @@ export class EffectRouteBuilder<
       exit = await runtime.runPromiseExit(job)
     } finally {
       await disposeRequestRuntime(c, runtime)
-      await prepared.release()
     }
 
     return jobResult(exit)
@@ -1076,14 +1092,120 @@ export class EffectRouteBuilder<
     }
 
     return async (event, env, executionCtx) => {
-      for (const [, entry] of entries) {
-        if (entry.cron !== event.cron) continue
+      const matching = entries.filter(([, entry]) => entry.cron === event.cron)
 
-        // SAFETY: the named-schedules overload verified RunCheck<R | Needs, Services> on each entry.
-        await this.run(
-          entry.run(event) as Effect.Effect<unknown, unknown, never> & RunCheck<Needs, Services>,
-          env,
-          executionCtx
+      if (matching.length === 0) return
+
+      const prepare = appJobs.get(this.app) as JobPreparer<E> | undefined
+      const failures: unknown[] = []
+
+      const observeOutside = async (
+        name: string,
+        cron: string,
+        error: unknown,
+        testServices?: EffectContext.Context<never>
+      ): Promise<void> => {
+        const baseLayer = Layer.succeed(BindingsService, (env ?? {}) as BindingsType)
+        const testLayer = testServices !== undefined ? Layer.succeedContext(testServices) : readTestLayer(env)
+        const layer = testLayer === undefined ? baseLayer : Layer.provideMerge(testLayer, baseLayer)
+
+        await Effect.runPromise(
+          observeOrLog(
+            {
+              source: 'user',
+              handling: 'unhandled',
+              kind: 'defect',
+              error,
+              metadata: { job: name, cron },
+            },
+            `Scheduled job ${name} (${cron}) failed`
+          ).pipe(Effect.provide(layer))
+        )
+      }
+
+      const executeEntry = async (
+        name: string,
+        entry: ScheduleEntry<unknown, unknown>,
+        runEffect: (effect: Effect.Effect<unknown, unknown, never>) => Promise<unknown>,
+        getTestServices?: () => EffectContext.Context<never> | undefined
+      ) => {
+        let reported = false
+
+        try {
+          const base = entry.run(event) as Effect.Effect<unknown, unknown, never>
+          const bounded = entry.timeoutMs === undefined ? base : base.pipe(Effect.timeout(Duration.millis(entry.timeoutMs)))
+          const job = bounded.pipe(
+            Effect.tapCause((cause) =>
+              Effect.andThen(
+                Effect.sync(() => {
+                  reported = true
+                }),
+                observeOrLog(
+                  {
+                    source: 'user',
+                    handling: 'unhandled',
+                    kind: 'defect',
+                    error: Cause.squash(cause),
+                    metadata: { job: name, cron: entry.cron },
+                  },
+                  `Scheduled job ${name} (${entry.cron}) failed`
+                )
+              )
+            )
+          )
+          await runEffect(job)
+        } catch (error) {
+          failures.push(error)
+          if (!reported) {
+            await observeOutside(name, entry.cron, error, getTestServices?.())
+          }
+        }
+      }
+
+      if (prepare === undefined) {
+        for (const [name, entry] of matching) {
+          await executeEntry(name, entry, (effect) =>
+            this.runThroughRequest(effect, env, executionCtx, this.layers)
+          )
+        }
+      } else {
+        const c = new HonoRequestContext<E>(new Request('http://localhost/'), { env, executionCtx })
+        let prepared: JobPreparation
+
+        try {
+          prepared = await prepare(c)
+        } catch (error) {
+          for (const [name, entry] of matching) {
+            await observeOutside(name, entry.cron, error, openWebContext(c).testServices)
+          }
+          throw error
+        }
+
+        if ('failure' in prepared) {
+          for (const [name, entry] of matching) {
+            await observeOutside(name, entry.cron, prepared.failure, openWebContext(c).testServices)
+          }
+          throw prepared.failure
+        }
+
+        try {
+          for (const [name, entry] of matching) {
+            await executeEntry(
+              name,
+              entry,
+              (effect) => this.runPreparedWithLayers(c, effect, this.layers),
+              () => openWebContext(c).testServices
+            )
+          }
+        } finally {
+          await prepared.release()
+        }
+      }
+
+      if (failures.length > 0) {
+        throw new AggregateError(
+          failures,
+          `${failures.length} scheduled job(s) failed for cron ${event.cron}`
         )
       }
     }

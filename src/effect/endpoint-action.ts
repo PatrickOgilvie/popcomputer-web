@@ -108,7 +108,10 @@ export function endpointAction<const Ep extends Endpoint, Err, R>(
     }
 
     if (body !== undefined) {
-      input.body = yield* validateRequest(body, { request: { order: ['body'] } })
+      input.body = yield* validateRequest(body, {
+        request: { order: ['body'] },
+        ...(spec.bodyLimit !== undefined ? { bodyLimit: spec.bodyLimit } : {}),
+      })
     }
 
     if (spec.headers !== undefined) {

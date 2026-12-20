@@ -396,7 +396,7 @@ function loadRecords(
 
     for (const binding of pending) {
       const raw = param(binding.param)
-      const value = raw ? S.decodeUnknownOption(binding.paramSchema)(raw) : Option.none()
+      const value = raw && !raw.includes('\0') ? S.decodeUnknownOption(binding.paramSchema)(raw) : Option.none()
 
       if (Option.isNone(value)) {
         refused = new NotFoundError({ resource: binding.param })

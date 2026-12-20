@@ -42,8 +42,14 @@ export function sensitive<Schema extends S.Top>(schema: Schema): Schema {
 // String Types
 // =============================================================================
 
+const NO_NULL_BYTES_MESSAGE = 'Must not contain null bytes.'
+
+const noNullBytes = S.makeFilter((value: string) => !value.includes('\0'), {
+  message: NO_NULL_BYTES_MESSAGE,
+})
+
 /**
- * Trims whitespace from a string.
+ * Trims whitespace from a string. Rejects null bytes.
  */
 export const trimmed = S.String.pipe(
   S.decodeTo(
@@ -52,24 +58,34 @@ export const trimmed = S.String.pipe(
       decode: (s) => s.trim(),
       encode: (s) => s,
     })
-  )
+  ),
+  S.check(noNullBytes)
 )
 
 /**
  * A nullable string that converts empty/whitespace-only strings to null.
- * Useful for optional text fields where empty input should be stored as null.
+ * Rejects null bytes. Useful for optional text fields where empty input should
+ * be stored as null.
  */
 export const nullableString = S.Unknown.pipe(
   S.decodeTo(
-    S.NullOr(S.String),
+    S.NullOr(S.String.check(noNullBytes)),
     SchemaTransformation.transformEffect({
-      decode: (value) => {
+      decode: (value, options) => {
         if (value === undefined || value === null) return Effect.succeed(null)
 
         if (S.is(S.String)(value)) {
-          const trimmed = value.trim()
+          if (value.includes('\0')) {
+            return Effect.fail(new SchemaIssue.InvalidValue(
+              { message: NO_NULL_BYTES_MESSAGE },
+              value,
+              options,
+            ))
+          }
 
-          return Effect.succeed(trimmed === '' ? null : trimmed)
+          const trimmedValue = value.trim()
+
+          return Effect.succeed(trimmedValue === '' ? null : trimmedValue)
         }
 
         if (S.is(S.Union([S.Finite, S.Boolean, S.BigInt]))(value)) {
@@ -79,6 +95,7 @@ export const nullableString = S.Unknown.pipe(
         return Effect.fail(new SchemaIssue.InvalidValue(
           { message: 'Expected a string or scalar value' },
           value,
+          options,
         ))
       },
       encode: Effect.succeed,
@@ -87,17 +104,10 @@ export const nullableString = S.Unknown.pipe(
 ).pipe(S.withDecodingDefaultTypeKey(Effect.succeed(null)))
 
 /**
- * A required string that is trimmed. Empty strings fail validation.
+ * A required string that is trimmed. Empty strings and null bytes fail validation.
  */
-export const requiredString = S.String.pipe(
-  S.decodeTo(
-    S.String,
-    SchemaTransformation.transform({
-      decode: (s) => s.trim(),
-      encode: (s) => s,
-    })
-  ),
-  S.check(S.isMinLength(1, { message: 'This field is required' }))
+export const requiredString = trimmed.check(
+  S.isMinLength(1, { message: 'This field is required' })
 )
 
 /**
@@ -105,15 +115,7 @@ export const requiredString = S.String.pipe(
  * blank or missing, such as a radio group left unselected.
  */
 export const required = (message = 'This field is required') =>
-  S.String.pipe(
-    S.decodeTo(
-      S.String,
-      SchemaTransformation.transform({
-        decode: (s) => s.trim(),
-        encode: (s) => s,
-      })
-    ),
-    S.check(S.isMinLength(1, { message })),
+  trimmed.check(S.isMinLength(1, { message })).pipe(
     S.annotateKey({ messageMissingKey: message })
   )
 
@@ -428,7 +430,7 @@ export const email = S.String.pipe(
       encode: (s) => s,
     })
   ),
-  S.check(S.isPattern(EMAIL_PATTERN, { message: 'Invalid email address' }))
+  S.check(noNullBytes, S.isPattern(EMAIL_PATTERN, { message: 'Invalid email address' }))
 )
 
 /**
@@ -436,7 +438,7 @@ export const email = S.String.pipe(
  */
 export const nullableEmail = S.Unknown.pipe(
   S.decodeTo(
-    S.NullOr(S.String),
+    S.NullOr(S.String.check(noNullBytes)),
     SchemaTransformation.transformEffect({
       decode: (value, options) => {
         if (value === undefined || value === null) return Effect.succeed(null)
@@ -444,6 +446,12 @@ export const nullableEmail = S.Unknown.pipe(
         if (!S.is(S.String)(value)) {
           return Effect.fail(
             new SchemaIssue.InvalidValue({ message: 'Expected a string' }, value, options)
+          )
+        }
+
+        if (value.includes('\0')) {
+          return Effect.fail(
+            new SchemaIssue.InvalidValue({ message: NO_NULL_BYTES_MESSAGE }, value, options)
           )
         }
 
@@ -481,7 +489,7 @@ export const url = S.String.pipe(
       encode: (s) => s,
     })
   ),
-  S.check(S.makeFilter(isWebUrl, { message: WEB_URL_MESSAGE }))
+  S.check(noNullBytes, S.makeFilter(isWebUrl, { message: WEB_URL_MESSAGE }))
 )
 
 /**
@@ -489,7 +497,7 @@ export const url = S.String.pipe(
  */
 export const nullableUrl = S.Unknown.pipe(
   S.decodeTo(
-    S.NullOr(S.String),
+    S.NullOr(S.String.check(noNullBytes)),
     SchemaTransformation.transformEffect({
       decode: (value, options) => {
         if (value === undefined || value === null) return Effect.succeed(null)
@@ -497,6 +505,12 @@ export const nullableUrl = S.Unknown.pipe(
         if (!S.is(S.String)(value)) {
           return Effect.fail(
             new SchemaIssue.InvalidValue({ message: 'Expected a string' }, value, options)
+          )
+        }
+
+        if (value.includes('\0')) {
+          return Effect.fail(
+            new SchemaIssue.InvalidValue({ message: NO_NULL_BYTES_MESSAGE }, value, options)
           )
         }
 

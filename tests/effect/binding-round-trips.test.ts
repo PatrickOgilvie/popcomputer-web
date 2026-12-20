@@ -263,6 +263,9 @@ describe('on Postgres, which has no batch', () => {
 
     routes
       .get('/orgs/{organization:slug}/projects/{project}', showProject)
+      .get('/orgs-raw/{organization:slug}/projects/{project}', showProject, {
+        params: S.Struct({ organization: S.String, project: S.String }),
+      })
       .get('/orgs/{organization:slug}/projects/{project}/tasks/{task}', showTask)
       .get('/folders/{folder}/folders/{subfolder}', showSubfolder)
 
@@ -290,5 +293,13 @@ describe('on Postgres, which has no batch', () => {
     ]) {
       expect(`${path} ${(await get(path)).status}`).toBe(`${path} 404`)
     }
+  })
+
+  test('rejects null bytes (%00) in route-model path parameters with 404 instead of querying Postgres (500)', async () => {
+    const get = await createPostgresApp()
+
+    expect(await get('/orgs/acme%00bad/projects/1')).toEqual({ status: 404, body: undefined })
+    expect(await get('/orgs-raw/acme%00bad/projects/1')).toEqual({ status: 404, body: undefined })
+    expect(await get('/orgs/acme/projects/1/tasks/1%00bad')).toEqual({ status: 404, body: undefined })
   })
 })

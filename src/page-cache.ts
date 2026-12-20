@@ -86,6 +86,8 @@ const IGNORED_COOKIE_PREFIXES = [
   '_cfuvid',
   'cf_clearance',
   '__cflb',
+  '__pop_',
+  '__Host-pop_',
 ]
 
 /** The subset of Cloudflare's Cache API the page cache uses. */
@@ -119,6 +121,8 @@ export interface PageCacheOptions {
   readonly sessionCookie?: string
   /** The cache to use. Defaults to `caches.default` when the runtime has one. */
   readonly store?: PageCacheStore
+  /** Query parameter names permitted in cache keys. Any other query string skips caching. */
+  readonly cacheQueryAllowlist?: ReadonlyArray<string> | ReadonlySet<string>
 }
 
 /**
@@ -253,6 +257,9 @@ export function privateByDefault<E extends Env>(): MiddlewareHandler<E> {
  * webServices() so database and auth setup is skipped on a hit.
  */
 export function pageCache<E extends Env>(options: PageCacheOptions): MiddlewareHandler<E> {
+  const allowedQueryParams: ReadonlySet<string> | undefined =
+    options.cacheQueryAllowlist === undefined ? undefined : new Set(options.cacheQueryAllowlist)
+
   // oxlint-disable-next-line effecttsgo/async-function -- Hono middleware and the Cache API use native next()/Response promises.
   return createMiddleware<E>(async (c, next) => {
     // setupWeb's settings name the session cookie; a stack composed by hand
@@ -284,6 +291,15 @@ export function pageCache<E extends Env>(options: PageCacheOptions): MiddlewareH
     const variant = requestVariant(c)
 
     if (variant === undefined || !isCacheableRequest(c, version, variant)) {
+      await next()
+      markResponse(c, 'BYPASS')
+
+      return
+    }
+
+    const queryAllowed = hasAllowedQueryString(c.req.url, allowedQueryParams)
+
+    if (!queryAllowed) {
       await next()
       markResponse(c, 'BYPASS')
 
@@ -324,7 +340,7 @@ export function pageCache<E extends Env>(options: PageCacheOptions): MiddlewareH
       return
     }
 
-    if (!shouldStore(c, state)) {
+    if (!shouldStore(c, state, queryAllowed)) {
       if (state.routeAllowsDefault && isPageResponse(c.res.headers)) {
         markResponse(c, 'DYNAMIC')
       }
@@ -519,11 +535,35 @@ async function matchQuietly(store: PageCacheStore, key: Request): Promise<Respon
   }
 }
 
-function shouldStore<E extends Env>(c: Context<E>, state: PageCacheState): boolean {
+function hasAllowedQueryString(
+  rawUrl: string,
+  allowed: ReadonlySet<string> | undefined,
+): boolean {
+  const url = new URL(rawUrl)
+
+  if (url.search === '') {
+    return true
+  }
+
+  if (allowed === undefined || allowed.size === 0) {
+    return false
+  }
+
+  for (const key of url.searchParams.keys()) {
+    if (!allowed.has(key)) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function shouldStore<E extends Env>(c: Context<E>, state: PageCacheState, queryAllowed: boolean): boolean {
   const response = c.res
   const vary = response.headers.get('Vary')
 
   return (
+    queryAllowed &&
     state.routeAllowsDefault &&
     !keptFrom(c, 'page') &&
     openWebContext(c).authUser === undefined &&
