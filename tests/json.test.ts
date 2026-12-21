@@ -7,14 +7,14 @@
  */
 
 import { describe, expect, test } from 'bun:test'
-import { Effect, Schema as S } from 'effect'
+import { Effect, Layer, Schema as S, SchemaAST } from 'effect'
 import { Hono } from 'hono'
 import { setupWeb } from '../src/setup.js'
 import { action } from '../src/effect/action.js'
 import { httpError, ifChanged, json } from '../src/effect/responses.js'
 import { HttpError } from '../src/effect/errors.js'
-import { readError, readJson } from '../src/testing.js'
-import { errorResponseWith } from '../src/schema.js'
+import { readError, readJson, testEnv } from '../src/testing.js'
+import { ErrorResponse, errorResponseWith } from '../src/schema.js'
 
 const Evaluation = S.Struct({ flag: S.String, enabled: S.Boolean, evaluatedAt: S.Date })
 const ShortOfStock = S.Struct({
@@ -67,6 +67,45 @@ describe('readError', () => {
     const res = await createApp().request('/page', { headers: { Accept: 'text/html' } })
 
     await expect(readError(res)).rejects.toThrow('sends Accept: application/json, gets the JSON envelope.')
+  })
+
+  test('ErrorResponse uses no optional index signatures (required by effect >= 4.0.7)', () => {
+    const optionalIndexPaths: string[] = []
+    const visited = new Set<SchemaAST.AST>()
+
+    const walk = (node: SchemaAST.AST, path: string): void => {
+      if (visited.has(node)) return
+      visited.add(node)
+
+      if (node._tag === 'Objects') {
+        for (const prop of node.propertySignatures) {
+          walk(prop.type, path === '' ? String(prop.name) : `${path}.${String(prop.name)}`)
+        }
+        for (const index of node.indexSignatures) {
+          const isOpt = SchemaAST.isOptional(index.type) ||
+            (index.type.encoding !== undefined && SchemaAST.isOptional(SchemaAST.toEncoded(index.type)))
+          if (isOpt) optionalIndexPaths.push(path)
+          walk(index.type, `${path}[]`)
+        }
+      } else if (node._tag === 'Arrays') {
+        for (const el of node.elements) walk(el, `${path}[]`)
+        for (const rest of node.rest) walk(rest, `${path}[]`)
+      } else if (node._tag === 'Union') {
+        for (const member of node.types) walk(member, path)
+      } else if (node._tag === 'Suspend') {
+        walk(node.thunk(), path)
+      }
+    }
+
+    walk(ErrorResponse.ast, '')
+    expect(optionalIndexPaths).toEqual([])
+  })
+
+  test('decodes a development error envelope carrying request headers', async () => {
+    const res = await createApp().request('/page', { headers: { Accept: 'application/json' } }, testEnv(Layer.empty))
+    const body = await readError(res)
+
+    expect(body.context?.request?.headers).toEqual({ accept: 'application/json' })
   })
 })
 

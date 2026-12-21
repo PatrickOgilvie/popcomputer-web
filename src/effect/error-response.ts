@@ -20,7 +20,7 @@ const ErrorContext = S.Struct({
   })),
   request: S.optionalKey(S.Struct({
     url: S.String,
-    headers: S.Record(S.String, S.optional(S.String)),
+    headers: S.Record(S.String, S.String),
   })),
 })
 
