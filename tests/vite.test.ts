@@ -237,7 +237,19 @@ describe('reloadWorkerModules', () => {
       environments: { worker: { optimizeDeps: { noDiscovery: false } } },
     }, 'serve')
     // Entries a Worker never imports, which do not bundle for one.
-    const elsewhere = ['./react', './lint', './fence', './testing', './fuzz', './vite']
+    const elsewhere = [
+      './react',
+      './lint',
+      './lint/anti-slop',
+      './lint/test-slop',
+      './lint/effect-strict',
+      './lint/ui-craft',
+      './audit',
+      './fence',
+      './testing',
+      './fuzz',
+      './vite',
+    ]
 
     expect(environments.worker.optimizeDeps.include).toEqual(
       Object.keys(exports).filter((entry) => !elsewhere.includes(entry)).map((entry) => `@popcomputer/web${entry.slice(1)}`)

@@ -21,9 +21,23 @@
 import type { Context } from 'hono'
 import { getCookie } from 'hono/cookie'
 import { serialize } from 'hono/utils/cookie'
-import { Data, Option, Result, Schema as S } from 'effect'
+import { Clock, Context as EffectContext, Data, Option, Result, Schema as S } from 'effect'
 import { step, type Table } from './machine.js'
+import { openWebContext } from './request-context.js'
 import type { PagePropValue } from './types.js'
+
+/**
+ * Whether a request is a speculative prefetch or prerender (`Purpose: prefetch`
+ * or modern `Sec-Purpose: prefetch` / `prefetch;prerender`), which must not
+ * consume or clear flash data.
+ */
+export function isPrefetchRequest(header: (name: string) => string | undefined): boolean {
+  const purpose = (header('Purpose') ?? '').toLowerCase()
+  if (purpose.includes('prefetch')) return true
+
+  const secPurpose = (header('Sec-Purpose') ?? '').toLowerCase()
+  return secPurpose.includes('prefetch') || secPurpose.includes('prerender')
+}
 
 /** Field errors, or field errors under the error bags of named forms. */
 export type FlashErrors = Readonly<Record<string, string | Readonly<Record<string, string>>>>
@@ -212,7 +226,10 @@ const unshown = (pending: MutableFlash, shown: FlashedPageData): MutableFlash =>
 })
 
 /** Open the flash store for a request. `pages` says whether the application has any page to show. */
-export function openFlash(c: Context, options: { readonly pages?: boolean } = {}): FlashStore {
+export function openFlash(
+  c: Context,
+  options: { readonly pages?: boolean; readonly now?: () => number } = {}
+): FlashStore {
   const url = new URL(c.req.url)
   const secure = url.protocol === 'https:'
   // The address of the page this request is for, as a redirect names it.
@@ -231,15 +248,37 @@ export function openFlash(c: Context, options: { readonly pages?: boolean } = {}
   }
   const name = secure ? SECURE_COOKIE : COOKIE
   const raw = getCookie(c, name)
-  // An Inertia prefetch is not a visit: it leaves flash data for the visit.
-  const prefetch = c.req.header('Purpose') === 'prefetch'
+  // An Inertia or browser prefetch is not a visit: it leaves flash data for the visit.
+  const prefetch = isPrefetchRequest((headerName) => c.req.header(headerName))
+
+  const currentNow = (): number => {
+    if (options.now !== undefined) return options.now()
+
+    const services = openWebContext(c).testServices
+    if (services !== undefined) {
+      return EffectContext.get(services, Clock.Clock).currentTimeMillisUnsafe()
+    }
+
+    // oxlint-disable-next-line effecttsgo/global-date -- A cookie's lifetime runs on the browser's clock outside Effect tests.
+    return Date.now()
+  }
 
   const decoded = raw === undefined ? Option.none() : decodeStored(fromBase64Url(raw))
-  const cookie: FlashCookie = raw === undefined
-    ? FlashCookie.Empty()
-    // oxlint-disable-next-line effecttsgo/global-date -- A cookie's lifetime runs on the browser's clock, as session-cookies.ts reads it.
-    : Option.match(decoded, { onNone: () => FlashCookie.Unreadable(), onSome: (value) => FlashCookie.Holding({ data: dataAt(value, Date.now()) }) })
-  const held = cookie._tag === 'Holding' ? cookie.data : empty()
+  let resolvedCookie: FlashCookie | undefined
+  const cookieState = (): FlashCookie => {
+    if (resolvedCookie !== undefined) return resolvedCookie
+
+    resolvedCookie = raw === undefined
+      ? FlashCookie.Empty()
+      : Option.match(decoded, { onNone: () => FlashCookie.Unreadable(), onSome: (value) => FlashCookie.Holding({ data: dataAt(value, currentNow()) }) })
+
+    return resolvedCookie
+  }
+  const heldData = (): MutableFlash => {
+    const state = cookieState()
+
+    return state._tag === 'Holding' ? state.data : empty()
+  }
   const pending = empty()
   let shown: FlashedPageData | undefined
   // Once the answer's cookie is written, a page rendered after it, such as
@@ -248,13 +287,14 @@ export function openFlash(c: Context, options: { readonly pages?: boolean } = {}
   let written = false
 
   const serialized = (next: MutableFlash): string => {
-    const fitting = withinBudget(next)
+    const until = hasFields(next) ? currentNow() + MAX_AGE_SECONDS * 1000 : undefined
+    const fitting = withinBudget(next, MAX_COOKIE_BYTES, until)
 
     return hasData(fitting)
       // The history's clear waits for the page that applies it, however
       // long: until the browser closes, as the tab's key does. Data beside it
       // still ends in a minute, by the time the cookie holds.
-      ? serialize(name, toBase64Url(stored(fitting, hasFields(fitting) ? serializedUntil() : undefined)), {
+      ? serialize(name, toBase64Url(stored(fitting, hasFields(fitting) ? until : undefined)), {
           path: '/',
           httpOnly: true,
           secure,
@@ -292,6 +332,8 @@ export function openFlash(c: Context, options: { readonly pages?: boolean } = {}
     take() {
       if (written) return empty()
 
+      const held = heldData()
+
       // Held fields show on the page they are for; the history's clear on any.
       shown = prefetch
         ? merged(empty(), pending)
@@ -312,7 +354,7 @@ export function openFlash(c: Context, options: { readonly pages?: boolean } = {}
             ? FlashEvent.Redirect({ pending: left, here, to: addressOf(answer.location) })
             : FlashEvent.Other({ pending: left })
 
-      return Result.match(step(flashCookieTable, cookie, event), {
+      return Result.match(step(flashCookieTable, cookieState(), event), {
         // SAFETY of the table: no cell refuses.
         onFailure: (refused) => {
           throw refused
@@ -324,11 +366,6 @@ export function openFlash(c: Context, options: { readonly pages?: boolean } = {}
     },
   }
 }
-
-/** When flash data written now ends. */
-const serializedUntil = (): number =>
-  // oxlint-disable-next-line effecttsgo/global-date -- A cookie's lifetime runs on the browser's clock, as session-cookies.ts reads it.
-  Date.now() + MAX_AGE_SECONDS * 1000
 
 const hasFields = (data: MutableFlash): boolean =>
   Object.keys(data.errors).length > 0 || Object.keys(data.flash).length > 0
@@ -353,9 +390,9 @@ function stored(data: MutableFlash, until?: number): string {
  * `maxBytes`, clearing the history before either. Field errors that do not all
  * fit go in order, as many as do, with a form error saying the rest did not.
  */
-export function withinBudget(data: MutableFlash, maxBytes = MAX_COOKIE_BYTES): MutableFlash {
+export function withinBudget(data: MutableFlash, maxBytes = MAX_COOKIE_BYTES, until?: number): MutableFlash {
   const fits = (candidate: MutableFlash) =>
-    toBase64Url(stored(candidate)).length <= maxBytes
+    toBase64Url(stored(candidate, hasFields(candidate) ? until : undefined)).length <= maxBytes
 
   if (fits(data)) return data
 

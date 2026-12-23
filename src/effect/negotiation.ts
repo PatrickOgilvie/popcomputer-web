@@ -11,10 +11,11 @@
 export function wantsJson(header: (name: string) => string | undefined): boolean {
   if (header('X-Inertia') === 'true') return false
 
-  const accept = header('Accept') ?? ''
+  const accept = (header('Accept') ?? '').toLowerCase()
+  const contentType = (header('Content-Type') ?? '').toLowerCase()
 
   if (accept.includes('application/json')) return true
-  if ((header('Content-Type') ?? '').includes('application/json')) return true
+  if (contentType.includes('application/json')) return true
   if (accept.includes('text/html')) return false
 
   return accept !== '' || header('Authorization') !== undefined

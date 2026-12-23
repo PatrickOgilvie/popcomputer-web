@@ -191,6 +191,17 @@ describe('setupWeb verifies origins by default', () => {
     expect((await post('Bearer key')).status).toBe(200)
   })
 
+  test("refuses another site's post when Authorization is empty, whitespace, or has no credentials", async () => {
+    const post = (authorization: string) => appWith().request('/projects', {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example', Cookie: 'better-auth.session_token=signed-in', Authorization: authorization },
+    })
+
+    for (const authorization of ['', '   ', 'Bearer', 'Bearer   ', 'Token']) {
+      expect({ authorization, status: (await post(authorization)).status }).toEqual({ authorization, status: 403 })
+    }
+  })
+
   test('verifyOrigin: false turns the check off', async () => {
     const res = await appWith({ verifyOrigin: false }).request('/projects', { method: 'POST', headers: { Origin: 'https://evil.example' } })
 

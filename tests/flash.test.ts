@@ -16,7 +16,7 @@ import { back, flash, invalid, redirect, redirectNow, render } from '../src/effe
 import { positiveInt, requiredString } from '../src/effect/schema.js'
 import { validateRequest } from '../src/effect/validation.js'
 import { ValidationError } from '../src/effect/errors.js'
-import { readError, readErrorPage, readPage, testBrowser } from '../src/testing.js'
+import { readError, readErrorPage, readPage, testBrowser, testClock, testEnv } from '../src/testing.js'
 
 const CreateProject = S.Struct({ name: requiredString })
 
@@ -147,6 +147,58 @@ describe('a failed form submission', () => {
     expect((await prefetch.json()).props.errors).toEqual({})
     expect(prefetch.headers.getSetCookie()).toEqual([])
     expect(Object.keys((await visit.json()).props.errors)).toEqual(['name'])
+  })
+
+  test('leaves the errors for the visit when a browser sends Sec-Purpose: prefetch', async () => {
+    const app = createApp()
+    const cookie = flashCookie(await submit(app, { name: '' }))
+
+    const prefetch = await app.request('/projects/new', { headers: { ...page, 'Sec-Purpose': 'prefetch', Cookie: cookie } })
+    const prerender = await app.request('/projects/new', { headers: { ...page, 'Sec-Purpose': 'prefetch;prerender', Cookie: cookie } })
+    const visit = await app.request('/projects/new', { headers: { ...page, Cookie: cookie } })
+
+    expect((await prefetch.json()).props.errors).toEqual({})
+    expect(prefetch.headers.getSetCookie()).toEqual([])
+    expect((await prerender.json()).props.errors).toEqual({})
+    expect(prerender.headers.getSetCookie()).toEqual([])
+    expect(Object.keys((await visit.json()).props.errors)).toEqual(['name'])
+  })
+
+  test('keeps the encoded flash cookie within the 3800-byte budget after adding until', async () => {
+    const app = new Hono()
+    const { routes } = setupWeb(app, { version: '1', render: (p) => JSON.stringify(p) })
+    routes
+      .get('/form', action(render('Form')))
+      .post('/form', action(Effect.fail(new ValidationError({
+        // 2795 chars fits <= 3800 bytes before `until` is appended (3799 bytes),
+        // and would overflow to 3828 bytes unless withinBudget accounts for `until`.
+        errors: { a: 'x'.repeat(2795) },
+        redirectTo: '/form',
+      }))))
+
+    const failed = await app.request('/form', { method: 'POST', headers: page })
+    const cookieValue = flashCookie(failed).split('=').slice(1).join('=')
+
+    expect(cookieValue.length).toBeGreaterThan(0)
+    expect(cookieValue.length).toBeLessThanOrEqual(3800)
+  })
+
+  test('expires flashed data according to testClock()', async () => {
+    const app = createApp()
+    const time = await testClock(new Date('2026-03-01T09:00:00Z'))
+    const env = testEnv(time.layer)
+
+    const created = await app.request('/projects', {
+      method: 'POST',
+      headers: { ...page, 'Content-Type': 'application/json', Referer: 'http://localhost/projects/new' },
+      body: JSON.stringify({ name: 'Apollo' }),
+    }, env)
+    const cookie = flashCookie(created)
+
+    await time.advance('2 minutes')
+
+    const index = await app.request('/projects', { headers: { ...page, Cookie: cookie } }, env)
+    expect((await index.json()).flash).toEqual({})
   })
 
   test('uses a __Host- cookie over HTTPS, which subdomains cannot set', async () => {

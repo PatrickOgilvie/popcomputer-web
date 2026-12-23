@@ -67,6 +67,8 @@ describe('the page to return to after signing in', () => {
     expect(await from('http://localhost/login?redirect=%2Fprojects%2Fp1')).toBe('/projects/p1')
     expect(await from('https://evil.test/login?redirect=%2Fprojects%2Fp1')).toBe('/home')
     expect(await from('http://localhost/login?redirect=%2F%2Fevil.test')).toBe('/home')
+    expect(await from('http://localhost/login?redirect=%2F%252F%252Fevil.test')).toBe('/home')
+    expect(await from('http://localhost/login?redirect=%2F%255Cevil.test')).toBe('/home')
   })
 })
 

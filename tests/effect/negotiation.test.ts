@@ -22,6 +22,9 @@ describe('wantsJson', () => {
     ['fetch with its default Accept', { Accept: '*/*' }, true],
     ['an API client authenticating with a bearer token', { Authorization: 'Bearer key' }, true],
     ['a bearer request asking for HTML', { Authorization: 'Bearer key', Accept: 'text/html' }, false],
+    ['a browser visit with uppercase Accept', { Accept: 'TEXT/HTML' }, false],
+    ['a JSON request with uppercase Accept', { Accept: 'APPLICATION/JSON' }, true],
+    ['a JSON body with uppercase Content-Type over an HTML Accept', { Accept: 'text/html', 'Content-Type': 'APPLICATION/JSON' }, true],
     ['a request with neither', {}, false],
   ])('%s', (_name, values, expected) => {
     expect(wantsJson(headers(values))).toBe(expected)

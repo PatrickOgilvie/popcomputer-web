@@ -17,7 +17,7 @@ import { HEADERS, RENDER_MODE_HEADER } from './types.js'
 import { observeOrLog } from './effect/error-observer.js'
 import { reportThrough } from './effect/report.js'
 import { openWebContext, visitorOf } from './request-context.js'
-import { openFlash } from './flash.js'
+import { isPrefetchRequest, openFlash } from './flash.js'
 import { applyDefaultCacheControl, observedRequestContext } from './page-cache.js'
 import { recordPrivacy } from './privacy.js'
 import { ConfigurationError } from './effect/errors.js'
@@ -141,9 +141,9 @@ export function web(config: WebConfig): MiddlewareHandler {
     const sharedProps: Record<string, LazyPageProp> = {}
     const errors: ValidationErrorBag = {}
     const flash = openFlash(c, { pages: config.render !== undefined })
-    // An Inertia prefetch, which the client keeps and shows only if that URL
+    // An Inertia or browser prefetch, which the client keeps and shows only if that URL
     // is visited.
-    const prefetch = c.req.header('Purpose') === 'prefetch'
+    const prefetch = isPrefetchRequest((headerName) => c.req.header(headerName))
 
     const getVersion = () =>
       config.version instanceof Function ? config.version() : config.version ?? ''

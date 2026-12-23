@@ -1599,4 +1599,65 @@ describe('kvCache', () => {
     expect([...values.keys()].sort()).toEqual(['audit:1', 'user:1'])
     expect(values.get('user:1')).toBe('audit of user 1')
   })
+
+  it("cacheInvalidatePrefix('') preserves internal tag generations and invalidation markers", async () => {
+    const { layer, store } = makeTestCache()
+
+    await Effect.gen(function* () {
+      yield* cache('item:1', Effect.succeed('v1'), S.String, { ttl: Duration.minutes(5), tags: ['items:1'] })
+      yield* cacheInvalidate('item:2')
+      expect(store.has('popweb:tag:items:1')).toBe(true)
+      expect(store.has('popweb:gone:item:2')).toBe(true)
+
+      yield* cacheInvalidatePrefix('')
+
+      expect(store.has('item:1')).toBe(false)
+      expect(store.has('popweb:tag:items:1')).toBe(true)
+      expect(store.has('popweb:gone:item:2')).toBe(true)
+    }).pipe(Effect.provide(layer), Effect.runPromise)
+  })
+
+  it('cacheInvalidate and cacheInvalidatePrefix wait for a transaction to commit and drop on rollback', async () => {
+    const { layer, store } = makeTestCache()
+    const { holdUntilCommit } = await import('../src/effect/commit.js')
+
+    await Effect.gen(function* () {
+      yield* cacheSet('k:1', 'v1', S.String, { ttl: Duration.minutes(5) })
+      yield* cacheSet('p:1', 'v1', S.String, { ttl: Duration.minutes(5) })
+
+      // Rolled-back transaction must NOT invalidate cached entries.
+      const rolledBack = holdUntilCommit(Effect.gen(function* () {
+        yield* cacheInvalidate('k:1')
+        yield* cacheInvalidatePrefix('p:')
+        expect(store.has('k:1')).toBe(true)
+        expect(store.has('p:1')).toBe(true)
+      }))
+      yield* rolledBack.held
+      expect(store.has('k:1')).toBe(true)
+      expect(store.has('p:1')).toBe(true)
+
+      // Committed transaction runs both invalidations on release.
+      yield* rolledBack.release
+      expect(store.has('k:1')).toBe(false)
+      expect(store.has('p:1')).toBe(false)
+    }).pipe(Effect.provide(layer), Effect.runPromise)
+  })
+
+  it('version: true handles BigInt literal schemas without crashing and varies on custom refinements', async () => {
+    const { layer, store } = makeTestCache()
+
+    const BigLit = S.Struct({ kind: S.Literal(1n) })
+    const Even = S.Number.check(S.makeFilter((n) => n % 2 === 0))
+    const Odd = S.Number.check(S.makeFilter((n) => n % 2 !== 0))
+
+    await Effect.gen(function* () {
+      const big = yield* cache('big:1', Effect.succeed({ kind: 1n as const }), BigLit, { ttl: Duration.minutes(5), version: true })
+      expect(big.kind).toBe(1n)
+
+      yield* cacheSet('parity', 2, Even, { ttl: Duration.minutes(5), version: true })
+      const oddRead = yield* cacheGet('parity', Odd, { version: true })
+      expect(Option.isNone(oddRead)).toBe(true)
+      expect([...store.keys()].filter((k) => k.endsWith(':parity')).length).toBe(1)
+    }).pipe(Effect.provide(layer), Effect.runPromise)
+  })
 })

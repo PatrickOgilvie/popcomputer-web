@@ -151,6 +151,24 @@ export function verifyOrigin<E extends Env>(
  * cookie: a browser resends the credentials it cached for the origin, as
  * behind a Basic-auth staging gate, with a form another site posts.
  */
+/**
+ * Whether `Authorization` carries a non-browser credential (such as
+ * `Bearer <token>`): a non-empty scheme that browsers do not attach
+ * automatically, followed by non-empty credentials. Empty, whitespace-only, or
+ * tokenless headers (e.g. `""`, `"   "`, `"Bearer"`) still require origin checks.
+ */
+function isNonBrowserAuthorization(authorization: string | undefined): boolean {
+  if (authorization === undefined) return false
+
+  const trimmed = authorization.trim()
+  if (trimmed === '' || BROWSER_AUTHORIZATION.test(trimmed)) return false
+
+  const space = trimmed.search(/[ \t]/)
+  if (space === -1) return false
+
+  return trimmed.slice(space + 1).trim().length > 0
+}
+
 export function originRefusal<E extends Env>(c: Context<E>, config: VerifyOriginConfig = {}): string | undefined {
   const methods = new Set(
     (config.methods ?? [...UNSAFE_METHODS]).map((m) => m.toUpperCase())
@@ -158,9 +176,7 @@ export function originRefusal<E extends Env>(c: Context<E>, config: VerifyOrigin
 
   if (!methods.has(c.req.method.toUpperCase())) return undefined
 
-  const authorization = c.req.header('Authorization')
-
-  if (authorization !== undefined && !BROWSER_AUTHORIZATION.test(authorization)) return undefined
+  if (isNonBrowserAuthorization(c.req.header('Authorization'))) return undefined
 
   const requestOrigin = originOf(c.req.url)
 

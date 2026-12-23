@@ -199,13 +199,27 @@ const hashString = (str: string): string => {
   return (hash >>> 0).toString(36)
 }
 
+/** Whether a store key is internal cache metadata rather than a user entry. */
+const isInternalCacheKey = (key: string): boolean =>
+  key.startsWith('popweb:tag:') || key.startsWith('popweb:gone:')
+
 /**
  * Generate a version string from a schema's AST.
- * The hash changes when the schema structure changes.
+ * The hash changes when the schema structure or filter refinements change,
+ * and safely handles BigInt literals and circular `Schema.suspend` ASTs.
  */
 const hashSchema = <V>(schema: CacheSchema<V>): string => {
-  // Stringify the AST - this captures the schema structure
-  const astString = JSON.stringify(schema.ast)
+  const seen = new WeakSet<object>()
+  const astString = JSON.stringify(schema.ast, (_key, value: unknown) => {
+    if (typeof value === 'bigint') return `${value}n`
+    if (typeof value === 'function') return value.toString()
+    if (value !== null && typeof value === 'object') {
+      if (seen.has(value)) return '[Circular]'
+      seen.add(value)
+    }
+
+    return value
+  })
 
   return hashString(astString)
 }
@@ -644,7 +658,7 @@ export const cacheInvalidate = <V = unknown>(
   key: string,
   options?: CacheInvalidateOptions<V>
 ): Effect.Effect<void, never, CacheService> =>
-  Effect.gen(function* () {
+  afterCommit(Effect.gen(function* () {
     const cacheService = yield* CacheService
 
     const effectiveKey = options
@@ -659,11 +673,12 @@ export const cacheInvalidate = <V = unknown>(
   }).pipe(
     Effect.catchTag('CacheError', reportInvalidationFailure('invalidate')),
     Effect.withSpan('Web.cacheInvalidate')
-  )
+  ))
 
 /**
  * Invalidate all cache keys with a given prefix. A store that fails is
- * reported, as for `cacheInvalidate`.
+ * reported, as for `cacheInvalidate`. Internal tag generations and
+ * invalidation markers are never deleted.
  *
  * @example
  * ```typescript
@@ -673,7 +688,7 @@ export const cacheInvalidate = <V = unknown>(
 export const cacheInvalidatePrefix = (
   prefix: string
 ): Effect.Effect<void, never, CacheService> =>
-  Effect.gen(function* () {
+  afterCommit(Effect.gen(function* () {
     const cacheService = yield* CacheService
     let cursor: string | undefined = undefined
 
@@ -684,8 +699,10 @@ export const cacheInvalidatePrefix = (
         cursor?: string
       } = yield* cacheService.list({ prefix, cursor })
 
+      const userKeys = page.keys.filter((key) => !isInternalCacheKey(key.name))
+
       yield* Effect.forEach(
-        page.keys,
+        userKeys,
         (key) => cacheService.delete(key.name),
         { concurrency: 10 }
       )
@@ -699,7 +716,7 @@ export const cacheInvalidatePrefix = (
   }).pipe(
     Effect.catchTag('CacheError', reportInvalidationFailure('invalidatePrefix')),
     Effect.withSpan('Web.cacheInvalidatePrefix')
-  )
+  ))
 
 /**
  * Give each tag a cached entry uses a new generation, so every entry `cache`

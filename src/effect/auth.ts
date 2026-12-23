@@ -172,7 +172,8 @@ function parseUrl(value: string | undefined): URL | undefined {
  * `/%2e//host` resolves to `//host`, which `sameOriginReferer` refuses too.
  */
 function isLocalPath(value: string): boolean {
-  return value.startsWith('/') && !value.startsWith('//') && !value.startsWith('/\\') && !/[\u0000-\u001f]/.test(value) &&
+  return value.startsWith('/') && !value.startsWith('//') && !value.startsWith('/\\') &&
+    !/^\/(%2f|%5c)/i.test(value) && !/[\u0000-\u001f]/.test(value) &&
     !new URL(value, 'https://localhost').pathname.startsWith('//')
 }
 
