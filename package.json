@@ -111,12 +111,18 @@
       "types": "./dist/vite.d.ts",
       "import": "./dist/vite.js",
       "default": "./dist/vite.js"
+    },
+    "./runtime-abi": {
+      "types": "./dist/runtime-abi.d.ts",
+      "import": "./dist/runtime-abi.js",
+      "default": "./dist/runtime-abi.js"
     }
   },
   "bin": {
     "popweb-audit": "dist/audit/cli.js",
     "popweb-fence": "dist/fence/cli.js",
-    "popweb-mutate": "dist/mutate.js"
+    "popweb-mutate": "dist/mutate.js",
+    "popweb-build-runtime": "dist/runtime-abi-cli.js"
   },
   "files": [
     "dist",

@@ -13,7 +13,18 @@
  * ```
  */
 
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join, posix } from 'node:path'
 import type { Plugin } from 'vite'
+import {
+  type DynamicRuntimeBuildMetadata,
+  isRuntimeSingletonFamily,
+  RUNTIME_ABI_METADATA_FILE,
+  RUNTIME_ABI_SLOTS,
+  RUNTIME_ABI_VERSION,
+  runtimeSlotForSpecifier,
+} from './runtime-abi.js'
 
 /**
  * The package's entries a Worker imports. Its others run in the browser
@@ -93,6 +104,113 @@ export function reloadWorkerModules(): Plugin {
 
       this.environment.hot.send({ type: 'full-reload' })
       return []
+    },
+  }
+}
+
+export interface PopwebDynamicRuntimeOptions {
+  /** ABI track version (defaults to `RUNTIME_ABI_VERSION`, e.g. `'popweb-1'`). */
+  readonly abiVersion?: string
+  /** Optional custom slot table override (defaults to `RUNTIME_ABI_SLOTS`). */
+  readonly slots?: Readonly<Record<string, string>>
+  /**
+   * Toggle dynamic runtime externalization (defaults to `true`).
+   * Set to `false` to emit a standalone static bundle without removing the plugin.
+   */
+  readonly enabled?: boolean
+}
+
+const ABI_SLOT_SENTINEL_PREFIX = '__POPWEB_ABI_SLOT__/'
+const ABI_SLOT_REPLACE_RE = /(['"])__POPWEB_ABI_SLOT__\/([^'"]+)\1/g
+
+function readLocalPopwebVersion(): string {
+  try {
+    const req = createRequire(import.meta.url)
+    const pkgPath = join(dirname(req.resolve('../package.json')), 'package.json')
+    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { readonly version?: unknown }
+    if (typeof parsed.version === 'string' && parsed.version.length > 0) return parsed.version
+  } catch {
+    // Ignore when package.json cannot be read.
+  }
+  return 'unknown'
+}
+
+/**
+ * Vite build plugin that dynamically links a Worker bundle against a host-provided
+ * `@popcomputer/web` Dynamic Platform Runtime slice (`__platform/runtime/popweb-1/e/*`).
+ *
+ * - Runs ONLY during `build` for non-`client` (Worker) environments — `vite dev`
+ *   and client browser bundles are completely untouched.
+ * - Rewrites both direct and transitive (`node_modules`) imports of every specifier
+ *   in `RUNTIME_ABI_SLOTS` to chunk-relative `__platform/runtime/<abi>/e/<slot>`
+ *   paths, keeping every stateful peer (`effect`, `hono`, `drizzle-orm`,
+ *   `better-auth`, `react`, `react-dom`, `@inertiajs/react`) on one singleton cohort.
+ * - Refuses partial externalization: if a Worker module imports an unlisted subpath
+ *   of any singleton family (e.g. an unsupported `better-auth/plugins/*` subpath),
+ *   the build fails with a `POPWEB_DYNAMIC_RUNTIME_FALLBACK:` error so the host
+ *   builder can cleanly retry with `enabled: false` (pure static bundle).
+ * - Emits `.popweb-runtime.json` in the Worker output directory for build packaging.
+ */
+export function popwebDynamicRuntime(options?: PopwebDynamicRuntimeOptions): Plugin {
+  const enabled = options?.enabled ?? true
+  const abiVersion = options?.abiVersion ?? RUNTIME_ABI_VERSION
+  const slots = options?.slots ?? RUNTIME_ABI_SLOTS
+  const abiPrefix = `__platform/runtime/${abiVersion}`
+  const externalizedSpecifiers = new Set<string>()
+  const externalizedSlots = new Set<string>()
+  const unlistedSingletons = new Set<string>()
+
+  return {
+    name: '@popcomputer/web:dynamic-runtime',
+    enforce: 'pre',
+    apply: 'build',
+    resolveId(source) {
+      if (!enabled) return null
+      if (this.environment?.name === 'client') return null
+      const slot = runtimeSlotForSpecifier(source, slots)
+      if (slot !== undefined) {
+        externalizedSpecifiers.add(source)
+        externalizedSlots.add(slot)
+        return { id: `${ABI_SLOT_SENTINEL_PREFIX}${slot}`, external: true }
+      }
+      if (isRuntimeSingletonFamily(source)) {
+        unlistedSingletons.add(source)
+      }
+      return null
+    },
+    renderChunk(code, chunk) {
+      if (!enabled) return null
+      if (this.environment?.name === 'client') return null
+      if (!code.includes(ABI_SLOT_SENTINEL_PREFIX)) return null
+      const chunkDir = posix.dirname(chunk.fileName)
+      return code.replaceAll(ABI_SLOT_REPLACE_RE, (_match, quote: string, slot: string) => {
+        const target = `${abiPrefix}/e/${slot}`
+        let rel = posix.relative(chunkDir === '.' ? '' : chunkDir, target)
+        if (!rel.startsWith('.')) rel = `./${rel}`
+        return `${quote}${rel}${quote}`
+      })
+    },
+    generateBundle() {
+      if (!enabled) return
+      if (this.environment?.name === 'client') return
+      if (unlistedSingletons.size > 0) {
+        const list = Array.from(unlistedSingletons).sort().join(', ')
+        this.error(
+          `POPWEB_DYNAMIC_RUNTIME_FALLBACK: Unlisted singleton runtime subpath(s) (${list}) cannot be safely mixed with ${abiVersion}; retry with static bundling.`,
+        )
+      }
+      if (externalizedSlots.size === 0) return
+      const metadata: DynamicRuntimeBuildMetadata = {
+        abi: abiVersion,
+        builtWithPopwebVersion: readLocalPopwebVersion(),
+        externalizedSpecifiers: Array.from(externalizedSpecifiers).sort(),
+        externalizedSlots: Array.from(externalizedSlots).sort(),
+      }
+      this.emitFile({
+        type: 'asset',
+        fileName: RUNTIME_ABI_METADATA_FILE,
+        source: `${JSON.stringify(metadata, null, 2)}\n`,
+      })
     },
   }
 }
