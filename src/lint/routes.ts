@@ -28,7 +28,7 @@ import {
 } from './ast.js'
 
 /** The builder methods that derive a new builder or return a standalone Worker handler. */
-const DERIVING = new Set(['provide', 'middleware', 'prefix', 'jsonApi', 'authed', 'guest', 'guarded', 'sensitive'])
+const DERIVING = new Set(['provide', 'middleware', 'prefix', 'jsonApi', 'authed', 'guest', 'guarded', 'sensitive', 'readOnly'])
 const HANDLER_RETURNING = new Set(['workflowHandler'])
 
 interface ExpressionStatement extends AstNode {

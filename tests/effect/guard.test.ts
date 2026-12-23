@@ -397,5 +397,29 @@ describe('guard()', () => {
 
     expect(accessByPath['/vault']).toEqual({ method: 'get', path: '/vault', signedOut: 'sign-in', owner: 'guard', stranger: 'guard' })
     expect(manifestByPath['/vault']).toMatchObject({ visitors: 'signed-in', ssr: false, guards: 1, pageCache: false, sensitive: true })
+
+    // routes.readOnly() emits dbAccess: 'read' in web.toJson() and keeps ReadDatabaseService working
+    const { dbRead } = await import('../../src/effect/database.js')
+    const sqlite = new Database(':memory:')
+    sqlite.run('CREATE TABLE items (id TEXT PRIMARY KEY)')
+    sqlite.run("INSERT INTO items (id) VALUES ('x1')")
+    const items = sqliteTable('items', { id: text('id').primaryKey() })
+    const db = drizzle(sqlite, { schema: { items } })
+    const roApp = new Hono()
+    const roWeb = setupWeb(roApp, { version: '1', render: (p) => JSON.stringify(p), database: () => db })
+
+    roWeb.routes
+      .authed()
+      .readOnly()
+      .get('/readonly-items', action(Effect.gen(function* () {
+        const rows = yield* dbRead((client) => (client as unknown as typeof db).select().from(items))
+        return yield* json({ count: rows.length })
+      })))
+
+    const roRes = await roApp.request('/readonly-items', asJson, as('ada'))
+    expect(roRes.status).toBe(200)
+    expect(await roRes.json()).toEqual({ count: 1 })
+    const roManifest = Object.fromEntries(roWeb.toJson().routes.map((row) => [row.path, row]))
+    expect(roManifest['/readonly-items']).toMatchObject({ visitors: 'signed-in', dbAccess: 'read' })
   })
 })

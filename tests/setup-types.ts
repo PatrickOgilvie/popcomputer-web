@@ -478,6 +478,9 @@ type PublicUserOf<Web> = Web extends WebDeclaration<infer Types> ? Types['public
     database: (context) => ({ name: context.env.DATABASE_NAME }),
   })
   withDb.routes.get('/read-ok', readOnlyAction)
+  withDb.routes.readOnly().get('/readonly-ok', readOnlyAction)
+  // @ts-expect-error routes.readOnly() excludes DatabaseService, so actions using DatabaseService / dbMutation fail at compile time.
+  withDb.routes.readOnly().get('/readonly-write-rejected', usesDatabase)
   withDb.routes.authed().get('/authed-ok', authedAction)
   withDb.routes
     .authed()

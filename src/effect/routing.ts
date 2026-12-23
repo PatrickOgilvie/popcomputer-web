@@ -50,7 +50,8 @@ import {
   type CacheTag,
   type RouteCacheOptions,
 } from './response-cache.js'
-import { AuthUserService, RequestMetaService, RequestService, type AuthUser, type DatabaseService, type ReadDatabaseService } from './services.js'
+import { AuthUserService, DatabaseService, RequestMetaService, RequestService, type AuthUser, type DatabaseType, type ReadDatabaseService } from './services.js'
+import { readOnlyDatabaseClient } from './database.js'
 import { createGuestLayer, RequireAuthLayer, RequireGuestLayer } from './auth.js'
 import { guard, isGuard, type GuardDecision } from './guard.js'
 import { RouteRecords, routeModelsLayer, routeModelsOnce, type RouteModels } from './route-models.js'
@@ -836,6 +837,7 @@ interface RouteBuilderPolicy {
   readonly visitors?: 'signed-in' | 'guests'
   readonly guards: number
   readonly sensitive: boolean
+  readonly dbAccess?: 'none' | 'read' | 'write'
 }
 
 const EMPTY_ROUTE_POLICY: RouteBuilderPolicy = { guards: 0, sensitive: false }
@@ -1572,6 +1574,30 @@ export class EffectRouteBuilder<
   }
 
   /**
+   * Restrict routes on this builder to read-only database access:
+   * - Removes `DatabaseService` from the builder's `Services` type so actions
+   *   calling `dbMutation`, `dbTransaction`, `dbBatch`, or `dbQuery` fail at
+   *   compile time (only `dbRead` / `ReadDatabaseService` compiles).
+   * - Wraps the runtime database client in a write-refusing proxy for defense
+   *   in depth.
+   * - Emits `dbAccess: 'read'` in `web.toJson()` so Popcomputer's Deploy Gate
+   *   and SQL runtime can enforce read-only execution automatically.
+   */
+  readOnly(): EffectRouteBuilder<E, Exclude<Services, DatabaseService>, Path, Needs> {
+    return new EffectRouteBuilder<E, Exclude<Services, DatabaseService>, Path, Needs>(
+      this.app,
+      this.layers,
+      this.pathPrefix,
+      this.bridgeConfig,
+      this.registry,
+      this.middlewares,
+      this.answersJson,
+      this.derive('readOnly()'),
+      { ...this.policy, dbAccess: 'read' }
+    )
+  }
+
+  /**
    * Add Hono middleware that runs before the Effect handler.
    * Use this for middleware that needs to redirect or short-circuit requests
    * before the Effect computation runs (e.g., auth redirects, rate limiting).
@@ -1883,6 +1909,17 @@ export class EffectRouteBuilder<
         )
       )
 
+      if (route.dbAccess === 'read') {
+        const enforceReadOnlyDb = Layer.unwrap(
+          Effect.map(Effect.serviceOption(DatabaseService), (dbOpt) =>
+            Option.isSome(dbOpt)
+              ? Layer.succeed(DatabaseService, readOnlyDatabaseClient(dbOpt.value) as DatabaseType)
+              : Layer.empty
+          )
+        )
+        fullLayer = Layer.provideMerge(enforceReadOnlyDb, fullLayer)
+      }
+
       for (const layer of layers) {
         fullLayer = Layer.provideMerge(layer, fullLayer)
       }
@@ -2167,6 +2204,7 @@ export class EffectRouteBuilder<
       ...(options?.sensitive === true || this.policy.sensitive || this.layers.some((layer) => layerFactsOf(layer).has('sensitive'))
         ? { sensitive: true as const }
         : {}),
+      ...(this.policy.dbAccess !== undefined ? { dbAccess: this.policy.dbAccess } : {}),
     })
 
     // Register with Hono - apply middlewares before the Effect handler

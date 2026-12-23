@@ -117,6 +117,8 @@ export interface RouteMetadata {
   readonly input?: FormInputDeclaration<unknown, unknown>
   /** Whether this route is marked sensitive for platform security observation. */
   readonly sensitive?: boolean
+  /** Declared database capability level for this route (`routes.readOnly()` emits `'read'`). */
+  readonly dbAccess?: 'none' | 'read' | 'write'
 }
 
 /** A registered route: its row of the route table, every column filled. */
@@ -153,6 +155,8 @@ export interface RouteMetadataJson {
   input?: { fields: readonly string[]; bodyLimit?: number }
   /** Whether this route is marked sensitive, omitted unless true. */
   sensitive?: boolean
+  /** Declared database capability level for this route, omitted unless explicitly bounded. */
+  dbAccess?: 'none' | 'read' | 'write'
 }
 
 /** The field names a schema decodes: a struct's, or those of every member of a union. */
@@ -568,6 +572,7 @@ export class RouteRegistry {
         middleware: route.middleware,
         ...(route.endpoint !== undefined && { endpoint: true as const }),
         ...(route.sensitive === true && { sensitive: true as const }),
+        ...(route.dbAccess !== undefined && { dbAccess: route.dbAccess }),
         ...(route.input !== undefined && {
           input: {
             fields: fieldNamesOf(route.input.schema),
