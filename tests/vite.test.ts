@@ -249,6 +249,7 @@ describe('reloadWorkerModules', () => {
       './testing',
       './fuzz',
       './vite',
+      './runtime-abi',
     ]
 
     expect(environments.worker.optimizeDeps.include).toEqual(

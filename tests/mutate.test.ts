@@ -407,7 +407,7 @@ test('a declaration in package.json that names no test file, or is not a map of 
     )
     await expect(mutate({ root: source, files: ['src/tiny.ts'], workers: 1 })).rejects.toThrow('reachedBy names src/tiny.ts, which is no test file')
     await expect(mutate({ root: bare, files: ['src/tiny.ts'], workers: 1 })).rejects.toThrow(
-      `package.json's "popweb-mutate" takes { "reachedBy": { "<glob of src/ files>": ["<test file>"] } }`
+      `package.json's "popweb-mutate" takes { "reachedBy"?: { "<glob of src/ files>": ["<test file>"] }, "shared"?: ["<dir>"] }`
     )
   } finally {
     for (const root of [gone, source, bare]) rmSync(root, { recursive: true, force: true })
@@ -598,3 +598,97 @@ test('a slot a run that died left is taken back, and one a live run holds is wai
     rmSync(slots, { recursive: true, force: true })
   }
 })
+
+test('matrix mode builds a Mutant x Test kill matrix, exposing zero-kill and redundant tests', async () => {
+  const root = tinyRepo(
+    {
+      'src/tiny.ts': readFileSync(fixture, 'utf8'),
+      'tests/strong.test.ts': `import { expect, test } from 'bun:test'
+import { allowed, isAdult, plural } from '../src/tiny'
+
+test('isAdult boundary', () => {
+  expect(isAdult(18)).toBe(true)
+  expect(isAdult(17)).toBe(false)
+})
+
+test('allowed role check', () => {
+  expect(allowed('admin', ['admin', 'editor'])).toBe(true)
+  expect(() => allowed('guest', ['admin'])).toThrow()
+})
+
+test('plural exact', () => {
+  expect(plural(1)).toBe('one')
+  expect(plural(2)).toBe('a pair')
+})
+`,
+      // Only duplicates one assertion already covered by strong.test.ts -> 0 unique kills (redundant).
+      'tests/duplicate.test.ts': `import { expect, test } from 'bun:test'
+import { plural } from '../src/tiny'
+
+test('plural one copy', () => {
+  expect(plural(1)).toBe('one')
+})
+`,
+      // Reaches isAdult without pinning behavior -> 0 kills (zero-kill theater test).
+      'tests/theater.test.ts': `import { expect, test } from 'bun:test'
+import { isAdult } from '../src/tiny'
+
+test('isAdult returns boolean', () => {
+  expect(typeof isAdult(30)).toBe('boolean')
+})
+`,
+    },
+    false,
+  )
+  const jsonOut = join(root, 'out', 'matrix.json')
+
+  try {
+    const run = await mutate({ root, files: ['src/tiny.ts'], workers: 2, timeout: 4000, matrix: true })
+
+    expect(run.testQuality).toBeDefined()
+    const byFile = new Map((run.testQuality ?? []).map((entry) => [entry.file, entry]))
+
+    const strong = byFile.get('tests/strong.test.ts')
+    const duplicate = byFile.get('tests/duplicate.test.ts')
+    const theater = byFile.get('tests/theater.test.ts')
+
+    expect(strong).toBeDefined()
+    expect(strong!.mutantsKilled).toBeGreaterThan(0)
+    expect(strong!.uniqueKills).toBeGreaterThan(0)
+    expect(strong!.subsumedBy).toEqual([])
+
+    expect(duplicate).toBeDefined()
+    expect(duplicate!.mutantsKilled).toBeGreaterThan(0)
+    expect(duplicate!.uniqueKills).toBe(0)
+    expect(duplicate!.subsumedBy).toEqual(['tests/strong.test.ts'])
+
+    expect(theater).toBeDefined()
+    expect(theater!.mutantsReached).toBeGreaterThan(0)
+    expect(theater!.mutantsKilled).toBe(0)
+    expect(theater!.uniqueKills).toBe(0)
+
+    // Case-level attribution catches the zero-kill theater case
+    const theaterCase = (run.caseQuality ?? []).find((tc) => tc.file === 'tests/theater.test.ts')
+    expect(theaterCase?.mutantsKilled).toBe(0)
+
+    const report = formatReport(run)
+    expect(report).toContain('test kill matrix')
+    expect(report).toContain('tests/theater.test.ts')
+    expect(report).toContain('[ZERO-KILL]')
+    expect(report).toContain('[REDUNDANT: covered by tests/strong.test.ts]')
+    expect(report).toContain('zero-kill test cases')
+    expect(report).toContain('isAdult returns boolean')
+
+    // CLI --matrix --json emits structured JSON output
+    const cli = spawnSync(process.execPath, [script, 'src/tiny.ts', '--matrix', '--workers', '2', '--timeout', '4', '--json', jsonOut], {
+      cwd: root,
+      encoding: 'utf8',
+    })
+    expect(cli.status).toBe(0)
+    const parsed = JSON.parse(readFileSync(jsonOut, 'utf8')) as { readonly score: number; readonly testQuality: readonly unknown[] }
+    expect(typeof parsed.score).toBe('number')
+    expect(parsed.testQuality.length).toBe(3)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}, 90_000)

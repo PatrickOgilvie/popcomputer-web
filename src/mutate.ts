@@ -123,6 +123,32 @@ export interface Result extends Mutant {
   readonly tests: number
   /** Why a crashed mutant's tests gave no answer. */
   readonly crash?: string
+  /** In `--matrix` mode, the test files that reached this mutant's line. */
+  readonly reachedBy?: readonly string[]
+  /** In `--matrix` mode, the test files that killed this mutant (and passed control). */
+  readonly killedBy?: readonly string[]
+  /** In `--matrix` mode, individual test cases (`file::case`) that killed this mutant. */
+  readonly killedByCases?: readonly string[]
+}
+
+export interface TestFileQuality {
+  readonly file: string
+  readonly ms: number
+  readonly mutantsReached: number
+  readonly mutantsKilled: number
+  readonly uniqueKills: number
+  /** When `uniqueKills === 0 && mutantsKilled > 0`, faster/other files that cover all of this file's kills. */
+  readonly subsumedBy: readonly string[]
+}
+
+export interface TestCaseQuality {
+  readonly id: string
+  readonly file: string
+  readonly name: string
+  readonly line?: number
+  readonly assertions: number
+  readonly mutantsKilled: number
+  readonly uniqueKills: number
 }
 
 export interface Run {
@@ -131,6 +157,10 @@ export interface Run {
   readonly testFiles: number
   /** Test files left out because they fail with no mutant planted. */
   readonly failing: readonly string[]
+  /** Populated when `matrix: true`: per-test-file kill and redundancy stats. */
+  readonly testQuality?: readonly TestFileQuality[]
+  /** Populated when `matrix: true`: per-test-case kill stats across covering files. */
+  readonly caseQuality?: readonly TestCaseQuality[]
 }
 
 export interface Options {
@@ -146,6 +176,10 @@ export interface Options {
   readonly timeout?: number
   /** The directory every run on the machine takes its test runs' turns in; `popweb-mutate.slots` in the temporary directory by default, apart from the runs' own `popweb-mutate-` workspaces. */
   readonly slots?: string
+  /** Run all covering tests per mutant (no `--bail`) to build a Mutant × Test kill & redundancy matrix. */
+  readonly matrix?: boolean
+  /** Optional explicit subset of test files to evaluate against the mutated files (skips unrelated transitive importers). */
+  readonly tests?: readonly string[]
   readonly log?: (line: string) => void
 }
 
@@ -508,34 +542,43 @@ function importClosure(root: string, file: string, memo: Map<string, readonly st
 
 /** What the tool reads from package.json. */
 const Manifest = S.Struct({
-  'popweb-mutate': S.optional(S.Struct({ reachedBy: S.Record(S.String, S.Array(S.String)) })),
+  'popweb-mutate': S.optional(
+    S.Struct({
+      reachedBy: S.optional(S.Record(S.String, S.Array(S.String))),
+      shared: S.optional(S.Array(S.String)),
+    }),
+  ),
 })
 
 /**
- * The test files package.json declares reach the src/ files a glob names
- * where Bun's coverage cannot see them run, as a test that bundles them and
- * runs them in a process of its own does:
- * `"popweb-mutate": { "reachedBy": { "src/lint/**": ["tests/lint/lint.test.ts"] } }`.
- * Each runs against every mutant of those files. A test file the repository
- * does not have is refused, so a stale declaration cannot quietly leave
- * those mutants unreached again.
+ * Reads `package.json`'s `"popweb-mutate"` section:
+ * - `reachedBy`: test files that reach `src/` globs where Bun coverage cannot see them.
+ * - `shared`: gitignored generated directories (e.g., compiled runtime slices or template builds)
+ *   to symlink into each worker copy alongside `node_modules` and `dist`.
  */
-function declaredReach(root: string, listed: readonly string[]): (file: string) => readonly string[] {
+function readManifestConfig(root: string, listed: readonly string[]): {
+  readonly reach: (file: string) => readonly string[]
+  readonly shared: readonly string[]
+} {
   const path = join(root, 'package.json')
-  if (!existsSync(path)) return () => []
+  if (!existsSync(path)) return { reach: () => [], shared: [] }
 
-  let reachedBy: { readonly [glob: string]: readonly string[] }
+  let section: { readonly reachedBy?: { readonly [glob: string]: readonly string[] }; readonly shared?: readonly string[] } | undefined
   try {
-    reachedBy = S.decodeUnknownSync(Manifest)(JSON.parse(readFileSync(path, 'utf8')))['popweb-mutate']?.reachedBy ?? {}
+    section = S.decodeUnknownSync(Manifest)(JSON.parse(readFileSync(path, 'utf8')))['popweb-mutate']
   } catch (error) {
-    throw new Error(`package.json's "popweb-mutate" takes { "reachedBy": { "<glob of src/ files>": ["<test file>"] } }: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+    throw new Error(`package.json's "popweb-mutate" takes { "reachedBy"?: { "<glob of src/ files>": ["<test file>"] }, "shared"?: ["<dir>"] }: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
   }
+  const reachedBy = section?.reachedBy ?? {}
   for (const test of Object.values(reachedBy).flat()) {
     if (!isTest(test) || !listed.includes(test)) throw new Error(`package.json's "popweb-mutate" reachedBy names ${test}, which is no test file in the repository.`)
   }
 
   const globs = Object.entries(reachedBy).map(([glob, tests]) => ({ glob: new Bun.Glob(glob), tests }))
-  return (file) => [...new Set(globs.flatMap(({ glob, tests }) => (glob.match(file) ? tests : [])))]
+  return {
+    reach: (file) => [...new Set(globs.flatMap(({ glob, tests }) => (glob.match(file) ? tests : [])))],
+    shared: section?.shared ?? [],
+  }
 }
 
 /** The src/ files to mutate, each with the lines to mutate in it, or undefined for every line. */
@@ -571,7 +614,13 @@ interface Tree {
   readonly links: readonly string[]
 }
 
-function snapshot(root: string, base: string, listed: readonly string[], sources: ReadonlyMap<string, string>): Tree {
+function snapshot(
+  root: string,
+  base: string,
+  listed: readonly string[],
+  sources: ReadonlyMap<string, string>,
+  extraShared: readonly string[] = [],
+): Tree {
   const files = [...new Set([...listed, ...sources.keys()])]
   const directories = new Set<string>()
   for (const file of files) for (let directory = dirname(file); directory !== '.'; directory = dirname(directory)) directories.add(directory)
@@ -583,7 +632,8 @@ function snapshot(root: string, base: string, listed: readonly string[], sources
     else writeFileSync(join(base, file), text)
   }
 
-  const links = SHARED.filter((name) => existsSync(join(root, name)) && !directories.has(name))
+  const links = [...new Set([...SHARED, ...extraShared])].filter((name) => existsSync(join(root, name)) && !directories.has(name))
+  for (const link of links) for (let directory = dirname(link); directory !== '.'; directory = dirname(directory)) directories.add(directory)
   return { root, base, files, directories, links }
 }
 
@@ -642,7 +692,12 @@ function restore(tree: Tree, copy: Copy) {
       copy.stamps.set(file, stampOf(at))
     }
   }
-  for (const link of tree.links) if (!kept.has(link)) symlinkSync(join(tree.root, link), join(copy.path, link))
+  for (const link of tree.links) {
+    if (!kept.has(link)) {
+      mkdirSync(dirname(join(copy.path, link)), { recursive: true })
+      symlinkSync(join(tree.root, link), join(copy.path, link))
+    }
+  }
 
   rmSync(copy.temporary, { recursive: true, force: true })
   mkdirSync(copy.temporary)
@@ -756,12 +811,18 @@ function killGroup(pid: number | undefined) {
  * that fiber is interrupted, by a signal or a failing job beside it, the
  * test run's process group is killed before the fiber's interruption ends.
  */
-const runTests = (workspace: Workspace, copy: Copy, args: readonly string[], timeout: number) =>
+const runTests = (workspace: Workspace, copy: Copy, args: readonly string[], timeout: number, rootDir?: string) =>
   Effect.callback<Ending, TestRunNotStarted>((resume) => {
     // A mutant really runs, with whatever the code it breaks can reach: a
     // temporary directory of the copy's own keeps what it does there, and
     // what a killed run leaves, inside this run's workspace.
-    const env = { ...process.env, TMPDIR: copy.temporary, TMP: copy.temporary, TEMP: copy.temporary }
+    const env = {
+      ...process.env,
+      TMPDIR: copy.temporary,
+      TMP: copy.temporary,
+      TEMP: copy.temporary,
+      ...(rootDir !== undefined ? { POPWEB_MUTATE_ROOT: rootDir } : {}),
+    }
     let child: ChildProcess
     try {
       child = spawn(process.execPath, args, { cwd: copy.path, detached: true, env, stdio: 'ignore' })
@@ -798,9 +859,62 @@ const runTests = (workspace: Workspace, copy: Copy, args: readonly string[], tim
     })
   })
 
-/** A mutant run's arguments: it stops at the first failure, and says which test file that was. */
-const mutantRun = (copy: Copy, tests: readonly string[]) =>
-  ['test', '--bail', '--reporter=junit', `--reporter-outfile=${copy.report}`, ...tests.map((test) => `./${test}`)]
+/** A mutant run's arguments: default mode bails on first failure; matrix mode runs every covering test to record all killers. */
+const mutantRun = (copy: Copy, tests: readonly string[], bail = true) =>
+  ['test', ...(bail ? ['--bail'] : []), '--reporter=junit', `--reporter-outfile=${copy.report}`, ...tests.map((test) => `./${test}`)]
+
+const decodeXmlAttr = (value: string) =>
+  value
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&amp;', '&')
+
+interface ParsedJunitCase {
+  readonly id: string
+  readonly file: string
+  readonly name: string
+  readonly line?: number
+  readonly assertions: number
+  readonly failed: boolean
+}
+
+function parseJunitCases(copy: Copy): readonly ParsedJunitCase[] {
+  let report = ''
+  try {
+    report = readFileSync(copy.report, 'utf8')
+  } catch {
+    return []
+  }
+
+  const out: ParsedJunitCase[] = []
+  const pattern = /<testcase\s([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g
+  for (const match of report.matchAll(pattern)) {
+    const attrs = match[1] ?? ''
+    const body = match[2] ?? ''
+    const rawFile = /\sfile="([^"]*)"/.exec(` ${attrs}`)?.[1]
+    const rawName = /\sname="([^"]*)"/.exec(` ${attrs}`)?.[1]
+    const rawClass = /\sclassname="([^"]*)"/.exec(` ${attrs}`)?.[1]
+    const rawLine = /\sline="(\d+)"/.exec(` ${attrs}`)?.[1]
+    const rawAssertions = /\sassertions="(\d+)"/.exec(` ${attrs}`)?.[1]
+    if (rawFile === undefined || rawName === undefined) continue
+    const file = relative(copy.path, resolve(copy.path, decodeXmlAttr(rawFile)))
+    const name = decodeXmlAttr(rawName)
+    const classname = rawClass !== undefined ? decodeXmlAttr(rawClass) : ''
+    const fullName = classname !== '' && classname !== file ? `${classname} > ${name}` : name
+    const failed = /<(?:failure|error)\b/.test(body)
+    out.push({
+      id: `${file}::${fullName}`,
+      file,
+      name: fullName,
+      ...(rawLine !== undefined ? { line: Number(rawLine) } : {}),
+      assertions: rawAssertions !== undefined ? Number(rawAssertions) : 0,
+      failed,
+    })
+  }
+  return out
+}
 
 /** The test files a mutant run's JUnit report says failed; all it ran when the report names none, as when a file fails to load. */
 function failedTests(copy: Copy, tests: readonly string[]): readonly string[] {
@@ -818,6 +932,106 @@ function failedTests(copy: Copy, tests: readonly string[]): readonly string[] {
   }
   const named = tests.filter((test) => failed.has(test))
   return named.length > 0 ? named : tests
+}
+
+/** Compute per-file and per-case kill and redundancy stats from a matrix run. */
+export function computeTestQuality(
+  results: readonly Result[],
+  passingFiles: ReadonlyMap<string, number>,
+  baselineCases: ReadonlyMap<string, Omit<ParsedJunitCase, 'failed'>>,
+): { readonly testQuality: readonly TestFileQuality[]; readonly caseQuality: readonly TestCaseQuality[] } {
+  const reachedByFile = new Map<string, number>()
+  const killsByFile = new Map<string, Set<number>>()
+  const uniqueByFile = new Map<string, number>()
+  const killsByCase = new Map<string, number>()
+  const uniqueByCase = new Map<string, number>()
+
+  for (const file of passingFiles.keys()) {
+    reachedByFile.set(file, 0)
+    killsByFile.set(file, new Set())
+    uniqueByFile.set(file, 0)
+  }
+
+  results.forEach((result, idx) => {
+    for (const file of result.reachedBy ?? []) {
+      reachedByFile.set(file, (reachedByFile.get(file) ?? 0) + 1)
+    }
+    if (result.status !== 'killed') return
+    const killers = [...new Set(result.killedBy ?? [])]
+    for (const file of killers) {
+      let set = killsByFile.get(file)
+      if (set === undefined) {
+        set = new Set()
+        killsByFile.set(file, set)
+      }
+      set.add(idx)
+    }
+    if (killers.length === 1) {
+      uniqueByFile.set(killers[0], (uniqueByFile.get(killers[0]) ?? 0) + 1)
+    }
+    const caseKillers = [...new Set(result.killedByCases ?? [])]
+    for (const cid of caseKillers) {
+      killsByCase.set(cid, (killsByCase.get(cid) ?? 0) + 1)
+    }
+    if (caseKillers.length === 1) {
+      uniqueByCase.set(caseKillers[0], (uniqueByCase.get(caseKillers[0]) ?? 0) + 1)
+    }
+  })
+
+  const testQuality: TestFileQuality[] = [...passingFiles.entries()]
+    .map(([file, ms]) => {
+      const killedSet = killsByFile.get(file) ?? new Set<number>()
+      const uniqueKills = uniqueByFile.get(file) ?? 0
+      const subsumedBy: string[] = []
+      if (killedSet.size > 0 && uniqueKills === 0) {
+        // Greedy cover by fastest other test files that cover all mutants this file killed.
+        const remaining = new Set(killedSet)
+        const others = [...passingFiles.keys()]
+          .filter((other) => other !== file)
+          .sort((a, b) => (passingFiles.get(a) ?? 0) - (passingFiles.get(b) ?? 0))
+        while (remaining.size > 0) {
+          let bestOther: string | undefined
+          let bestCount = 0
+          for (const other of others) {
+            if (subsumedBy.includes(other)) continue
+            const otherKills = killsByFile.get(other)
+            if (otherKills === undefined) continue
+            let count = 0
+            for (const m of remaining) if (otherKills.has(m)) count++
+            if (count > bestCount) {
+              bestCount = count
+              bestOther = other
+            }
+          }
+          if (bestOther === undefined || bestCount === 0) break
+          subsumedBy.push(bestOther)
+          for (const m of killsByFile.get(bestOther) ?? []) remaining.delete(m)
+        }
+      }
+      return {
+        file,
+        ms,
+        mutantsReached: reachedByFile.get(file) ?? 0,
+        mutantsKilled: killedSet.size,
+        uniqueKills,
+        subsumedBy,
+      }
+    })
+    .sort((a, b) => a.uniqueKills - b.uniqueKills || a.mutantsKilled - b.mutantsKilled || b.mutantsReached - a.mutantsReached || a.file.localeCompare(b.file))
+
+  const caseQuality: TestCaseQuality[] = [...baselineCases.values()]
+    .map((tc) => ({
+      id: tc.id,
+      file: tc.file,
+      name: tc.name,
+      ...(tc.line !== undefined ? { line: tc.line } : {}),
+      assertions: tc.assertions,
+      mutantsKilled: killsByCase.get(tc.id) ?? 0,
+      uniqueKills: uniqueByCase.get(tc.id) ?? 0,
+    }))
+    .sort((a, b) => a.mutantsKilled - b.mutantsKilled || a.file.localeCompare(b.file) || (a.line ?? 0) - (b.line ?? 0))
+
+  return { testQuality, caseQuality }
 }
 
 /**
@@ -992,7 +1206,7 @@ const runMutants = (options: Options) =>
       .split('\0')
       .filter((file) => file !== '' && existsSync(join(root, file)))
     // Read before the code is, so a declaration that names no test file stops the run at once.
-    const reach = declaredReach(root, listed)
+    const { reach, shared } = readManifestConfig(root, listed)
 
     const read = yield* Effect.promise(() => readMutants(root, [...targets.keys()]))
     const mutants = read.mutants.filter((mutant) => {
@@ -1004,16 +1218,19 @@ const runMutants = (options: Options) =>
     if (mutants.length === 0) return { results: [], testFiles: 0, failing: [] }
 
     // Only a test file that imports a mutated file can reach it, or one
-    // package.json declares reaches it.
+    // package.json declares reaches it (or explicit options.tests when scoping a matrix audit).
     const mutated = new Set(mutants.map((mutant) => mutant.file))
     const declared = new Set([...mutated].flatMap(reach))
     const memo = new Map<string, readonly string[]>()
-    const candidates = listed.filter((file) => {
-      if (!isTest(file)) return false
-      if (declared.has(file)) return true
-      const closure = importClosure(root, file, memo)
-      return [...mutated].some((each) => closure.has(each))
-    })
+    const candidates =
+      options.tests !== undefined && options.tests.length > 0
+        ? [...new Set(options.tests)]
+        : listed.filter((file) => {
+            if (!isTest(file)) return false
+            if (declared.has(file)) return true
+            const closure = importClosure(root, file, memo)
+            return [...mutated].some((each) => closure.has(each))
+          })
 
     // The machine's test runs at once, which every run on it shares.
     const machine = options.workers ?? defaultWorkers(availableParallelism(), totalmem())
@@ -1023,7 +1240,7 @@ const runMutants = (options: Options) =>
       const slots = machineSlots(options.slots ?? join(realpathSync(tmpdir()), 'popweb-mutate.slots'), machine, log)
       yield* Effect.addFinalizer(() => Effect.sync(slots.releaseAll))
       const space = yield* acquireWorkspace
-      const tree = snapshot(root, join(space.path, 'base'), listed, read.sources)
+      const tree = snapshot(root, join(space.path, 'base'), listed, read.sources, shared)
       const copies = Array.from({ length: workers }, (_, index) => copyAt(join(space.path, `w${index}`)))
       for (const copy of copies) restore(tree, copy)
 
@@ -1038,8 +1255,10 @@ const runMutants = (options: Options) =>
 
       // Coverage: each test file alone, the largest first so the slowest is not
       // left until last.
+      const matrixMode = options.matrix === true
       log(`coverage: ${candidates.length} test files import a mutated file`)
       const coverage = new Map<string, { readonly passed: boolean; readonly ms: number; readonly hits: Map<string, number[]> }>()
+      const baselineCases = new Map<string, Omit<ParsedJunitCase, 'failed'>>()
       // The lines Bun counts in each mutated file, reached or not.
       const counted = new Map([...mutated].map((file) => [file, new Set<number>()]))
       const sizeOf = (test: string) => readFileSync(join(tree.base, test)).length
@@ -1047,8 +1266,17 @@ const runMutants = (options: Options) =>
         slots.holding(Effect.gen(function* () {
           restore(tree, copy)
           rmSync(copy.coverage, { recursive: true, force: true })
+          rmSync(copy.report, { force: true })
           const started = performance.now()
-          const ending = yield* runTests(space, copy, ['test', '--coverage', '--coverage-reporter=lcov', `--coverage-dir=${copy.coverage}`, `./${test}`], BASELINE_TIMEOUT)
+          const covArgs = [
+            'test',
+            '--coverage',
+            '--coverage-reporter=lcov',
+            `--coverage-dir=${copy.coverage}`,
+            ...(matrixMode ? ['--reporter=junit', `--reporter-outfile=${copy.report}`] : []),
+            `./${test}`,
+          ]
+          const ending = yield* runTests(space, copy, covArgs, BASELINE_TIMEOUT, tree.root)
           const ms = Math.round(performance.now() - started)
 
           let lcov = ''
@@ -1056,6 +1284,18 @@ const runMutants = (options: Options) =>
             lcov = readFileSync(join(copy.coverage, 'lcov.info'), 'utf8')
           } catch {
             // No coverage: the run failed before writing it.
+          }
+
+          if (matrixMode && passed(ending)) {
+            for (const tc of parseJunitCases(copy)) {
+              baselineCases.set(tc.id, {
+                id: tc.id,
+                file: tc.file,
+                name: tc.name,
+                ...(tc.line !== undefined ? { line: tc.line } : {}),
+                assertions: tc.assertions,
+              })
+            }
           }
 
           const hits = new Map<string, number[]>()
@@ -1142,7 +1382,7 @@ const runMutants = (options: Options) =>
         Effect.gen(function* () {
           // No test runs it, so it takes no turn on the machine.
           if (tests.length === 0) {
-            results[index] = { ...mutant, status: 'unreached', tests: 0 }
+            results[index] = { ...mutant, status: 'unreached', tests: 0, ...(matrixMode ? { reachedBy: [] } : {}) }
             return
           }
 
@@ -1151,17 +1391,33 @@ const runMutants = (options: Options) =>
             restore(tree, copy)
             writeFileSync(join(copy.path, mutant.file), plant(read.sources.get(mutant.file), mutant))
             rmSync(copy.report, { force: true })
-            const ending = yield* runTests(space, copy, mutantRun(copy, tests), timeout)
+            const ending = yield* runTests(space, copy, mutantRun(copy, tests, !matrixMode), timeout, tree.root)
+            const failed = failedTests(copy, tests)
+            const failedCases = matrixMode ? parseJunitCases(copy).filter((tc) => tc.failed).map((tc) => tc.id) : []
 
             const control = Effect.suspend(() => {
-              const failed = failedTests(copy, tests)
               restore(tree, copy)
-              return runTests(space, copy, mutantRun(copy, failed), timeout)
+              return runTests(space, copy, mutantRun(copy, failed, true), timeout, tree.root)
             })
-            return { ...mutant, tests: tests.length, ...(yield* verdict(ending, control)) }
+            const out = yield* verdict(ending, control)
+            return {
+              ...mutant,
+              tests: tests.length,
+              ...out,
+              ...(matrixMode
+                ? {
+                    reachedBy: tests,
+                    ...(out.status === 'killed' ? { killedBy: failed, killedByCases: failedCases } : {}),
+                  }
+                : {}),
+            }
           }))
         }))
 
+      if (matrixMode) {
+        const { testQuality, caseQuality } = computeTestQuality(results, msOf, baselineCases)
+        return { results, testFiles: candidates.length, failing, testQuality, caseQuality }
+      }
       return { results, testFiles: candidates.length, failing }
     }))
   })
@@ -1283,15 +1539,41 @@ export function formatReport(run: Run): string {
     for (const [file, numbers] of [...byFile].sort(([a], [b]) => a.localeCompare(b))) lines.push(`  ${file.padEnd(width)}  ${ranges(numbers)}`)
   }
 
+  if (run.testQuality !== undefined && run.testQuality.length > 0) {
+    const width = Math.max(...run.testQuality.map((entry) => entry.file.length))
+    lines.push('', 'test kill matrix (file, killed/reached, unique kills, baseline ms)')
+    for (const entry of run.testQuality) {
+      const note =
+        entry.mutantsReached > 0 && entry.mutantsKilled === 0
+          ? '  [ZERO-KILL]'
+          : entry.mutantsKilled > 0 && entry.uniqueKills === 0
+            ? `  [REDUNDANT: covered by ${entry.subsumedBy.join(', ')}]`
+            : ''
+      lines.push(
+        `  ${entry.file.padEnd(width)}  ${String(entry.mutantsKilled).padStart(3)}/${String(entry.mutantsReached).padEnd(3)}  unique ${String(entry.uniqueKills).padStart(3)}  ${String(entry.ms).padStart(5)}ms${note}`,
+      )
+    }
+    const zeroKillCases = (run.caseQuality ?? []).filter((tc) => tc.mutantsKilled === 0)
+    if (zeroKillCases.length > 0) {
+      lines.push('', `zero-kill test cases (${zeroKillCases.length} cases ran in covering files without killing any mutant)`)
+      for (const tc of zeroKillCases.slice(0, 40)) {
+        const loc = tc.line !== undefined ? `${tc.file}:${tc.line}` : tc.file
+        lines.push(`  ${loc}  ${shorten(tc.name, 90)}`)
+      }
+      if (zeroKillCases.length > 40) lines.push(`  … and ${zeroKillCases.length - 40} more`)
+    }
+  }
+
   return lines.join('\n')
 }
 
 if (import.meta.main) {
   const usage = [
-    'Usage: popweb-mutate [files...] [--base <ref>] [--fail-under <percent>] [--workers <n>] [--timeout <seconds>]',
+    'Usage: popweb-mutate [files...] [--base <ref>] [--fail-under <percent>] [--workers <n>] [--timeout <seconds>] [--matrix] [--tests <file>...] [--json <file>]',
     '',
     'Plants small bugs in the src/ lines changed since --base (HEAD by default), or in every line',
     'of the src/ files given, and lists each one no test catches. docs/mutation.md explains it.',
+    'With --matrix, runs every covering test per mutant (no --bail) and reports zero-kill and redundant tests.',
   ].join('\n')
   const parse = () =>
     parseArgs({
@@ -1301,6 +1583,9 @@ if (import.meta.main) {
         'fail-under': { type: 'string' },
         workers: { type: 'string' },
         timeout: { type: 'string' },
+        matrix: { type: 'boolean' },
+        tests: { type: 'string', multiple: true },
+        json: { type: 'string' },
         help: { type: 'boolean', short: 'h' },
       },
     })
@@ -1340,12 +1625,15 @@ if (import.meta.main) {
   const timeout = number('timeout', values.timeout)
   let run: Run
   try {
+    const explicitTests = values.tests?.map((file) => relative(root, resolve(file)))
     run = await mutate({
       root,
       files,
       base: values.base,
       workers: number('workers', values.workers),
       timeout: timeout === undefined ? undefined : timeout * 1000,
+      matrix: values.matrix === true,
+      ...(explicitTests !== undefined && explicitTests.length > 0 ? { tests: explicitTests } : {}),
       log: (line) => console.error(line),
     })
   } catch (error) {
@@ -1353,6 +1641,10 @@ if (import.meta.main) {
     process.exit(1)
   }
 
+  if (values.json !== undefined) {
+    mkdirSync(dirname(resolve(values.json)), { recursive: true })
+    writeFileSync(resolve(values.json), JSON.stringify({ score: score(run.results), ...run }, null, 2))
+  }
   console.log(formatReport(run))
   if (failUnder !== undefined && score(run.results) < failUnder) process.exitCode = 1
 }
