@@ -82,8 +82,8 @@ const memoryCache = Layer.succeed(CacheService, {
 const inlineExecution = Layer.succeed(ExecutionContextService, {
   isAvailable: false,
   waitUntil: () => {},
-  runInBackground: (effect) => Effect.ignore(effect),
-  schedule: (_operation, effect) => Effect.ignore(effect),
+  runInBackground: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.ignore(effect),
+  schedule: <A, E, R>(_operation: string, effect: Effect.Effect<A, E, R>) => Effect.ignore(effect),
 })
 
 const cacheLayers = Layer.mergeAll(memoryCache, inlineExecution)

@@ -384,9 +384,12 @@ function classifyMissingService(cause: unknown): ConfigurationError | null {
 
   switch (tagId) {
     case '@popcomputer/web/Database':
+    case '@popcomputer/web/ReadDatabase':
       return ConfigurationError.databaseNotConfigured()
     case '@popcomputer/web/Auth':
       return ConfigurationError.authNotConfigured()
+    case '@popcomputer/web/Cache':
+      return ConfigurationError.cacheNotConfigured()
     default:
       return null
   }

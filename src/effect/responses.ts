@@ -236,16 +236,25 @@ export const text = (data: string, init: ResponseOptions = 200): Effect.Effect<R
     return yield* conditional(withHeaders(factory.text(data, statusOf(init)), init), init)
   })
 
-/** How `file` answers: the body's media type, and a download name. */
+/** How `file` answers: the body's media type, and an optional download or inline file name. */
 export interface FileOptions {
   /** The body's media type, such as `text/csv; charset=utf-8`. */
   readonly contentType: string
   /**
-   * Offer the body as a download with this file name. Without it, browsers
-   * show the body inline. Either way it is sandboxed unless it is an image
-   * other than SVG, a PDF, plain text, JSON, audio or video.
+   * Offer the body with this file name. By default (`disposition` omitted),
+   * naming a file sends `Content-Disposition: attachment` so browsers download
+   * it. Pass `disposition: 'inline'` to suggest inline display with that name;
+   * active browser media types (HTML, SVG, XML, JS) always fail closed to
+   * `attachment` and `Content-Security-Policy: sandbox`.
    */
   readonly filename?: string
+  /**
+   * Suggested `Content-Disposition` when `filename` is set (`'attachment'` by
+   * default). `'inline'` is honored only for inert media types (images other
+   * than SVG, PDF, plain text, JSON, audio, video); active types fail closed
+   * to `'attachment'`.
+   */
+  readonly disposition?: 'inline' | 'attachment'
   readonly status?: number
   readonly headers?: HeadersInit
 }
@@ -289,8 +298,12 @@ export function file<E = never, R = never>(
     // image cannot be read as a page.
     headers.set('X-Content-Type-Options', 'nosniff')
 
+    const inert = isInertContentType(contentType)
+
     if (options.filename !== undefined) {
-      headers.set('Content-Disposition', contentDisposition(options.filename))
+      const disposition = options.disposition === 'inline' && inert ? 'inline' : 'attachment'
+
+      headers.set('Content-Disposition', contentDisposition(options.filename, disposition))
     }
 
     // Only a type a browser shows without running script, such as an image
@@ -298,7 +311,7 @@ export function file<E = never, R = never>(
     // read as one, such as `text/rdf`, runs without script, forms or the
     // origin, a download too: a web view that shows an attachment in place
     // of downloading it would otherwise run it on the application's origin.
-    if (!isInertContentType(contentType) && !headers.has('Content-Security-Policy')) {
+    if (!inert && !headers.has('Content-Security-Policy')) {
       headers.set('Content-Security-Policy', 'sandbox')
     }
 
@@ -330,11 +343,11 @@ function toBytes(chunk: string | Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffe
   return typeof chunk === 'string' ? encoder.encode(chunk) : chunk
 }
 
-/** An attachment header naming the file, safe for any characters in the name. */
-function contentDisposition(filename: string): string {
+/** A Content-Disposition header naming the file, safe for any characters in the name. */
+function contentDisposition(filename: string, disposition: 'inline' | 'attachment' = 'attachment'): string {
   const fallback = filename.replace(/[^\x20-\x7e]|["\\]/g, '_')
 
-  return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`
+  return `${disposition}; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`
 }
 
 function statusOf(init: ResponseOptions): number {

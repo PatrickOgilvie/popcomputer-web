@@ -17,11 +17,13 @@ import {
   dbBatch,
   dbMutation,
   dbQuery,
+  dbRead,
   dbTransaction,
+  readOnlyDatabaseClient,
   uniqueFieldErrors,
   constraintFieldErrors,
 } from '../../src/effect/database.js'
-import { DatabaseService } from '../../src/effect/services.js'
+import { DatabaseService, ReadDatabaseService } from '../../src/effect/services.js'
 import { DatabaseConstraintViolation, DatabaseError } from '../../src/effect/errors.js'
 import assert from 'node:assert/strict'
 import type { WebDeclaration } from '../../src/effect/register.js'
@@ -753,5 +755,62 @@ describe('dbBatch', () => {
     expect(results).toHaveLength(3)
     expect(batches()).toBe(1)
     expect(countPages(sqlite)).toBe(3)
+  })
+})
+
+describe('dbRead and ReadDatabaseService', () => {
+  test('reads rows with Drizzle types and decodes via schema', async () => {
+    const { db } = openDatabase()
+    await db.insert(pages).values({ workspaceId: 1, slug: 'intro', title: 'Intro' })
+    const readLayer = Layer.succeed(ReadDatabaseService, readOnlyDatabaseClient(db))
+
+    const rows = await Effect.runPromise(
+      dbRead((client) => client.select().from(workspaces).where(eq(workspaces.id, 1))).pipe(Effect.provide(readLayer))
+    )
+    expect(rows.map((r) => r.name)).toEqual(['Acme'])
+
+    const Page = Schema.Struct({ slug: Schema.String, title: Schema.String })
+    const decoded = await Effect.runPromise(
+      dbRead((client) => client.select({ slug: pages.slug, title: pages.title }).from(pages), Schema.Array(Page))
+        .pipe(Effect.provide(readLayer))
+    )
+    expect(decoded).toEqual([{ slug: 'intro', title: 'Intro' }])
+  })
+
+  test('reads uncommitted writes inside dbTransaction using the transaction handle', async () => {
+    const { db, layer } = openDatabase()
+    const readLayer = Layer.succeed(ReadDatabaseService, readOnlyDatabaseClient(db))
+
+    const seen = await Effect.runPromise(
+      dbTransaction(Effect.gen(function* () {
+        yield* dbMutation((client) => client.insert(pages).values({ workspaceId: 1, slug: 'tx-row', title: 'In Tx' }))
+        return yield* dbRead((client) => client.select({ slug: pages.slug }).from(pages))
+      })).pipe(Effect.provide(Layer.merge(layer, readLayer)))
+    )
+
+    expect(seen).toEqual([{ slug: 'tx-row' }])
+  })
+
+  test('refuses write methods at runtime even when cast past ReadDatabaseType', async () => {
+    const { db, sqlite } = openDatabase()
+    const readLayer = Layer.succeed(ReadDatabaseService, readOnlyDatabaseClient(db))
+
+    for (const method of ['insert', 'update', 'delete', 'transaction', 'batch'] as const) {
+      const exit = await Effect.runPromiseExit(
+        dbRead((client) => {
+          const unsafe = client as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>
+          return unsafe[method]!(pages)
+        }).pipe(Effect.provide(readLayer))
+      )
+
+      const err = failureOf(exit)
+      expect(Option.isSome(err)).toBe(true)
+      if (Option.isSome(err)) {
+        expect(err.value).toBeInstanceOf(DatabaseError)
+        expect(String(err.value.cause)).toContain(`ReadDatabaseService / dbRead cannot call .${method}()`)
+      }
+    }
+
+    expect(countPages(sqlite)).toBe(0)
   })
 })

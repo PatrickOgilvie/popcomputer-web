@@ -83,6 +83,44 @@ export const noRawRequestInput: LintRule = {
   },
 }
 
+export const noRequestEnv: LintRule = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Read Worker bindings and secrets through BindingsService or env.config, not RequestService.env.' },
+    messages: {
+      env:
+        'RequestService.env exposes raw untyped Worker bindings to any helper reading request headers. Read typed vars and secrets with env.config.NAME or BindingsService so binding dependencies stay explicit.',
+    },
+  },
+  create(context) {
+    const imports = new Imports()
+    const requests = new Set<string>()
+
+    return {
+      ImportDeclaration: (node: ImportDeclaration) => imports.add(node),
+      VariableDeclarator(node: VariableDeclarator) {
+        const init = node.init === null ? undefined : unwrap(node.init)
+
+        if (init?.type !== 'YieldExpression' || !isIdentifier(node.id)) return
+
+        const argument = 'argument' in init && init.argument !== null && typeof init.argument === 'object'
+          // SAFETY: a yield's argument is a syntax tree node.
+          ? unwrap(init.argument as AstNode)
+          : undefined
+
+        if (isIdentifier(argument) && imports.importedName(argument, WEB_EFFECT) === 'RequestService') requests.add(node.id.name)
+      },
+      MemberExpression(node: MemberExpression) {
+        if (propertyName(node) !== 'env') return
+
+        const object = unwrap(node.object)
+
+        if (isIdentifier(object) && requests.has(object.name)) context.report({ node, messageId: 'env' })
+      },
+    }
+  },
+}
+
 /** Whether a chain goes through `.raw()`, the request itself, as a webhook reads its signed body. */
 function readsRawRequest(node: AstNode): boolean {
   let current = unwrap(node)

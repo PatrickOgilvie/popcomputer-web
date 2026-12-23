@@ -6,7 +6,7 @@
  */
 
 import { Context, Effect, Layer, Option, type Scope } from 'effect'
-import { layerFactOf, withLayerFact } from './layer-facts.js'
+import { layerFactsOf, withLayerFact } from './layer-facts.js'
 
 /**
  * Present while a guard decides: the guarded records its decision has read.
@@ -116,7 +116,7 @@ function guardLayer<ROut, E, RIn>(decide: Layer.Layer<ROut, E, RIn>): Layer.Laye
  * or country. A guard composed into another layer is found when it decides,
  * through GuardVerdicts.
  */
-export const isGuard = (layer: Layer.Layer<never, unknown, unknown>): boolean => layerFactOf(layer) === 'guard'
+export const isGuard = (layer: Layer.Layer<never, unknown, unknown>): boolean => layerFactsOf(layer).has('guard')
 
 /** The decision of the guard the running Effect is part of, if it is a guard deciding. */
 export const currentDecision: Effect.Effect<Option.Option<GuardDecision['Service']>> = Effect.serviceOption(GuardDecision)

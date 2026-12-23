@@ -1129,6 +1129,18 @@ export class ConfigurationError extends Schema.TaggedError<ConfigurationError>()
   }
 
   /**
+   * Create an error for missing data-cache configuration.
+   */
+  static cacheNotConfigured(): ConfigurationError {
+    return new ConfigurationError({
+      message: 'CacheService is not configured. Provide kvCache(c.env.KV) from @popcomputer/web/cache in web.services({ request }).',
+      hint: 'Pass kvCache(c.env.KV) in web.services({ request: (c) => kvCache(c.env.KV) }), or a fake CacheService layer in testEnv.',
+      service: 'CacheService',
+      code: ErrorCodes.CFG_305_INVALID_CONFIG,
+    })
+  }
+
+  /**
    * Create an error for missing schema configuration.
    */
   static schemaNotConfigured(): ConfigurationError {

@@ -18,7 +18,7 @@ import type { SQLiteRaw } from 'drizzle-orm/sqlite-core/query-builders/raw'
 import { cell, type MachineCell, type Table } from '../machine.js'
 import { afterCommit, holdUntilCommit } from './commit.js'
 import { recordWrite } from './response-cache.js'
-import { DatabaseService, type DatabaseType } from './services.js'
+import { DatabaseService, ReadDatabaseService, type DatabaseType, type ReadDatabaseType } from './services.js'
 import { DatabaseConstraintViolation, DatabaseError, ValidationError } from './errors.js'
 
 type Operation = DatabaseError['operation']
@@ -26,6 +26,79 @@ type Constraint = DatabaseConstraintViolation['constraint']
 
 /** How a write can fail. */
 export type DatabaseWriteError = DatabaseError | DatabaseConstraintViolation
+
+const WRITE_METHODS = new Set<PropertyKey>(['insert', 'update', 'delete', 'transaction', 'batch'])
+
+/** Wrap a Drizzle client in a read-only proxy that refuses write methods at runtime as well as compile time. */
+export function readOnlyDatabaseClient<DB>(db: DB): Omit<DB, 'insert' | 'update' | 'delete' | 'transaction' | 'batch'> {
+  if (db === null || typeof db !== 'object') {
+    return db as Omit<DB, 'insert' | 'update' | 'delete' | 'transaction' | 'batch'>
+  }
+
+  return new Proxy(db as object, {
+    get(target, prop, receiver) {
+      if (WRITE_METHODS.has(prop)) {
+        return () => {
+          throw new Error(
+            `ReadDatabaseService / dbRead cannot call .${String(prop)}(). ` +
+              'Use dbMutation, dbTransaction, or dbBatch with DatabaseService for writes.'
+          )
+        }
+      }
+
+      const value = Reflect.get(target, prop, receiver)
+
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  }) as Omit<DB, 'insert' | 'update' | 'delete' | 'transaction' | 'batch'>
+}
+
+/**
+ * Read with the request's read-only database capability (`ReadDatabaseService`).
+ *
+ * Unlike `dbQuery`, `dbRead` strips mutating methods (`.insert`, `.update`, `.delete`,
+ * `.transaction`, `.batch`) at both compile time and runtime, and requires only
+ * `ReadDatabaseService` so read repositories, guards, and loaders are provably non-mutating.
+ */
+export function dbRead<A>(
+  query: (db: ReadDatabaseType) => A
+): Effect.Effect<Awaited<A>, DatabaseError, ReadDatabaseService>
+export function dbRead<A, T>(
+  query: (db: ReadDatabaseType) => A,
+  schema: S.Codec<T, unknown, never, never>
+): Effect.Effect<T, DatabaseError, ReadDatabaseService>
+export function dbRead<A, T>(
+  query: (db: ReadDatabaseType) => A,
+  schema?: S.Codec<T, unknown, never, never>
+): Effect.Effect<Awaited<A> | T, DatabaseError, ReadDatabaseService> {
+  const rows = Effect.gen(function* () {
+    const db = yield* ReadDatabaseService
+    const readonlyDb = readOnlyDatabaseClient(db)
+
+    return yield* Effect.tryPromise({
+      try: () => Promise.resolve(query(readonlyDb)),
+      catch: (cause) => cause,
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.catchTag(classifyFailure(cause, 'query'), 'DatabaseConstraintViolation', (violation) =>
+          Effect.die(new Error(
+            `A write in dbRead broke a ${violation.constraint} constraint${violation.constraintName === undefined ? '' : ` (${violation.constraintName})`}. ` +
+              'Write with dbMutation, dbTransaction, or dbBatch.',
+            { cause }
+          ))
+        )
+      )
+    )
+  }).pipe(Effect.withSpan(SPANS.query))
+
+  return schema === undefined
+    ? rows
+    : Effect.flatMap(rows, (result) =>
+        S.decodeUnknownEffect(schema)(result).pipe(
+          Effect.mapError((cause) => new DatabaseError({ operation: 'query', cause }))
+        )
+      )
+}
 
 /**
  * Read with the request's database. Pass a schema to decode the result into
@@ -114,15 +187,16 @@ export function dbMutation<A>(
  */
 export function dbTransaction<A, E, R>(
   transaction: Effect.Effect<A, E, R> & TransactionSupport
-): Effect.Effect<A, E | DatabaseWriteError, R | DatabaseService> {
+): Effect.Effect<A, E | DatabaseWriteError, Exclude<R, ReadDatabaseService> | DatabaseService> {
   return Effect.gen(function* () {
     const db = yield* DatabaseService
-    const context = yield* Effect.context<R>()
+    const context = yield* Effect.context<Exclude<R, ReadDatabaseService>>()
     // SAFETY: TransactionSupport admits the call only when DatabaseType has an
     // asynchronous `transaction(run)`.
     const transactional = db as unknown as AsyncTransactions<DatabaseType>
     // What the Effect starts that a rollback must cancel waits for the commit.
-    const { held, release } = holdUntilCommit(transaction)
+    // Strip transaction-bound handles so post-commit hooks use the live outer pool.
+    const { held, release } = holdUntilCommit(transaction, [DatabaseService, ReadDatabaseService, OpenTransaction])
 
     const outcome = yield* Effect.tryPromise({
       try: (signal) =>
@@ -132,6 +206,7 @@ export function dbTransaction<A, E, R>(
           return Effect.runPromiseExitWith(context)(
             held.pipe(
               Effect.provideService(DatabaseService, tx),
+              Effect.provideService(ReadDatabaseService, readOnlyDatabaseClient(tx)),
               Effect.provideService(OpenTransaction, abortsOnFailure(tx) ? Option.some(open) : Option.none()),
               // A failure the Effect caught leaves a transaction Postgres will
               // not commit: COMMIT would roll back and report nothing.

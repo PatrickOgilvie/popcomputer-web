@@ -207,6 +207,16 @@ describe('file', () => {
     expect(download.headers.get('Content-Security-Policy')).toBe('sandbox')
     expect(download.headers.get('Content-Disposition')).toStartWith('attachment;')
   })
+
+  test('disposition: inline keeps inline filename for inert media, and fails closed to attachment + sandbox for active HTML/SVG', async () => {
+    const plain = await Effect.runPromise(file('hello', { contentType: 'text/plain', filename: 'notes.txt', disposition: 'inline' }))
+    const html = await Effect.runPromise(file('<script>alert(1)</script>', { contentType: 'text/html', filename: 'evil.html', disposition: 'inline' }))
+
+    expect(plain.headers.get('Content-Disposition')).toBe(`inline; filename="notes.txt"; filename*=UTF-8''notes.txt`)
+    expect(plain.headers.get('Content-Security-Policy')).toBeNull()
+    expect(html.headers.get('Content-Disposition')).toBe(`attachment; filename="evil.html"; filename*=UTF-8''evil.html`)
+    expect(html.headers.get('Content-Security-Policy')).toBe('sandbox')
+  })
 })
 
 describe('json', () => {

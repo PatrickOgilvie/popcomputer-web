@@ -15,9 +15,16 @@ import {
   AuthService,
   background,
   bound,
+  cookie,
   DatabaseService,
+  dbRead,
+  ExecutionContextService,
+  flash,
   json,
   NotFoundError,
+  RequestMetaService,
+  responseHeader,
+  signedInUser,
   validateRequest,
 } from '@popcomputer/web/effect'
 import { betterAuthRedirect, betterAuthSession } from '@popcomputer/web/auth'
@@ -27,6 +34,11 @@ import type { WebDeclaration } from '@popcomputer/web'
 
 type TestDatabase = {
   readonly name: string
+  readonly insert?: () => Promise<void>
+  readonly update?: () => Promise<void>
+  readonly delete?: () => Promise<void>
+  readonly transaction?: () => Promise<void>
+  readonly batch?: () => Promise<void>
 }
 
 type TestAuth = {
@@ -249,6 +261,26 @@ const usesCoreServices = action(Effect.gen(function* () {
   return yield* json({ ok: true })
 }))
 
+// background() rejects response-output services at compile time (inspired by Blood's capability separation).
+{
+  const lateCookie = cookie('late', S.String, { path: '/' })
+  // @ts-expect-error background() cannot use ResponseHeaders.
+  void background('bad-header', responseHeader('X-Late', '1'))
+  // @ts-expect-error background() cannot use CookieService.
+  void background('bad-cookie', lateCookie.set('1'))
+  // @ts-expect-error background() cannot use PageService.
+  void background('bad-flash', flash('notice', 'Saved'))
+  // @ts-expect-error background() cannot use ResponseFactoryService.
+  void background('bad-json', json({ ok: true }))
+  void Effect.gen(function* () {
+    const exec = yield* ExecutionContextService
+    // @ts-expect-error ExecutionContextClient.runInBackground cannot use ResponseHeaders.
+    yield* exec.runInBackground(responseHeader('X-Late', '1'))
+    // @ts-expect-error ExecutionContextClient.schedule cannot use CookieService.
+    yield* exec.schedule('late', lateCookie.set('1'))
+  })
+}
+
 const failsWithDomainError = action(Effect.gen(function* () {
   yield* new TestDomainFailure()
 
@@ -369,4 +401,94 @@ type PublicUserOf<Web> = Web extends WebDeclaration<infer Types> ? Types['public
   const textAsNumber: PublicUserOf<typeof textIds> = { id: 1, name: null, image: null }
 
   void [serialUser, serialAsText, textUser, textAsNumber]
+}
+
+// ============================================================================
+// v2 Capability Boundaries (ReadDatabaseService, signedInUser, RequestMetaService,
+// structural route policy builders, and cache() response-output exclusion)
+// ============================================================================
+
+{
+  // dbRead statically omits mutation/transaction/batch methods from the DB client.
+  const validRead = dbRead((db) => Promise.resolve(db.name))
+  const readOnlyAction = action(Effect.gen(function* () {
+    const name = yield* validRead
+
+    return yield* json({ name })
+  }))
+  const badReadInsert = dbRead((db) => {
+    // @ts-expect-error ReadDatabaseType omits insert() at compile time.
+    return Promise.resolve(db.insert?.())
+  })
+  const badReadDelete = dbRead((db) => {
+    // @ts-expect-error ReadDatabaseType omits delete() at compile time.
+    return Promise.resolve(db.delete?.())
+  })
+  void [badReadInsert, badReadDelete]
+
+  // signedInUser requires AuthUserService (provided by routes.authed() / RequireAuthLayer) and has E = never.
+  const authedAction = action(Effect.gen(function* () {
+    const auth = yield* signedInUser
+    const userId: string = auth.user.id
+
+    return yield* json({ userId })
+  }))
+
+  // RequestMetaService is lean: method/url/header/headers/raw, never env/query/json.
+  const metaAction = action(Effect.gen(function* () {
+    const meta = yield* RequestMetaService
+    const method: string = meta.method
+    const bearer = meta.header('authorization')
+    // @ts-expect-error RequestMetaService does not expose raw Worker env bindings.
+    void meta.env
+    // @ts-expect-error RequestMetaService does not parse query parameters.
+    void meta.query
+    // @ts-expect-error RequestMetaService does not parse request bodies.
+    void meta.json
+
+    return yield* json({ method, bearer })
+  }))
+
+  // cache() rejects compute Effects that depend on response-output services (which break SWR).
+  const badCachedHeader = cache(
+    'bad-header',
+    // @ts-expect-error cache() compute cannot use ResponseHeaders (breaks SWR background refresh).
+    Effect.andThen(responseHeader('X-Bad', '1'), Effect.succeed(1)),
+    S.Number,
+    { ttl: '1 minute' }
+  )
+  void badCachedHeader
+
+  const noDb = setupWeb(new Hono<TestEnv>(), {
+    version: 'type-test',
+    render: (page) => JSON.stringify(page),
+  })
+  // @ts-expect-error dbRead requires ReadDatabaseService, which setupWeb provides only with database.
+  noDb.routes.get('/read-without-db', readOnlyAction)
+  // @ts-expect-error signedInUser requires routes.authed() or RequireAuthLayer.
+  noDb.routes.get('/authed-without-layer', authedAction)
+  // RequestMetaService is in CoreServices on every route.
+  noDb.routes.get('/meta', metaAction)
+
+  // Structural builders provide AuthUserService + guard services cleanly.
+  class TenantWitness extends Context.Service<TenantWitness, { readonly orgId: string }>()('test/TenantWitness') {}
+  const withDb = setupWeb(new Hono<TestEnv>(), {
+    version: 'type-test',
+    render: (page) => JSON.stringify(page),
+    database: (context) => ({ name: context.env.DATABASE_NAME }),
+  })
+  withDb.routes.get('/read-ok', readOnlyAction)
+  withDb.routes.authed().get('/authed-ok', authedAction)
+  withDb.routes
+    .authed()
+    .guarded(TenantWitness, Effect.gen(function* () {
+      const auth = yield* signedInUser
+      return TenantWitness.of({ orgId: auth.user.id })
+    }))
+    .sensitive()
+    .get('/tenant-secret', action(Effect.gen(function* () {
+      const auth = yield* signedInUser
+      const tenant = yield* TenantWitness
+      return yield* json({ userId: auth.user.id, orgId: tenant.orgId })
+    })))
 }

@@ -1660,4 +1660,27 @@ describe('kvCache', () => {
       expect([...store.keys()].filter((k) => k.endsWith(':parity')).length).toBe(1)
     }).pipe(Effect.provide(layer), Effect.runPromise)
   })
+
+  it('classifies missing CacheService as ConfigurationError instead of opaque Effect defect', async () => {
+    const { Hono } = await import('hono')
+    const { setupWeb } = await import('../src/setup.js')
+    const { action } = await import('../src/effect/action.js')
+    const { json } = await import('../src/effect/responses.js')
+    const app = new Hono()
+    const { routes } = setupWeb(app, { version: '1', render: (p) => JSON.stringify(p) })
+
+    // SAFETY: intentionally omits kvCache() to verify runtime ConfigurationError classification.
+    routes.get('/missing-cache', action(Effect.gen(function* () {
+      const value = yield* cache('k', Effect.succeed(1), S.Number, { ttl: '1 minute' })
+
+      return yield* json({ value })
+    })) as unknown as Parameters<typeof routes.get>[1])
+
+    const res = await app.request('/missing-cache', { headers: { Accept: 'application/json' } })
+    const body = await res.json() as { code: string; tag: string }
+
+    expect(res.status).toBe(500)
+    expect(body.tag).toBe('ConfigurationError')
+    expect(body.code).toBe('WEB_CFG_305_INVALID_CONFIG')
+  })
 })

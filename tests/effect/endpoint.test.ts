@@ -119,6 +119,20 @@ describe('endpoint actions', () => {
     expect(body).toEqual({ data: [{ id: 'p1', name: 'Café Nero', rating: 4, createdAt: created.toISOString() }] })
   })
 
+  test('rejects undeclared excess query parameters and excess JSON body properties with 422', async () => {
+    const { app } = createApp()
+
+    const badQuery = await app.request('/api/places?minRating=3&stauts=closed')
+    expect(badQuery.status).toBe(422)
+
+    const badBody = await app.request('/api/places', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'New Bistro', rating: 5, role: 'admin' }),
+    })
+    expect(badBody.status).toBe(422)
+  })
+
   test('answer a create with its status and the headers the action adds', async () => {
     const { app } = createApp()
     const res = await app.request('/api/places', {

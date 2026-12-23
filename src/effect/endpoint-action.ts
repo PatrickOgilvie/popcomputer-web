@@ -104,12 +104,16 @@ export function endpointAction<const Ep extends Endpoint, Err, R>(
     if (spec.auth === true) input.auth = yield* authorize()
 
     if (spec.query !== undefined) {
-      input.query = yield* validateRequest(spec.query, { request: { order: ['query'] } })
+      input.query = yield* validateRequest(spec.query, {
+        request: { order: ['query'] },
+        parseOptions: { onExcessProperty: 'error' },
+      })
     }
 
     if (body !== undefined) {
       input.body = yield* validateRequest(body, {
         request: { order: ['body'] },
+        parseOptions: { onExcessProperty: 'error' },
         ...(spec.bodyLimit !== undefined ? { bodyLimit: spec.bodyLimit } : {}),
       })
     }

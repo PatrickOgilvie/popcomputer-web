@@ -6,28 +6,36 @@
  * test seams in `@popcomputer/web/testing`.
  */
 
-// Guards
+// Guards & Composable Route Layers
 export { guard } from './guard.js'
+export { composeRouteLayers } from './layer-facts.js'
 
 // Services
 export {
   DatabaseService,
+  ReadDatabaseService,
   AuthService,
   AuthUserService,
   PageService,
   RequestService,
+  RequestMetaService,
   RequestStateService,
   BindingsService,
   ExecutionContextService,
   authorize,
+  signedInUser,
   type AuthUser,
   type PageRenderer,
   type RequestContext,
+  type RequestMeta,
   type BodyReadOptions,
   type RequestStateClient,
   type ExecutionContextClient,
+  type BackgroundForbiddenService,
+  type BackgroundEffectAllowed,
   type DefaultAuthUser,
   type DatabaseType,
+  type ReadDatabaseType,
   type SchemaType,
   type AuthType,
   type BindingsType,
@@ -165,6 +173,7 @@ export {
 
 // Database operations
 export {
+  dbRead,
   dbQuery,
   dbMutation,
   dbTransaction,

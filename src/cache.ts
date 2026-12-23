@@ -9,7 +9,7 @@
  */
 
 import { Clock, Duration, Effect, Layer, Option, Random, Schedule, Schema } from 'effect'
-import { CacheService, ExecutionContextService, type CacheClient } from './effect/services.js'
+import { CacheService, ExecutionContextService, type BackgroundEffectAllowed, type CacheClient } from './effect/services.js'
 import { CacheError } from './effect/errors.js'
 import { observeOrLog } from './effect/error-observer.js'
 import { afterCommit, inTransaction } from './effect/commit.js'
@@ -380,7 +380,7 @@ export function kvCache(kv: KVNamespaceLike): Layer.Layer<CacheService> {
  */
 export const cache = <V, E, R>(
   key: string,
-  compute: Effect.Effect<V, E, R>,
+  compute: Effect.Effect<V, E, R> & BackgroundEffectAllowed<R>,
   schema: CacheSchema<V>,
   options: CacheOptions
 ): Effect.Effect<V, E, R | CacheService> =>
@@ -462,13 +462,15 @@ export const cache = <V, E, R>(
         if (executionContext?.isAvailable === true) {
           // Inside a transaction, the refresh waits for its commit, and
           // reads what committed, not the closed transaction.
-          yield* afterCommit(executionContext.runInBackground(
-            Effect.gen(function* () {
-              const since = yield* Clock.currentTimeMillis
-              const freshValue = yield* compute
-              yield* storeInCache(freshValue, since)
-            })
-          ))
+          // SAFETY: `compute` already proved `BackgroundEffectAllowed<R>` at `cache()`'s boundary,
+          // and `storeInCache` requires only `CacheService` (never a response-output service).
+          const refresh = Effect.gen(function* () {
+            const since = yield* Clock.currentTimeMillis
+            const freshValue = yield* compute
+            yield* storeInCache(freshValue, since)
+          }) as Effect.Effect<void, E, R> & BackgroundEffectAllowed<R>
+
+          yield* afterCommit(executionContext.runInBackground(refresh))
 
           return entry.v
         }

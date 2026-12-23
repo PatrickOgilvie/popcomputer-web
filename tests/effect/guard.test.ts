@@ -301,4 +301,101 @@ describe('guard()', () => {
     expect((await app.request('/orgs/acme/projects/rocket/archive', archive, as('ada'))).status).toBe(200)
     expect((await app.request('/orgs/acme/projects/rocket/archive', archive, as('bob'))).status).toBe(403)
   })
+
+  test('composeRouteLayers preserves RequireAuthLayer, RequireGuestLayer and guard metadata across routes.access() and web.toJson()', async () => {
+    const { composeRouteLayers } = await import('../../src/effect/layer-facts.js')
+    const { RequireAuthLayer, RequireGuestLayer } = await import('../../src/effect/auth.js')
+    const { render } = await import('../../src/effect/responses.js')
+    const app = new Hono()
+    const web = setupWeb(app, { version: '1', render: (p) => JSON.stringify(p) })
+
+    class Telemetry extends Context.Service<Telemetry, { readonly id: string }>()('test/Telemetry') {}
+    const TelemetryLayer = Layer.succeed(Telemetry, Telemetry.of({ id: 't1' }))
+    const IpGuard = guard(Effect.void)
+
+    const authedWithTelemetry = composeRouteLayers(RequireAuthLayer, TelemetryLayer)
+    const guestWithTelemetry = composeRouteLayers(RequireGuestLayer, TelemetryLayer)
+    const authedAndGuarded = composeRouteLayers(RequireAuthLayer, IpGuard, TelemetryLayer)
+
+    web.routes
+      .provide(authedWithTelemetry)
+      .get('/dash', action(Effect.gen(function* () { return yield* render('Dash', {}) })))
+    web.routes
+      .provide(guestWithTelemetry)
+      .get('/login', action(Effect.gen(function* () { return yield* render('Login', {}) })))
+    web.routes
+      .provide(authedAndGuarded)
+      .get('/beta', action(Effect.gen(function* () { return yield* render('Beta', {}) })))
+
+    const accessByPath = Object.fromEntries(web.routes.access().map((row) => [row.path, row]))
+    const manifestByPath = Object.fromEntries(web.toJson().routes.map((row) => [row.path, row]))
+
+    expect(accessByPath['/dash']).toEqual({ method: 'get', path: '/dash', signedOut: 'sign-in', owner: 'reaches', stranger: 'reaches' })
+    expect(manifestByPath['/dash']).toMatchObject({ visitors: 'signed-in', ssr: false })
+
+    expect(accessByPath['/login']).toEqual({ method: 'get', path: '/login', signedOut: 'reaches', owner: 'home', stranger: 'home' })
+    expect(manifestByPath['/login']).toMatchObject({ visitors: 'guests' })
+
+    expect(accessByPath['/beta']).toEqual({ method: 'get', path: '/beta', signedOut: 'sign-in', owner: 'guard', stranger: 'guard' })
+    expect(manifestByPath['/beta']).toMatchObject({ visitors: 'signed-in', ssr: false, guards: 1, pageCache: false })
+  })
+
+  test('structural builders routes.authed(), .guest(), .guarded(), .sensitive() preserve metadata and support signedInUser + RequestMetaService', async () => {
+    const { render } = await import('../../src/effect/responses.js')
+    const { RequestMetaService, signedInUser } = await import('../../src/effect/services.js')
+    const app = new Hono()
+    const web = setupWeb(app, { version: '1', render: (p) => JSON.stringify(p) })
+
+    class ExtraService extends Context.Service<ExtraService, { readonly tag: string }>()('test/ExtraService') {}
+    const ExtraLayer = Layer.succeed(ExtraService, ExtraService.of({ tag: 'extra' }))
+
+    web.routes
+      .authed()
+      .provide(ExtraLayer)
+      .get('/me', action(Effect.gen(function* () {
+        const auth = yield* signedInUser
+        const meta = yield* RequestMetaService
+        const extra = yield* ExtraService
+
+        return yield* json({ id: auth.user.id, method: meta.method, agent: meta.header('x-agent') ?? null, tag: extra.tag })
+      })))
+
+    web.routes
+      .guest()
+      .provide(ExtraLayer)
+      .get('/signin', action(Effect.gen(function* () { return yield* render('SignIn', {}) })))
+
+    web.routes
+      .authed()
+      .guarded(Effect.void)
+      .sensitive()
+      .get('/vault', action(Effect.gen(function* () { return yield* render('Vault', {}) })))
+
+    // Runtime checks
+    expect((await app.request('/me', asJson)).status).toBe(401)
+    const meRes = await app.request('/me', { headers: { Accept: 'application/json', 'x-agent': 'twin' } }, as('ada'))
+    expect(meRes.status).toBe(200)
+    expect(await meRes.json()).toEqual({ id: 'ada', method: 'GET', agent: 'twin', tag: 'extra' })
+
+    expect((await app.request('/signin', asJson)).status).toBe(200)
+    expect((await app.request('/signin', {}, as('ada'))).status).toBe(302)
+    expect((await app.request('/signin', asJson, as('ada'))).status).toBe(401)
+
+    const vaultRes = await app.request('/vault', asJson, as('ada'))
+    expect(vaultRes.status).toBe(200)
+    expect(vaultRes.headers.get('Cache-Control')).toContain('no-store')
+
+    // Structural metadata stays intact in routes.access() and web.toJson()
+    const accessByPath = Object.fromEntries(web.routes.access().map((row) => [row.path, row]))
+    const manifestByPath = Object.fromEntries(web.toJson().routes.map((row) => [row.path, row]))
+
+    expect(accessByPath['/me']).toEqual({ method: 'get', path: '/me', signedOut: 'sign-in', owner: 'reaches', stranger: 'reaches' })
+    expect(manifestByPath['/me']).toMatchObject({ visitors: 'signed-in', ssr: false })
+
+    expect(accessByPath['/signin']).toEqual({ method: 'get', path: '/signin', signedOut: 'reaches', owner: 'home', stranger: 'home' })
+    expect(manifestByPath['/signin']).toMatchObject({ visitors: 'guests' })
+
+    expect(accessByPath['/vault']).toEqual({ method: 'get', path: '/vault', signedOut: 'sign-in', owner: 'guard', stranger: 'guard' })
+    expect(manifestByPath['/vault']).toMatchObject({ visitors: 'signed-in', ssr: false, guards: 1, pageCache: false, sensitive: true })
+  })
 })

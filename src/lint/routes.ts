@@ -1,15 +1,34 @@
 /**
- * Rules for the route table: a builder's `provide`, `middleware`, `prefix`
- * and `jsonApi` return a new builder and change nothing on the one they are
- * called on. Written as a statement, the new builder is dropped, and the
- * routes registered after it have none of what it adds: a guard, a prefix,
- * the JSON answers.
+ * Rules for the route table:
+ * 1. `no-dropped-route-builder`: a builder's `provide`, `middleware`, `prefix`
+ *    and `jsonApi` return a new builder and change nothing on the one they are
+ *    called on.
+ * 2. `no-composed-framework-layer`: wrapping `RequireAuthLayer`,
+ *    `RequireGuestLayer`, `createGuestLayer(...)`, or `guard(...)` in Effect's
+ *    `Layer.merge` / `Layer.mergeAll` / `Layer.provide` / `Layer.provideMerge`
+ *    creates an opaque Layer that erases the framework's `layer-facts` metadata
+ *    (`routes.access()`, `visitors`/`ssr`, `guards`/`pageCache`, `sensitive`).
  */
 
-import { Imports, isCall, isMember, propertyName, rootOf, unwrap, type AstNode, type ImportDeclaration, type LintRule } from './ast.js'
+import {
+  EFFECT,
+  Imports,
+  isCall,
+  isIdentifier,
+  isMember,
+  propertyName,
+  rootOf,
+  unwrap,
+  WEB_EFFECT,
+  type AstNode,
+  type CallExpression,
+  type ImportDeclaration,
+  type LintRule,
+  type VariableDeclarator,
+} from './ast.js'
 
 /** The builder methods that derive a new builder or return a standalone Worker handler. */
-const DERIVING = new Set(['provide', 'middleware', 'prefix', 'jsonApi'])
+const DERIVING = new Set(['provide', 'middleware', 'prefix', 'jsonApi', 'authed', 'guest', 'guarded', 'sensitive'])
 const HANDLER_RETURNING = new Set(['workflowHandler'])
 
 interface ExpressionStatement extends AstNode {
@@ -79,3 +98,67 @@ export const noDroppedRouteBuilder: LintRule = {
 
 /** Effect's entrypoints, whose `provide` builds no route. */
 const EFFECT_SOURCES: ReadonlySet<string> = new Set(['effect', 'effect/Effect', 'effect/Layer', 'effect/Stream'])
+
+const LAYER_COMBINATORS = new Set(['merge', 'mergeAll', 'provide', 'provideMerge'])
+const FRAMEWORK_LAYER_VALUES = new Set(['RequireAuthLayer', 'RequireGuestLayer'])
+const FRAMEWORK_LAYER_CALLS = new Set(['createGuestLayer', 'guard', 'composeRouteLayers'])
+
+export const noComposedFrameworkLayer: LintRule = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Compose framework route layers with chained routes.provide() or composeRouteLayers(), not Layer.merge/provide.' },
+    messages: {
+      composed:
+        'Layer.{{combinator}}(...) wraps {{layer}} in an opaque Effect Layer, which erases its route metadata from routes.access(), ssr, pageCache and sensitive checks. Chain routes.provide(a).provide(b) or combine reusable stacks with composeRouteLayers(...).',
+    },
+  },
+  create(context) {
+    const imports = new Imports()
+    const frameworkLayerVars = new Map<string, string>()
+
+    const frameworkLayerName = (node: AstNode): string | undefined => {
+      const value = unwrap(node)
+
+      if (isIdentifier(value)) {
+        const imported = imports.importedName(value, WEB_EFFECT)
+
+        if (imported !== undefined && FRAMEWORK_LAYER_VALUES.has(imported)) return imported
+
+        return frameworkLayerVars.get(value.name)
+      }
+
+      if (isCall(value)) {
+        const called = imports.calledName(value, WEB_EFFECT)
+
+        if (called !== undefined && FRAMEWORK_LAYER_CALLS.has(called)) return `${called}(...)`
+      }
+
+      return undefined
+    }
+
+    return {
+      ImportDeclaration: (node: ImportDeclaration) => imports.add(node),
+      VariableDeclarator(node: VariableDeclarator) {
+        if (!isIdentifier(node.id) || node.init === null) return
+
+        const kind = frameworkLayerName(node.init)
+
+        if (kind !== undefined) frameworkLayerVars.set(node.id.name, kind)
+      },
+      CallExpression(node: CallExpression) {
+        const combinator = imports.calledName(node, EFFECT, 'Layer')
+
+        if (combinator === undefined || !LAYER_COMBINATORS.has(combinator)) return
+
+        for (const arg of node.arguments) {
+          const layer = frameworkLayerName(arg)
+
+          if (layer !== undefined) {
+            context.report({ node, messageId: 'composed', data: { combinator, layer } })
+            return
+          }
+        }
+      },
+    }
+  },
+}

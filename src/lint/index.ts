@@ -32,6 +32,7 @@ import {
   noHonoContextInAction,
   noProvisionInAction,
   noRawRequestInput,
+  noRequestEnv,
   noRawResponseInAction,
   noValidationInEndpoint,
   noRawAiBinding,
@@ -40,7 +41,13 @@ import {
   requireBackground,
 } from './actions.js'
 import { requireBindingAccess } from './bindings.js'
-import { noModuleLevelMutableState, noServerImportsInPages, noTestingInProduction } from './boundaries.js'
+import {
+  noHttpInServices,
+  noModuleLevelMutableState,
+  noRequestIoInAppLayer,
+  noServerImportsInPages,
+  noTestingInProduction,
+} from './boundaries.js'
 import {
   noDatabaseServiceInAction,
   noExternalWorkInTransaction,
@@ -55,7 +62,7 @@ import { noUndeclaredOutbound, requireBoundModel } from './outbound.js'
 import type { RatchetOption } from './ratchet.js'
 import { explainSecurityLoosening } from './security.js'
 import { noBrowserGlobalsInRender } from './rendering.js'
-import { noDroppedRouteBuilder } from './routes.js'
+import { noComposedFrameworkLayer, noDroppedRouteBuilder } from './routes.js'
 import { testSlopRules, TEST_SLOP_PLUGIN_NAME } from './test-slop.js'
 import { uiCraftRules, UI_CRAFT_PLUGIN_NAME } from './ui-craft.js'
 import { noStubWorkflowHandler, noUnregisteredWorkflowStart } from './workflows.js'
@@ -90,6 +97,7 @@ export const rules: Readonly<Record<string, LintRule>> = {
   'no-sql-interpolation': noSqlInterpolation,
   'no-database-service-in-action': noDatabaseServiceInAction,
   'no-raw-request-input': noRawRequestInput,
+  'no-request-env': noRequestEnv,
   'no-hono-context-in-action': noHonoContextInAction,
   'no-effect-runner-in-action': noEffectRunnerInAction,
   'no-catch-all-in-action': noCatchAllInAction,
@@ -104,9 +112,12 @@ export const rules: Readonly<Record<string, LintRule>> = {
   'require-binding-access': requireBindingAccess,
   'no-floating-effect': noFloatingEffect,
   'no-dropped-route-builder': noDroppedRouteBuilder,
+  'no-composed-framework-layer': noComposedFrameworkLayer,
   'no-module-level-mutable-state': noModuleLevelMutableState,
   'no-testing-in-production': noTestingInProduction,
   'no-server-imports-in-pages': noServerImportsInPages,
+  'no-http-in-services': noHttpInServices,
+  'no-request-io-in-app-layer': noRequestIoInAppLayer,
   'no-browser-globals-in-render': noBrowserGlobalsInRender,
   'require-disable-reason': requireDisableReason,
   'explain-security-loosening': explainSecurityLoosening,

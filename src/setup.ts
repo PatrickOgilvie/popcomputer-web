@@ -15,6 +15,7 @@ import { observedRequestContext, pageCache, privateByDefault } from './page-cach
 import type {
   AuthService,
   DatabaseService,
+  ReadDatabaseService,
   DatabaseType,
   AuthType,
   AuthUser,
@@ -358,7 +359,7 @@ type AuthClientServices<DB> = [DB] extends [never]
  */
 export type WebRouteServices<HasDatabase extends boolean, Auth, CustomServices> =
   | CoreServices
-  | (HasDatabase extends true ? DatabaseService : never)
+  | (HasDatabase extends true ? DatabaseService | ReadDatabaseService : never)
   | ([Auth] extends [never] ? never : AuthService)
   | CustomServices
 

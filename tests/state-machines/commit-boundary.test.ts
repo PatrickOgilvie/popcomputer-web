@@ -6,7 +6,7 @@ import { describe, expect, test } from 'bun:test'
 import { PGlite } from '@electric-sql/pglite'
 import { drizzle } from 'drizzle-orm/pglite'
 import { pgTable, text } from 'drizzle-orm/pg-core'
-import { Effect, Layer, Option, Schema as S } from 'effect'
+import { Context, Effect, Layer, Option, Schema as S } from 'effect'
 import { Hono } from 'hono'
 import { CacheService, cache, cacheGet, invalidateCacheTags } from '../../src/cache.js'
 import { action } from '../../src/effect/action.js'
@@ -281,5 +281,30 @@ describe('work inside a transaction waits for its commit', () => {
     expect((await app.request('/save', api, env)).status).toBe(200)
     expect(generations[1]).toBe(generations[0])
     expect(generations[2]).not.toBe(generations[1])
+  })
+
+  test('afterCommit captures services provided inside dbTransaction so committed hooks never crash with missing inner service', async () => {
+    const { afterCommit } = await import('../../src/effect/commit.js')
+    const { app, routes, env, insert } = await harness()
+    const seen: string[] = []
+
+    class InnerAudit extends Context.Service<InnerAudit, { readonly label: string }>()('test/InnerAudit') {}
+
+    routes.post('/save-inner', action(Effect.gen(function* () {
+      yield* dbTransaction(
+        Effect.gen(function* () {
+          yield* insert('inner-1')
+          yield* afterCommit(Effect.map(InnerAudit, (audit) => {
+            seen.push(audit.label)
+          }))
+        }).pipe(Effect.provideService(InnerAudit, InnerAudit.of({ label: 'captured-inner' })))
+      )
+
+      return yield* json({ ok: true })
+    })))
+
+    const res = await app.request('/save-inner', api, env)
+    expect(res.status).toBe(200)
+    expect(seen).toEqual(['captured-inner'])
   })
 })

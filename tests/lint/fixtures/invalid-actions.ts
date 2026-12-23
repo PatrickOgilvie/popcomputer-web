@@ -11,9 +11,10 @@ export const readsAround = action(Effect.gen(function* () {
   const request = yield* RequestService
   const body = yield* Effect.promise(() => request.json()) // expect: no-raw-request-input
   const page = request.query() // expect: no-raw-request-input
+  const leaked = request.env // expect: no-request-env
   const db = yield* DatabaseService // expect: no-database-service-in-action
   const key = c.env // expect: no-hono-context-in-action
-  void [body, page, db, key]
+  void [body, page, leaked, db, key]
 
   Effect.runPromise(Effect.void) // expect: no-effect-runner-in-action
   yield* dbMutation((db) => db.insert(audit).values({ id: 'a1' })).pipe(Effect.catch(() => Effect.void)) // expect: no-catch-all-in-action

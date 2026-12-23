@@ -26,21 +26,25 @@ import {
 } from './response-cache.js'
 import {
   DatabaseService,
+  ReadDatabaseService,
   AuthService,
   AuthUserService,
   PageService,
   RequestService,
+  RequestMetaService,
   RequestStateService,
   ResponseFactoryService,
   BindingsService,
   ExecutionContextService,
   type RequestContext,
+  type RequestMeta,
   type RequestStateClient,
   type ResponseFactory,
   type PageRenderer,
   type ExecutionContextClient,
   type BindingsType,
 } from './services.js'
+import { readOnlyDatabaseClient } from './database.js'
 import { readTestLayer } from './test-env.js'
 import type { RouteBindingsConfig } from './binding.js'
 import type { DeclaredFields, PageSchemas } from './pages.js'
@@ -460,15 +464,57 @@ function createBackgroundSupervisor<E extends Env>(
     ctx?.waitUntil(held)
   }
 
+  const refuseBackgroundWrite = (what: string): never => {
+    throw new Error(`${what} was written after the response was finished, which cannot carry it. Write it before the action answers, not in background work or a streamed body.`)
+  }
+
   // The work runs beside the action and may outlive it, so what it names with
-  // purgeCache is its own to purge once it succeeds.
+  // purgeCache is its own to purge once it succeeds. Response-output services
+  // are replaced with refusing guards immediately so synchronous writes inside
+  // background work can never race with finishResponse or leak onto the answer.
   const schedule = <A, Err, R>(
     operation: string,
     effect: Effect.Effect<A, Err, R>
   ): Effect.Effect<void, never, R> =>
     Effect.flatMap(withOwnPurges(effect), (owned) =>
       Effect.flatMap(Effect.context<R>(), (context) =>
-        Effect.sync(() => hold(Effect.runPromise(makeObservedBackground(operation, owned).pipe(Effect.provide(context)))))
+        Effect.sync(() => {
+          const originalCookies = EffectContext.getOption(context, CookieService)
+          const bgCookies: CookieJar = {
+            get: (name) => (Option.isSome(originalCookies) ? originalCookies.value.get(name) : undefined),
+            set: ({ name }) => refuseBackgroundWrite(`The cookie ${name}`),
+            append: (setCookie) => refuseBackgroundWrite(`The cookie ${setCookie.split('=')[0] ?? 'cookie'}`),
+            ...(Option.isSome(originalCookies) && originalCookies.value.requestPath !== undefined
+              ? { requestPath: originalCookies.value.requestPath }
+              : {}),
+            ...(Option.isSome(originalCookies) && originalCookies.value.resolvePath !== undefined
+              ? { resolvePath: originalCookies.value.resolvePath }
+              : {}),
+          }
+          const bgHeaders = {
+            append: (name: string) => refuseBackgroundWrite(`The header ${name}`),
+          }
+          const originalPage = EffectContext.getOption(context, PageService)
+          const bgPage: PageRenderer = {
+            ...(Option.isSome(originalPage) ? { pages: originalPage.value.pages, shared: originalPage.value.shared, flashed: originalPage.value.flashed } : {}),
+            render: (component) => refuseBackgroundWrite(`The page ${component}`),
+            share: (key) => refuseBackgroundWrite(`The shared prop ${key}`),
+            flash: (key) => refuseBackgroundWrite(`The flash value ${key}`),
+          }
+
+          hold(
+            Effect.runPromise(
+              makeObservedBackground(
+                operation,
+                owned.pipe(
+                  Effect.provideService(CookieService, bgCookies),
+                  Effect.provideService(ResponseHeaders, bgHeaders),
+                  Effect.provideService(PageService, bgPage)
+                )
+              ).pipe(Effect.provide(context))
+            )
+          )
+        })
       )
     )
 
@@ -666,12 +712,14 @@ export function buildContextLayer<E extends Env, CustomServices = never>(
   configuration: Layer.Layer<never> = bindingsConfiguration(c.env)
 ): Layer.Layer<
   | RequestService
+  | RequestMetaService
   | RequestStateService
   | ResponseFactoryService
   | CookieService
   | ResponseHeaders
   | PageService
   | DatabaseService
+  | ReadDatabaseService
   | AuthService
   | AuthUserService
   | BindingsService
@@ -680,7 +728,18 @@ export function buildContextLayer<E extends Env, CustomServices = never>(
   Config.ConfigError,
   never
 > {
-  const requestLayer = Layer.succeed(RequestService, createRequestContext(c))
+  const requestCtxValue = createRequestContext(c)
+  const requestLayer = Layer.succeed(RequestService, requestCtxValue)
+  const requestMeta: RequestMeta = {
+    method: requestCtxValue.method,
+    url: requestCtxValue.url,
+    get headers() {
+      return requestCtxValue.headers
+    },
+    header: (name) => requestCtxValue.header(name),
+    raw: () => requestCtxValue.raw(),
+  }
+  const requestMetaLayer = Layer.succeed(RequestMetaService, requestMeta)
 
   const requestStateLayer = Layer.succeed(
     RequestStateService,
@@ -735,6 +794,7 @@ export function buildContextLayer<E extends Env, CustomServices = never>(
 
   let baseLayer: Layer.Layer<never, Config.ConfigError, never> = Layer.mergeAll(
     requestLayer,
+    requestMetaLayer,
     requestStateLayer,
     responseLayer,
     cookieLayer,
@@ -748,7 +808,12 @@ export function buildContextLayer<E extends Env, CustomServices = never>(
 
   // Each use of the database is a data read, so its page renders per request.
   if (requestCtx.db !== undefined) {
-    baseLayer = Layer.merge(baseLayer, Layer.succeed(DatabaseService, trackDatabase(c, requestCtx.db)))
+    const trackedDb = trackDatabase(c, requestCtx.db)
+    baseLayer = Layer.mergeAll(
+      baseLayer,
+      Layer.succeed(DatabaseService, trackedDb),
+      Layer.succeed(ReadDatabaseService, readOnlyDatabaseClient(trackedDb))
+    )
   }
 
   if (requestCtx.auth !== undefined) {
@@ -779,6 +844,7 @@ export function buildContextLayer<E extends Env, CustomServices = never>(
   // SAFETY: The Hono adapter has already constrained this value at the request boundary; this assertion bridges an overload its generic context cannot retain.
   return baseLayer as Layer.Layer<
     | RequestService
+    | RequestMetaService
     | RequestStateService
     | ResponseFactoryService
     | CookieService
@@ -787,6 +853,7 @@ export function buildContextLayer<E extends Env, CustomServices = never>(
     | BindingsService
     | ExecutionContextService
     | DatabaseService
+    | ReadDatabaseService
     | AuthService
     | AuthUserService
     | CustomServices,

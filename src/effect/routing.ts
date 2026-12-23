@@ -50,8 +50,9 @@ import {
   type CacheTag,
   type RouteCacheOptions,
 } from './response-cache.js'
-import { AuthUserService, RequestService, type DatabaseService } from './services.js'
-import { isGuard } from './guard.js'
+import { AuthUserService, RequestMetaService, RequestService, type AuthUser, type DatabaseService, type ReadDatabaseService } from './services.js'
+import { createGuestLayer, RequireAuthLayer, RequireGuestLayer } from './auth.js'
+import { guard, isGuard, type GuardDecision } from './guard.js'
 import { RouteRecords, routeModelsLayer, routeModelsOnce, type RouteModels } from './route-models.js'
 import { workBeganLayer } from './work-began.js'
 import {
@@ -76,7 +77,7 @@ import {
   type RouteBindingsConfig,
   type RouteModel,
 } from './binding.js'
-import type { PathParamName } from '../paths.js'
+import type { PathParamName, PathTarget } from '../paths.js'
 import type { RouteRegistry } from './route-registry.js'
 import {
   accessOf,
@@ -99,7 +100,7 @@ import {
   type WorkflowStepCall,
   type WorkflowStepResult,
 } from './workflow.js'
-import { layerFactOf } from './layer-facts.js'
+import { layerFactsOf } from './layer-facts.js'
 import { actionInputOf } from './action.js'
 import { isQueueDeclaration, type QueueDeclaration } from './queue.js'
 import {
@@ -137,6 +138,7 @@ export type EffectHandler<R = never, E extends AppError = AppError> = Effect.Eff
  */
 export type CoreServices =
   | RequestService
+  | RequestMetaService
   | RequestStateService
   | ResponseCacheService
   | ResponseFactoryService
@@ -154,7 +156,7 @@ export type CoreServices =
  * the database and auth services. `effectRoutes(app)` assumes all of them;
  * the `routes` that setupWeb returns include only what it configures.
  */
-export type BaseServices = CoreServices | DatabaseService | AuthService
+export type BaseServices = CoreServices | DatabaseService | ReadDatabaseService | AuthService
 
 /** The key a service tag declares, for naming it in a type error. */
 type ServiceKey<Service> = Service extends { readonly key: infer Key extends string }
@@ -829,8 +831,29 @@ function hasPrivateRequestState<E extends Env>(c: HonoContext<E>): boolean {
  * `RequireAuthLayer`, `RequireGuestLayer` or a `createGuestLayer` layer
  * among them says.
  */
-function visitorsOf(layers: ReadonlyArray<Layer.Layer<never, unknown, unknown>>): RouteVisitors {
-  return layers.map(layerFactOf).find((fact) => fact === 'signed-in' || fact === 'guests') ?? 'anyone'
+/** Structural route access/caching policy tracked directly on `EffectRouteBuilder`. */
+interface RouteBuilderPolicy {
+  readonly visitors?: 'signed-in' | 'guests'
+  readonly guards: number
+  readonly sensitive: boolean
+}
+
+const EMPTY_ROUTE_POLICY: RouteBuilderPolicy = { guards: 0, sensitive: false }
+
+function visitorsOf(
+  layers: ReadonlyArray<Layer.Layer<never, unknown, unknown>>,
+  policy: RouteBuilderPolicy = EMPTY_ROUTE_POLICY
+): RouteVisitors {
+  if (policy.visitors !== undefined) return policy.visitors
+
+  for (const layer of layers) {
+    const facts = layerFactsOf(layer)
+
+    if (facts.has('signed-in')) return 'signed-in'
+    if (facts.has('guests')) return 'guests'
+  }
+
+  return 'anyone'
 }
 
 export class EffectRouteBuilder<
@@ -851,7 +874,9 @@ export class EffectRouteBuilder<
     /** Whether every request to these routes is a JSON client (`jsonApi()`). */
     private readonly answersJson: boolean = false,
     /** How this builder was derived, which a registration on it marks used; none for a root. */
-    private readonly use: BuilderUse | undefined = undefined
+    private readonly use: BuilderUse | undefined = undefined,
+    /** Structural policy set via `authed()`, `guest()`, `guarded()`, `sensitive()`. */
+    private readonly policy: RouteBuilderPolicy = EMPTY_ROUTE_POLICY
   ) {
     routesOfApp(app)
     this.installRunner()
@@ -1438,7 +1463,111 @@ export class EffectRouteBuilder<
       // that needs it; one that decides who gets in, a guard or
       // RequireAuthLayer, is no type error, so the first request checks it.
       // A builder kept for a job's services may run it only later.
-      layerFactOf(layer) === undefined ? this.use : this.derive('provide(...)')
+      layerFactsOf(layer).size === 0 ? this.use : this.derive('provide(...)'),
+      this.policy
+    )
+  }
+
+  /**
+   * Require a signed-in visitor for every route on this builder.
+   *
+   * Structurally records the `'signed-in'` visitor policy (disabling default SSR
+   * and making `routes.access()` immune to layer-composition erasure) and provides
+   * `AuthUserService` so actions can read `yield* signedInUser` with compile-time proof.
+   */
+  authed(): EffectRouteBuilder<E, Services | AuthUserService, Path, Needs> {
+    return new EffectRouteBuilder<E, Services | AuthUserService, Path, Needs>(
+      this.app,
+      [...this.layers, RequireAuthLayer as Layer.Layer<never, AppError, never>],
+      this.pathPrefix,
+      this.bridgeConfig,
+      this.registry,
+      this.middlewares,
+      this.answersJson,
+      this.derive('authed()'),
+      { ...this.policy, visitors: 'signed-in' }
+    )
+  }
+
+  /**
+   * Restrict routes on this builder to guests (sending signed-in visitors to
+   * `auth.homePath`, or `redirectTo` when given). Structurally records the
+   * `'guests'` visitor policy.
+   */
+  guest<const RedirectPath extends string = string>(
+    allowUser?: (authUser: AuthUser) => boolean,
+    redirectTo?: RedirectPath & PathTarget<RedirectPath>
+  ): EffectRouteBuilder<E, Services, Path, Needs> {
+    const guestLayer = allowUser === undefined
+      ? RequireGuestLayer
+      : createGuestLayer<RedirectPath>(allowUser, redirectTo)
+
+    return new EffectRouteBuilder<E, Services, Path, Needs>(
+      this.app,
+      [...this.layers, guestLayer as Layer.Layer<never, AppError, never>],
+      this.pathPrefix,
+      this.bridgeConfig,
+      this.registry,
+      this.middlewares,
+      this.answersJson,
+      this.derive('guest()'),
+      { ...this.policy, visitors: this.policy.visitors ?? 'guests' }
+    )
+  }
+
+  /**
+   * Guard every route on this builder with a decision Effect, service-finding
+   * guard, or guard Layer, recording the guard structurally on the route policy
+   * so default page caching is always disabled and `routes.access()` stays exact.
+   */
+  guarded<X, GuardErr extends AppError, GuardReq extends Services | RouteModel<string> | Scope.Scope | GuardDecision>(
+    decide: Effect.Effect<X, GuardErr, GuardReq>
+  ): EffectRouteBuilder<E, Services, Path, Needs | Exclude<GuardReq, Services | Scope.Scope | GuardDecision>>
+  guarded<I, S, GuardErr extends AppError, GuardReq extends Services | RouteModel<string> | Scope.Scope | GuardDecision>(
+    service: EffectContext.Key<I, S>,
+    find: Effect.Effect<NoInfer<S>, GuardErr, GuardReq>
+  ): EffectRouteBuilder<E, Services | I, Path, Needs | Exclude<GuardReq, Services | Scope.Scope | GuardDecision>>
+  guarded<S, GuardErr extends AppError, GuardReq extends Services | RouteModel<string> | GuardDecision>(
+    layer: Layer.Layer<S, GuardErr, GuardReq>
+  ): EffectRouteBuilder<E, Services | S, Path, Needs | Exclude<GuardReq, Services | GuardDecision>>
+  guarded(
+    first: Effect.Effect<unknown, unknown, unknown> | Layer.Layer<unknown, unknown, unknown> | EffectContext.Key<unknown, unknown>,
+    find?: Effect.Effect<unknown, unknown, unknown>
+  ): EffectRouteBuilder<E, Services, Path, Needs> {
+    const wrapped = find !== undefined
+      ? guard(first as EffectContext.Key<unknown, unknown>, find)
+      : Layer.isLayer(first)
+        ? (isGuard(first as Layer.Layer<never, unknown, unknown>) ? first : guard(first))
+        : guard(first as Effect.Effect<unknown, unknown, unknown>)
+
+    return new EffectRouteBuilder<E, Services, Path, Needs>(
+      this.app,
+      [...this.layers, wrapped as Layer.Layer<never, AppError, never>],
+      this.pathPrefix,
+      this.bridgeConfig,
+      this.registry,
+      this.middlewares,
+      this.answersJson,
+      this.derive('guarded(...)'),
+      { ...this.policy, guards: this.policy.guards + 1 }
+    )
+  }
+
+  /**
+   * Structurally mark every route on this builder as `sensitive: true`
+   * (disabling default page caching and flagging sensitive access in `web.toJson()`).
+   */
+  sensitive(): EffectRouteBuilder<E, Services, Path, Needs> {
+    return new EffectRouteBuilder<E, Services, Path, Needs>(
+      this.app,
+      this.layers,
+      this.pathPrefix,
+      this.bridgeConfig,
+      this.registry,
+      this.middlewares,
+      this.answersJson,
+      this.derive('sensitive()'),
+      { ...this.policy, sensitive: true }
     )
   }
 
@@ -1470,7 +1599,8 @@ export class EffectRouteBuilder<
       this.registry,
       [...this.middlewares, ...handlers],
       this.answersJson,
-      this.derive('middleware(...)')
+      this.derive('middleware(...)'),
+      this.policy
     )
   }
 
@@ -1557,7 +1687,8 @@ export class EffectRouteBuilder<
       this.registry,
       this.middlewares,
       this.answersJson,
-      this.derive(`prefix('${normalizedPath}')`)
+      this.derive(`prefix('${normalizedPath}')`),
+      this.policy
     )
   }
 
@@ -1579,7 +1710,8 @@ export class EffectRouteBuilder<
       this.registry,
       this.middlewares,
       true,
-      this.derive('jsonApi()')
+      this.derive('jsonApi()'),
+      this.policy
     )
   }
 
@@ -1983,7 +2115,7 @@ export class EffectRouteBuilder<
       ).atStartup()
     }
 
-    const guards = this.layers.filter(isGuard).length
+    const guards = Math.max(this.policy.guards, this.layers.filter(isGuard).length)
     const input = actionInputOf(effect)
     const page = input?.options.page
 
@@ -2000,7 +2132,7 @@ export class EffectRouteBuilder<
 
     this.registry.assertNameFree(options?.name)
 
-    const visitors = visitorsOf(this.layers)
+    const visitors = visitorsOf(this.layers, this.policy)
 
     // The route's row: every fact its registration states, which its
     // handler is derived from. The registry holds it once Hono has accepted
@@ -2016,13 +2148,13 @@ export class EffectRouteBuilder<
       routePath,
       models: declaredModels(bindings, configured ?? declared?.bindings, schema, personal),
       answers: this.answersJson ? 'json' : 'page',
-      cache: options?.cache ?? 'default',
+      cache: options?.cache ?? (this.policy.sensitive ? 'no-store' : 'default'),
       // A bound route reads its model from the database, and an explicit
       // cache option owns this route's caching. A cached page is served
       // before any guard or route middleware runs, so a route either one
       // decides for is never cached by default: it may turn visitors away by
       // what no cache key holds, such as their address or country.
-      pageCache: options?.cache === undefined && bindings.length === 0 && this.middlewares.length === 0 && guards === 0,
+      pageCache: options?.cache === undefined && bindings.length === 0 && this.middlewares.length === 0 && guards === 0 && !this.policy.sensitive,
       purges: options?.purges === true ? 'records' : options?.purges ?? [],
       form: options?.form,
       visitors,
@@ -2032,7 +2164,7 @@ export class EffectRouteBuilder<
       params: options?.params,
       endpoint,
       input,
-      ...(options?.sensitive === true || this.layers.some((layer) => layerFactOf(layer) === 'sensitive')
+      ...(options?.sensitive === true || this.policy.sensitive || this.layers.some((layer) => layerFactsOf(layer).has('sensitive'))
         ? { sensitive: true as const }
         : {}),
     })

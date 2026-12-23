@@ -5,11 +5,15 @@
  */
 
 import {
+  contains,
   Imports,
+  isCall,
   isIdentifier,
   isMember,
   propertyName,
   unwrap,
+  WEB_CACHE,
+  WEB_EFFECT,
   type AstNode,
   type CallExpression,
   type ImportDeclaration,
@@ -285,6 +289,205 @@ export const noServerImportsInPages: LintRule = {
         if (found.length === 0 || !browser) return
 
         for (const { node, source } of found) context.report({ node, messageId: 'server', data: { source } })
+      },
+    }
+  },
+}
+
+const HTTP_ONLY_SYMBOLS = new Set([
+  'RequestService',
+  'RequestMetaService',
+  'RequestStateService',
+  'CookieService',
+  'ResponseHeaders',
+  'PageService',
+  'ResponseFactoryService',
+  'render',
+  'redirect',
+  'back',
+  'json',
+  'text',
+  'noContent',
+  'file',
+  'jsonOrRender',
+  'flash',
+  'share',
+  'responseHeader',
+  'prefersJson',
+])
+
+const isServiceOrRepoPath = (path: string): boolean =>
+  /(?:^|\/)(?:services|repositories)\//.test(path)
+
+export const noHttpInServices: LintRule = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Domain services and repositories do not import HTTP request/response APIs.' },
+    messages: {
+      http:
+        'Services and repositories stay reusable across HTTP routes, queues, workflows and jobs when they avoid HTTP APIs ({{names}}). Accept decoded domain inputs, return domain values or typed errors, and leave cookies, headers, flash and HTTP responses to actions.',
+    },
+  },
+  create(context) {
+    const violations: Array<{ readonly node: AstNode; readonly names: string[] }> = []
+
+    return {
+      ImportDeclaration(node: ImportDeclaration) {
+        if (node.importKind === 'type') return
+
+        const source = node.source?.value
+
+        if (source === undefined || !WEB_EFFECT.has(source)) return
+
+        const bad: string[] = []
+
+        for (const spec of node.specifiers ?? []) {
+          if (spec.importKind === 'type') continue
+
+          const imported = spec.imported?.name
+
+          if (imported !== undefined && HTTP_ONLY_SYMBOLS.has(imported)) bad.push(imported)
+        }
+
+        if (bad.length > 0) violations.push({ node, names: bad })
+      },
+      'Program:exit'() {
+        const path = projectPath(context)
+
+        if (violations.length === 0 || !isServiceOrRepoPath(path) || isTestFile(context, path)) return
+
+        for (const { node, names } of violations) {
+          context.report({ node, messageId: 'http', data: { names: names.join(', ') } })
+        }
+      },
+    }
+  },
+}
+
+const REQUEST_BOUND_SERVICES = new Set([
+  'DatabaseService',
+  'ReadDatabaseService',
+  'CacheService',
+  'RequestService',
+  'RequestMetaService',
+  'RequestStateService',
+  'CookieService',
+  'ResponseHeaders',
+  'PageService',
+  'ResponseFactoryService',
+  'BindingsService',
+])
+
+const REQUEST_BOUND_CALLS = new Set(['dbRead', 'dbQuery', 'dbMutation', 'dbTransaction', 'dbBatch'])
+const REQUEST_BOUND_CACHE_CALLS = new Set(['cache', 'cacheGet', 'cacheSet', 'cacheInvalidate', 'cacheInvalidatePrefix', 'invalidateCacheTags'])
+
+interface PropertyNode extends AstNode {
+  readonly type: 'Property'
+  readonly key: AstNode
+  readonly value: AstNode
+}
+
+interface ObjectExpressionNode extends AstNode {
+  readonly type: 'ObjectExpression'
+  readonly properties: ReadonlyArray<AstNode>
+}
+
+export const noRequestIoInAppLayer: LintRule = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Isolate-scoped `web.services({ app })` layers must not capture request-bound I/O services.' },
+    messages: {
+      appIo:
+        'web.services({ app }) builds services once per isolate and shares them across requests, so capturing request-bound I/O ({{service}}) leaks handles across Cloudflare Workers requests. Provide this layer in web.services({ request: (c) => ... }) instead.',
+    },
+  },
+  create(context) {
+    const imports = new Imports()
+    const declarations = new Map<string, AstNode>()
+
+    const findRequestBoundUsage = (root: AstNode, seen = new Set<string>()): string | undefined => {
+      const target = unwrap(root)
+
+      if (isIdentifier(target) && !seen.has(target.name)) {
+        const init = declarations.get(target.name)
+
+        if (init !== undefined) {
+          seen.add(target.name)
+          return findRequestBoundUsage(init, seen)
+        }
+      }
+
+      let found: string | undefined
+
+      contains(target, (node) => {
+        if (found !== undefined) return true
+
+        if (isIdentifier(node)) {
+          const webName = imports.importedName(node, WEB_EFFECT)
+          const cacheName = imports.importedName(node, WEB_CACHE)
+
+          if (webName !== undefined && REQUEST_BOUND_SERVICES.has(webName)) {
+            found = webName
+            return true
+          }
+          if (cacheName === 'CacheService') {
+            found = 'CacheService'
+            return true
+          }
+        }
+
+        if (isCall(node)) {
+          const webCall = imports.calledName(node, WEB_EFFECT)
+          const cacheCall = imports.calledName(node, WEB_CACHE)
+
+          if (webCall !== undefined && REQUEST_BOUND_CALLS.has(webCall)) {
+            found = `${webCall}()`
+            return true
+          }
+          if (cacheCall !== undefined && REQUEST_BOUND_CACHE_CALLS.has(cacheCall)) {
+            found = `${cacheCall}()`
+            return true
+          }
+        }
+
+        return false
+      })
+
+      return found
+    }
+
+    return {
+      ImportDeclaration: (node: ImportDeclaration) => imports.add(node),
+      VariableDeclarator(node: VariableDeclarator) {
+        if (isIdentifier(node.id) && node.init !== null) declarations.set(node.id.name, node.init)
+      },
+      CallExpression(node: CallExpression) {
+        const callee = unwrap(node.callee)
+
+        if (!isMember(callee) || propertyName(callee) !== 'services') return
+
+        const arg = node.arguments[0]
+
+        if (arg === undefined) return
+
+        const obj = unwrap(arg)
+
+        if (obj.type !== 'ObjectExpression') return
+
+        for (const prop of (obj as ObjectExpressionNode).properties) {
+          if (prop.type !== 'Property') continue
+
+          const entry = prop as PropertyNode
+          const key = unwrap(entry.key)
+
+          if (!isIdentifier(key) || key.name !== 'app') continue
+
+          const leaked = findRequestBoundUsage(entry.value)
+
+          if (leaked !== undefined) {
+            context.report({ node: entry, messageId: 'appIo', data: { service: leaked } })
+          }
+        }
       },
     }
   },

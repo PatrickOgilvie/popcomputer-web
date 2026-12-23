@@ -389,6 +389,23 @@ describe('what a request writes after its answer has left', () => {
         expect(events.some((event) => String(event.error).includes('after the response was finished'))).toBe(true)
       }
     })
+
+    test(`${row} (immediate): ${what} written synchronously inside background() is also refused and never leaks onto the response`, async () => {
+      for (const inWorker of [true, false]) {
+        const { app, routes, events, worker } = harness()
+        const ctx = worker()
+
+        // SAFETY: intentionally bypasses the compile-time response-service guard to verify the runtime boundary.
+        routes.get('/late-sync', action(Effect.andThen(background('late-sync', write as Effect.Effect<void>), json({ ok: true }))))
+
+        const res = await app.request('/late-sync', api, testEnv({}), inWorker ? ctx.context : undefined)
+        await ctx.settled()
+
+        expect(res.headers.getSetCookie()).toEqual([])
+        expect(res.headers.has('X-Late')).toBe(false)
+        expect(events.some((event) => String(event.error).includes('after the response was finished'))).toBe(true)
+      }
+    })
   }
 })
 

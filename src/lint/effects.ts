@@ -24,7 +24,7 @@ import {
 
 /** The framework's functions that return an Effect, by entrypoint. */
 const WEB_EFFECTS = new Set([
-  'dbQuery', 'dbMutation', 'dbTransaction', 'dbBatch',
+  'dbRead', 'dbQuery', 'dbMutation', 'dbTransaction', 'dbBatch',
   'authorize', 'bound', 'validateRequest', 'validateUnknown',
   'render', 'redirect', 'back', 'json', 'text', 'noContent', 'file', 'jsonOrRender', 'ifChanged',
   'notFound', 'forbidden', 'invalid', 'httpError', 'redirectNow',

@@ -2,6 +2,8 @@
 
 import { Context, Effect, Option, type Redacted, type Schema as S } from 'effect'
 import { CacheError, UnauthorizedError, ForbiddenError } from './errors.js'
+import type { CookieService } from './cookies.js'
+import type { ResponseHeaders } from './response-headers.js'
 import type { PageProps, PagePropValue, RenderOptions } from '../types.js'
 import type { DeclaredFields, PageSchemas } from './pages.js'
 import type { Registered } from './register.js'
@@ -33,6 +35,9 @@ interface BindingsNotConfigured {
 /** The client setupWeb's `database` factory returns, as the application registered it. */
 export type DatabaseType = Registered<'database', DatabaseNotConfigured>
 
+/** Read-only view of the registered database client (omitting mutating/transaction methods). */
+export type ReadDatabaseType = Omit<DatabaseType, 'insert' | 'update' | 'delete' | 'transaction' | 'batch'>
+
 /** The Drizzle schema setupWeb's `schema` names, as the application registered it. */
 export type SchemaType = Registered<'schema', SchemaNotConfigured>
 
@@ -52,6 +57,19 @@ const DatabaseService_base: Context.ServiceClass<
 > = Context.Service<DatabaseService, DatabaseType>()('@popcomputer/web/Database')
 
 export class DatabaseService extends DatabaseService_base {}
+
+/**
+ * Read-Only Database Service - read-only capability view of the database client.
+ * Provided automatically alongside `DatabaseService` so read repositories, guards,
+ * and loaders can declare `ReadDatabaseService` and statically forbid mutations.
+ */
+const ReadDatabaseService_base: Context.ServiceClass<
+  ReadDatabaseService,
+  '@popcomputer/web/ReadDatabase',
+  ReadDatabaseType
+> = Context.Service<ReadDatabaseService, ReadDatabaseType>()('@popcomputer/web/ReadDatabase')
+
+export class ReadDatabaseService extends ReadDatabaseService_base {}
 
 /**
  * Auth Service - Better-auth instance
@@ -155,7 +173,10 @@ export interface RequestContext<Bindings extends object = object> {
   readonly method: string
   readonly url: string
   readonly headers: Headers
-  /** The request's bindings. Actions read typed bindings with `BindingsService`. */
+  /**
+   * The request's bindings.
+   * @deprecated Read typed bindings with `BindingsService` or `env.config.NAME` instead so bindings access stays explicit in the Effect service channel.
+   */
   readonly env: Bindings
   param(name: string): string | undefined
   params(): Record<string, string>
@@ -191,22 +212,29 @@ export class RequestService extends Context.Service<
 >()('@popcomputer/web/Request') {}
 
 /**
+ * Lean read-only HTTP request metadata (no raw `env`, no unvalidated input parsers).
+ * Prefer `RequestMetaService` over `RequestService` in helpers that only inspect
+ * headers, URL, method, or webhook raw bodies.
+ */
+export interface RequestMeta {
+  readonly method: string
+  readonly url: string
+  readonly headers: Headers
+  header(name: string): string | undefined
+  /** The request itself, for adapters that verify webhook signatures over raw bytes. */
+  raw(): Request
+}
+
+export class RequestMetaService extends Context.Service<
+  RequestMetaService,
+  RequestMeta
+>()('@popcomputer/web/RequestMeta') {}
+
+/**
  * Request State - request-scoped variables shared with Hono middleware
  *
- * Backed by Hono's context variables (c.set / c.var). Values an action sets
- * are visible to wrapping Hono middleware after next() and to later reads in
- * the same request; values middleware set before the route ran are readable
- * inside the action.
- *
- * @example
- * ```typescript
- * // In the action: publish the verified key's environment
- * const state = yield* RequestStateService
- * state.set('apiKeyEnvironment', apiKey.environment)
- *
- * // In wrapping Hono middleware, after next():
- * const environment = c.var.apiKeyEnvironment
- * ```
+ * @deprecated Prefer typed `Context.Service` witnesses provided via route layers
+ * (`routes.provide(...)` / `routes.guarded(...)`) instead of string-keyed mutable `c.var` bags.
  */
 export interface RequestStateClient {
   /** Read a request-scoped variable. Returns undefined when unset. */
@@ -239,7 +267,8 @@ export class ResponseFactoryService extends Context.Service<
  * Cache Service - KV-backed caching for expensive operations
  *
  * Provide it with `kvCache(kv)` from `@popcomputer/web/cache` in `web.services({ request })`.
- * Falls back to a no-op implementation if KV is not configured.
+ * Routes that use `@popcomputer/web/cache` without providing `CacheService` fail at compile time
+ * and report a `ConfigurationError` at runtime.
  *
  * @example
  * ```typescript
@@ -290,6 +319,21 @@ export class CacheService extends Context.Service<
  * }
  * ```
  */
+/** Services that write to the HTTP response, which background work outlives. */
+export type BackgroundForbiddenService =
+  | CookieService
+  | ResponseHeaders
+  | PageService
+  | ResponseFactoryService
+
+/** Compile-time check forbidding response-output services in background tasks. */
+export type BackgroundEffectAllowed<R> = [Extract<R, BackgroundForbiddenService>] extends [never]
+  ? unknown
+  : {
+      readonly __error: 'Background work outlives the HTTP response and cannot use CookieService, ResponseHeaders, PageService, or ResponseFactoryService. Write cookies, headers, flash, and pages before returning from the action.'
+      readonly __forbiddenServices: Extract<R, BackgroundForbiddenService>
+    }
+
 export interface ExecutionContextClient {
   /**
    * Whether background execution is available.
@@ -301,17 +345,18 @@ export interface ExecutionContextClient {
    * Run an Effect in the background after the response is sent.
    * Errors are observed and won't crash the worker.
    *
-   * The Effect's requirements (R) must be satisfied by the current context.
+   * The Effect's requirements (R) must be satisfied by the current context
+   * and cannot include response-writing services.
    * Returns immediately - the actual work happens asynchronously.
    */
   runInBackground: <A, E, R>(
-    effect: Effect.Effect<A, E, R>
+    effect: Effect.Effect<A, E, R> & BackgroundEffectAllowed<R>
   ) => Effect.Effect<void, never, R>
 
   /** Schedule named detached work for safe observation and correlation. */
   schedule: <A, E, R>(
     operation: string,
-    effect: Effect.Effect<A, E, R>
+    effect: Effect.Effect<A, E, R> & BackgroundEffectAllowed<R>
   ) => Effect.Effect<void, never, R>
 
   /**
@@ -391,3 +436,14 @@ export const authorize: {
   (): Effect.Effect<AuthUser, UnauthorizedError>
   (check: (user: AuthUser) => boolean, message?: string): Effect.Effect<AuthUser, UnauthorizedError | ForbiddenError>
 }
+
+/**
+ * Read the signed-in user required by `routes.authed()` or `routes.provide(RequireAuthLayer)`.
+ *
+ * Unlike `authorize()`, `signedInUser` declares `AuthUserService` in its Effect `R`
+ * channel and has `E = never`, so registering a route that uses it without an auth
+ * layer is a compile-time error.
+ */
+export const signedInUser: Effect.Effect<AuthUser, never, AuthUserService> = Effect.gen(function* () {
+  return yield* AuthUserService
+})
