@@ -1,7 +1,7 @@
-# Upgrading to @popcomputer/web 1.26.0
+# Upgrading to @popcomputer/web 1.27.0
 
 This guide takes an application on any release before 1.0.0, or on the
-`honertia` package it was renamed from, to 1.26.0.
+`honertia` package it was renamed from, to 1.27.0.
 
 1.1.0, 1.2.0, 1.2.2, 1.2.3, 1.2.4 and 1.3.0 change nothing that an application
 written for 1.0.0 needs to change, and the `1.0.0-next` pre-releases were never
@@ -69,10 +69,14 @@ inputs without breaking changes, which [From 1.24 to 1.25](#from-124-to-125)
 lists, and 1.26.0 adds `@popcomputer/web/audit` (`popweb-audit`), composable
 Oxlint presets and burndown ratchets, and `POPCOMPUTER_OBSERVER.logObserved`
 alongside Effect >= 4.0.7, cache, flash, and security fixes without breaking
-changes, which [From 1.25 to 1.26](#from-125-to-126) lists.
+changes, which [From 1.25 to 1.26](#from-125-to-126) lists, and 1.27.0 adds
+`@popcomputer/web/runtime-abi` (`popweb-build-runtime`), `routes.readOnly()`,
+Blood-audited capability boundaries and structural route policies, and
+`popweb-mutate --matrix` without breaking changes, which
+[From 1.26 to 1.27](#from-126-to-127) lists.
 So the path is one jump: make
 the 1.0.0 changes below,
-install 1.26.0, give each binding its option as [From 1.3 to 1.4](#from-13-to-14)
+install 1.27.0, give each binding its option as [From 1.3 to 1.4](#from-13-to-14)
 shows, check the lists in [From 1.4 to 1.5](#from-14-to-15),
 [From 1.5 to 1.6](#from-15-to-16), [From 1.6 to 1.7](#from-16-to-17),
 [From 1.7 to 1.8](#from-17-to-18), [From 1.8 to 1.9](#from-18-to-19),
@@ -90,7 +94,7 @@ shows, check the lists in [From 1.4 to 1.5](#from-14-to-15),
 [From 1.20 to 1.21](#from-120-to-121),
 [From 1.21 to 1.22](#from-121-to-122),
 [From 1.22 to 1.23](#from-122-to-123), [From 1.23 to 1.24](#from-123-to-124),
-[From 1.24 to 1.25](#from-124-to-125) and [From 1.25 to 1.26](#from-125-to-126), and you are done.
+[From 1.24 to 1.25](#from-124-to-125), [From 1.25 to 1.26](#from-125-to-126) and [From 1.26 to 1.27](#from-126-to-127), and you are done.
 
 The framework's own documents back every step here. They ship in the package,
 so the installed copies in `node_modules/@popcomputer/web/` match the version
@@ -135,9 +139,10 @@ you installed:
 29. [From 1.23 to 1.24](#from-123-to-124)
 30. [From 1.24 to 1.25](#from-124-to-125)
 31. [From 1.25 to 1.26](#from-125-to-126)
-32. [Tooling after the upgrade](#tooling-after-the-upgrade)
-33. [Checklist](#checklist)
-34. [A worked example](#a-worked-example)
+32. [From 1.26 to 1.27](#from-126-to-127)
+33. [Tooling after the upgrade](#tooling-after-the-upgrade)
+34. [Checklist](#checklist)
+35. [A worked example](#a-worked-example)
 
 ## Before you start
 
@@ -151,7 +156,7 @@ you installed:
   your application's own Effect code moves at the same time as the framework.
   Work on a branch, and follow the order in
   [Together with the framework](#together-with-the-framework).
-- **Check the peer dependencies.** 1.26.0 needs:
+- **Check the peer dependencies.** 1.27.0 needs:
 
   | Package | Range | Needed when |
   | --- | --- | --- |
@@ -171,12 +176,12 @@ you installed:
   warning, so move each peer you use with it. Each floor is the first release with the security fixes for the parts the
   package uses. Hono 5 and Drizzle 1.0 are outside the ranges.
 
-- **Install 1.26.0** with the peers your application uses, removing `honertia`
+- **Install 1.27.0** with the peers your application uses, removing `honertia`
   if you are on it:
 
   ```bash
   bun remove honertia                    # if you are on honertia
-  bun add @popcomputer/web@^1.26.0 effect@^4.0.0
+  bun add @popcomputer/web@^1.27.0 effect@^4.0.0
   bun add 'better-auth@>=1.7.16 <1.8.0'  # if you use Better Auth
   bun add 'drizzle-orm@>=0.45.2 <1.0.0'  # if you use Drizzle
   ```
@@ -192,36 +197,37 @@ you installed:
 
 | You are on | Do these sections |
 | --- | --- |
-| `honertia` 0.1.x | [From Effect 3](#from-effect-3), [From `honertia`](#from-honertia), then [0.7 to 1.0](#from-07-to-10), and each section from [1.3 to 1.4](#from-13-to-14) to [1.25 to 1.26](#from-125-to-126) |
-| 0.1.x to 0.3.x | [From Effect 3](#from-effect-3), then [0.7 to 1.0](#from-07-to-10), and each section from [1.3 to 1.4](#from-13-to-14) to [1.25 to 1.26](#from-125-to-126) |
-| 0.4.x | [0.4 to 0.5](#04-to-05), [0.5 to 0.6](#05-to-06), [0.6 to 0.7](#06-to-07), then [0.7 to 1.0](#from-07-to-10), and each section from [1.3 to 1.4](#from-13-to-14) to [1.25 to 1.26](#from-125-to-126) |
-| 0.5.x | [0.5 to 0.6](#05-to-06), [0.6 to 0.7](#06-to-07), then [0.7 to 1.0](#from-07-to-10), and each section from [1.3 to 1.4](#from-13-to-14) to [1.25 to 1.26](#from-125-to-126) |
-| 0.6.x | [0.6 to 0.7](#06-to-07), then [0.7 to 1.0](#from-07-to-10), and each section from [1.3 to 1.4](#from-13-to-14) to [1.25 to 1.26](#from-125-to-126) |
-| 0.7.x | [0.7 to 1.0](#from-07-to-10), and each section from [1.3 to 1.4](#from-13-to-14) to [1.25 to 1.26](#from-125-to-126) |
-| 1.0.x to 1.2.x | [1.0 to 1.3](#from-10-to-13), [1.3 to 1.4](#from-13-to-14), [1.4 to 1.5](#from-14-to-15), [1.5 to 1.6](#from-15-to-16), [1.6 to 1.7](#from-16-to-17), [1.7 to 1.8](#from-17-to-18), [1.8 to 1.9](#from-18-to-19), [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.3.x | [1.3 to 1.4](#from-13-to-14), [1.4 to 1.5](#from-14-to-15), [1.5 to 1.6](#from-15-to-16), [1.6 to 1.7](#from-16-to-17), [1.7 to 1.8](#from-17-to-18), [1.8 to 1.9](#from-18-to-19), [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.4.x | [1.4 to 1.5](#from-14-to-15), [1.5 to 1.6](#from-15-to-16), [1.6 to 1.7](#from-16-to-17), [1.7 to 1.8](#from-17-to-18), [1.8 to 1.9](#from-18-to-19), [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.5.x | [1.5 to 1.6](#from-15-to-16), [1.6 to 1.7](#from-16-to-17), [1.7 to 1.8](#from-17-to-18), [1.8 to 1.9](#from-18-to-19), [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.6.x | [1.6 to 1.7](#from-16-to-17), [1.7 to 1.8](#from-17-to-18), [1.8 to 1.9](#from-18-to-19), [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.7.x | [1.7 to 1.8](#from-17-to-18), [1.8 to 1.9](#from-18-to-19), [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.8.x | [1.8 to 1.9](#from-18-to-19), [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.9.x | [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.10.x | [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.11.x | [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.12.x | [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.13.x | [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.14.x | [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.15.x | [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.16.x | [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.17.x | [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.18.x | [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.19.x | [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.20.x | [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.21.x | [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.22.x | [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.23.x | [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.24.x | [1.24 to 1.25](#from-124-to-125), then [1.25 to 1.26](#from-125-to-126) |
-| 1.25.x | [1.25 to 1.26](#from-125-to-126) only |
+| `honertia` 0.1.x | [From Effect 3](#from-effect-3), [From `honertia`](#from-honertia), then [0.7 to 1.0](#from-07-to-10), and each section from [1.3 to 1.4](#from-13-to-14) to [1.26 to 1.27](#from-126-to-127) |
+| 0.1.x to 0.3.x | [From Effect 3](#from-effect-3), then [0.7 to 1.0](#from-07-to-10), and each section from [1.3 to 1.4](#from-13-to-14) to [1.26 to 1.27](#from-126-to-127) |
+| 0.4.x | [0.4 to 0.5](#04-to-05), [0.5 to 0.6](#05-to-06), [0.6 to 0.7](#06-to-07), then [0.7 to 1.0](#from-07-to-10), and each section from [1.3 to 1.4](#from-13-to-14) to [1.26 to 1.27](#from-126-to-127) |
+| 0.5.x | [0.5 to 0.6](#05-to-06), [0.6 to 0.7](#06-to-07), then [0.7 to 1.0](#from-07-to-10), and each section from [1.3 to 1.4](#from-13-to-14) to [1.26 to 1.27](#from-126-to-127) |
+| 0.6.x | [0.6 to 0.7](#06-to-07), then [0.7 to 1.0](#from-07-to-10), and each section from [1.3 to 1.4](#from-13-to-14) to [1.26 to 1.27](#from-126-to-127) |
+| 0.7.x | [0.7 to 1.0](#from-07-to-10), and each section from [1.3 to 1.4](#from-13-to-14) to [1.26 to 1.27](#from-126-to-127) |
+| 1.0.x to 1.2.x | [1.0 to 1.3](#from-10-to-13), [1.3 to 1.4](#from-13-to-14), [1.4 to 1.5](#from-14-to-15), [1.5 to 1.6](#from-15-to-16), [1.6 to 1.7](#from-16-to-17), [1.7 to 1.8](#from-17-to-18), [1.8 to 1.9](#from-18-to-19), [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.3.x | [1.3 to 1.4](#from-13-to-14), [1.4 to 1.5](#from-14-to-15), [1.5 to 1.6](#from-15-to-16), [1.6 to 1.7](#from-16-to-17), [1.7 to 1.8](#from-17-to-18), [1.8 to 1.9](#from-18-to-19), [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.4.x | [1.4 to 1.5](#from-14-to-15), [1.5 to 1.6](#from-15-to-16), [1.6 to 1.7](#from-16-to-17), [1.7 to 1.8](#from-17-to-18), [1.8 to 1.9](#from-18-to-19), [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.5.x | [1.5 to 1.6](#from-15-to-16), [1.6 to 1.7](#from-16-to-17), [1.7 to 1.8](#from-17-to-18), [1.8 to 1.9](#from-18-to-19), [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.6.x | [1.6 to 1.7](#from-16-to-17), [1.7 to 1.8](#from-17-to-18), [1.8 to 1.9](#from-18-to-19), [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.7.x | [1.7 to 1.8](#from-17-to-18), [1.8 to 1.9](#from-18-to-19), [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.8.x | [1.8 to 1.9](#from-18-to-19), [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.9.x | [1.9 to 1.10](#from-19-to-110), [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.10.x | [1.10 to 1.11](#from-110-to-111), [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.11.x | [1.11 to 1.12](#from-111-to-112), [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.12.x | [1.12 to 1.13](#from-112-to-113), [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.13.x | [1.13 to 1.14](#from-113-to-114), [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.14.x | [1.14 to 1.15](#from-114-to-115), [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.15.x | [1.15 to 1.16](#from-115-to-116), [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.16.x | [1.16 to 1.17](#from-116-to-117), [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.17.x | [1.17 to 1.18](#from-117-to-118), [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.18.x | [1.18 to 1.19](#from-118-to-119), [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.19.x | [1.19 to 1.20](#from-119-to-120), [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.20.x | [1.20 to 1.21](#from-120-to-121), [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.21.x | [1.21 to 1.22](#from-121-to-122), [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.22.x | [1.22 to 1.23](#from-122-to-123), [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.23.x | [1.23 to 1.24](#from-123-to-124), [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.24.x | [1.24 to 1.25](#from-124-to-125), [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.25.x | [1.25 to 1.26](#from-125-to-126), then [1.26 to 1.27](#from-126-to-127) |
+| 1.26.x | [1.26 to 1.27](#from-126-to-127) only |
 
 `honertia` and `@popcomputer/web` share one version line, so `honertia` 0.1.45
 is "0.1.x". The 0.4 to 0.7 sections hardly apply to an application coming from
@@ -2396,6 +2402,29 @@ bun add @popcomputer/web@^1.26.0
   case-insensitively, and tightens `Authorization` origin-check exemptions and
   percent-encoded redirect path checks.
 
+## From 1.26 to 1.27
+
+Install the newest 1.27 release:
+
+```bash
+bun add @popcomputer/web@^1.27.0
+```
+
+1.27.0 is additive and needs no change to existing applications:
+
+- **Dynamic platform runtime ABI.** `@popcomputer/web/runtime-abi`, the
+  `popweb-build-runtime` CLI, and the updated `@popcomputer/web/vite` plugin
+  support building and loading versioned runtime slices.
+- **Read-only route builders.** `routes.readOnly()` enforces read-only database
+  access at both compile time and runtime and exports `dbAccess` in
+  `web.toJson()`.
+- **Blood-audited safety and boundary lint rules.** Tightens commit-boundary,
+  lifetime, and capability-boundary enforcement across database, cache,
+  background tasks, and structural route policies.
+- **Mutation kill matrix.** `popweb-mutate --matrix` (with `--tests`,
+  `--json`, `"popweb-mutate": { "shared": [...] }`, and `POPWEB_MUTATE_ROOT`)
+  reports per-test kills, unique kills, zero-kill tests, and subsumed tests.
+
 ## Tooling after the upgrade
 
 - **`tsconfig.json`** needs the DOM library and JSX for React pages, and
@@ -2472,8 +2501,8 @@ bun add @popcomputer/web@^1.26.0
 
 ## Checklist
 
-- [ ] The peer dependencies are in range, and `@popcomputer/web` is `^1.26.0`.
-- [ ] Each item in [From 1.4 to 1.5](#from-14-to-15), [From 1.5 to 1.6](#from-15-to-16), [From 1.6 to 1.7](#from-16-to-17), [From 1.7 to 1.8](#from-17-to-18), [From 1.8 to 1.9](#from-18-to-19), [From 1.9 to 1.10](#from-19-to-110), [From 1.10 to 1.11](#from-110-to-111), [From 1.11 to 1.12](#from-111-to-112), [From 1.12 to 1.13](#from-112-to-113), [From 1.13 to 1.14](#from-113-to-114), [From 1.14 to 1.15](#from-114-to-115), [From 1.15 to 1.16](#from-115-to-116), [From 1.16 to 1.17](#from-116-to-117), [From 1.17 to 1.18](#from-117-to-118), [From 1.18 to 1.19](#from-118-to-119), [From 1.19 to 1.20](#from-119-to-120), [From 1.20 to 1.21](#from-120-to-121), [From 1.21 to 1.22](#from-121-to-122), [From 1.22 to 1.23](#from-122-to-123), [From 1.23 to 1.24](#from-123-to-124), [From 1.24 to 1.25](#from-124-to-125) and [From 1.25 to 1.26](#from-125-to-126) that applies to your application is done.
+- [ ] The peer dependencies are in range, and `@popcomputer/web` is `^1.27.0`.
+- [ ] Each item in [From 1.4 to 1.5](#from-14-to-15), [From 1.5 to 1.6](#from-15-to-16), [From 1.6 to 1.7](#from-16-to-17), [From 1.7 to 1.8](#from-17-to-18), [From 1.8 to 1.9](#from-18-to-19), [From 1.9 to 1.10](#from-19-to-110), [From 1.10 to 1.11](#from-110-to-111), [From 1.11 to 1.12](#from-111-to-112), [From 1.12 to 1.13](#from-112-to-113), [From 1.13 to 1.14](#from-113-to-114), [From 1.14 to 1.15](#from-114-to-115), [From 1.15 to 1.16](#from-115-to-116), [From 1.16 to 1.17](#from-116-to-117), [From 1.17 to 1.18](#from-117-to-118), [From 1.18 to 1.19](#from-118-to-119), [From 1.19 to 1.20](#from-119-to-120), [From 1.20 to 1.21](#from-120-to-121), [From 1.21 to 1.22](#from-121-to-122), [From 1.22 to 1.23](#from-122-to-123), [From 1.23 to 1.24](#from-123-to-124), [From 1.24 to 1.25](#from-124-to-125), [From 1.25 to 1.26](#from-125-to-126) and [From 1.26 to 1.27](#from-126-to-127) that applies to your application is done.
 - [ ] Password sign-up copied from `docs/auth.md` proves an address with its link and its sign-up's password, as [From 1.18 to 1.19](#from-118-to-119) says.
 - [ ] Each route binding says who may load its record: `bunx oxlint` reports no `require-binding-access`.
 - [ ] `bunx tsc --noEmit` passes.

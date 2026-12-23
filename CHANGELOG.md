@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.27.0] - 2026-12-23
+
+### Added
+
+- **Dynamic platform runtime ABI (`@popcomputer/web/runtime-abi`) and `popweb-build-runtime` CLI:** Adds the runtime ABI manifest, slice builder, and Vite plugin (`@popcomputer/web/vite`) for building and loading versioned runtime slices alongside host apps.
+- **`routes.readOnly()`:** Read-only route builders with compile-time DB mutation exclusion, runtime DB proxy enforcement, and `dbAccess` metadata exported in `web.toJson()`.
+- **Blood-audited safety, capability boundaries, and structural route policies:** Tightens commit-boundary and lifetime invariants, database/cache/background-task capability boundaries, structural route policy checks, and corresponding Oxlint boundary rules (`src/lint/boundaries.ts`).
+- **Mutant × Test kill matrix in `popweb-mutate`:** Adds `--matrix`, `--tests <path>`, `--json <path>`, `"popweb-mutate": { "shared": [...] }` config support, and `POPWEB_MUTATE_ROOT`, reporting per-file and per-`<testcase>` kills, zero-kill tests, unique kills, and test subsumption alongside mutation scores.
+
 ## [1.26.0] - 2026-12-23
 
 This release carries 1.25.0 and 1.25.1 (never published to npm) along with the new `@popcomputer/web/audit` CLI and analyzers, composable Oxlint presets with per-file burndown ratchets, the `POPCOMPUTER_OBSERVER.logObserved` Effect logger bridge, and compatibility, cache, flash, and security fixes.
