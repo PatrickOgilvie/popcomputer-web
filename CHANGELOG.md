@@ -5,6 +5,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.26.0] - 2026-12-23
+
+This release carries 1.25.0 and 1.25.1 (never published to npm) along with the new `@popcomputer/web/audit` CLI and analyzers, composable Oxlint presets with per-file burndown ratchets, the `POPCOMPUTER_OBSERVER.logObserved` Effect logger bridge, and compatibility, cache, flash, and security fixes.
+
+### Added
+
+- `@popcomputer/web/audit` entrypoint and `popweb-audit` CLI (`effect`, `ui-class-patterns`, `ui-css`, `errors-replay`, `tool-tokens`, `secret-drift`, `ratchet`) for Effect service-composition auditing, UI class/CSS/token auditing, blind-labelled error-grouping replay, MCP tool token-cost measurement, env/secret drift checking, and Oxlint burndown ratchets.
+- Composable Oxlint preset entrypoints (`@popcomputer/web/lint/anti-slop`, `@popcomputer/web/lint/test-slop`, `@popcomputer/web/lint/effect-strict`, `@popcomputer/web/lint/ui-craft`) plus `antiSlopLint`, `testSlopLint`, `effectStrictLint`, `uiCraftLint`, `composeLint`, and per-file burndown ratchet helpers (`ratcheted`, `withRatchet`, `loadRatchetBaseline`, `writeRatchetBaseline`, `compareRatchetBaseline`) in `@popcomputer/web/lint`.
+- Optional `POPCOMPUTER_OBSERVER.logObserved` Effect `Logger` bridge (`PopcomputerLogLevel`, `PopcomputerLogObservedEvent`), installed automatically across routes, jobs, scheduled triggers, queues, and workflows when bound, plus `testObserver().logs()` in `@popcomputer/web/testing`.
+
+### Fixed
+
+- Dropped `S.optional` inside `Schema.Record` in `ErrorResponse` headers (`S.Record(S.String, S.String)`), fixing module-load crashes on `effect >= 4.0.7` across `@popcomputer/web/schema`, `/endpoint`, `/fuzz`, and `/testing` (#6).
+- `cacheInvalidate` and `cacheInvalidatePrefix` now wait for an active transaction to commit via `afterCommit` (dropping on rollback), `cacheInvalidatePrefix` preserves internal `popweb:tag:` and `popweb:gone:` metadata keys, and `version: true` schema hashing safely handles `BigInt` literals, custom filter refinements, and circular `Schema.suspend` ASTs.
+- `openFlash` and `web` middleware now treat `Sec-Purpose: prefetch` and `prefetch;prerender` as speculative prefetches (leaving flash data for the real visit), honor `testClock()` when expiring flash data, and include the `until` timestamp in `withinBudget`'s 3,800-byte cookie budget check.
+- `wantsJson` now matches `Accept` and `Content-Type` headers case-insensitively.
+
+### Security
+
+- `verifyOrigin` / `originRefusal` now require a non-empty non-browser scheme and non-empty credentials in `Authorization`, so empty, whitespace-only, or tokenless headers (e.g. `""`, `"   "`, `"Bearer"`) still undergo origin verification.
+- Auth redirect sanitization (`isLocalPath`) now rejects percent-encoded leading slashes and backslashes (`/%2f`, `/%5c`).
+
+## [1.25.1] - 2026-12-20
+
+### Added
+
+- `setupWeb` `disposeDatabase` option and automatic `Symbol.asyncDispose` teardown for request-scoped databases (draining active streams and background tasks before disposal, and releasing databases on job teardown and preparation failure).
+- `setupWeb` `cacheQueryAllowlist` option wired into `pageCache`, plus ignoring `__pop_` and `__Host-pop_` cookies in the page cache.
+- `EndpointSpec.bodyLimit` option for JSON endpoints, enforced by `endpointAction`.
+- `sweepSignInFailuresWithOptions({ maxBatches })` for bounded, batched deletion of expired sign-in rate-limit rows (5,000 rows per batch, default 20 batches / 100,000 rows, using index-friendly Postgres `LIKE` and SQLite prefix bounds).
+
+### Fixed
+
+- Rejected null bytes (`\0`) in route binding string parameters and string form validators (`trimmed`, `nullableString`, etc.).
+
 ## [1.25.0] - 2026-12-20
 
 ### Added
