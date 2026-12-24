@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.27.2] - 2026-12-24
+
+### Fixed
+
+- **Default `pageCache` route eligibility:** Route registration (`src/effect/routing.ts` and `src/effect/route-registry.ts`) now sets `pageCache: true` only for `GET` page routes whose visitors are not restricted to `signed-in`, preventing non-GET routes, JSON routes, and `RequireAuthLayer`-protected pages from being marked `pageCache: true` in `web.toJson()` or invoking `allowDefaultPageCache(c)`.
+
+### Added
+
+- **`@popcomputer/web/verify` adapter entrypoint:** Exports `exportMachineTable`, `createLinearRecorder`, `createProtocolSutHandler`, `serveProtocolSut`, `serveWorkflowSut`, and `serveVerifyHandler` for connecting `@popcomputer/web` applications and framework internals to `popweb-verify`.
+
 ## [1.27.1] - 2026-12-24
 
 ### Fixed
