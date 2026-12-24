@@ -184,6 +184,27 @@ export interface WorkflowExecProbeJson {
   readonly error: string
 }
 
+export interface WriteIntegrityProbeJson {
+  readonly route_id: string
+  readonly method: string
+  readonly table: string
+  readonly targeted_single_record: boolean
+  readonly rows_inserted: number
+  readonly rows_updated: number
+  readonly rows_deleted: number
+  readonly missing_fields: ReadonlyArray<string>
+  readonly unit_mismatches: ReadonlyArray<string>
+  readonly clobbered_fields: ReadonlyArray<string>
+}
+
+export interface EmailRecipientProbeJson {
+  readonly route_id: string
+  readonly identity: string
+  readonly kind: string
+  readonly expected_recipients: ReadonlyArray<string>
+  readonly unexpected_recipients: ReadonlyArray<string>
+}
+
 export interface InterrogationStatsJson {
   readonly repaired_422_routes: number
   readonly lifecycle_chains_run: number
@@ -205,6 +226,8 @@ export interface InterrogationTranscriptJson {
     readonly role_matrix: ReadonlyArray<RoleMatrixEntryJson>
     readonly secret_leaks: ReadonlyArray<SecretLeakEvidenceJson>
     readonly workflows: ReadonlyArray<WorkflowExecProbeJson>
+    readonly write_integrity: ReadonlyArray<WriteIntegrityProbeJson>
+    readonly email_recipients: ReadonlyArray<EmailRecipientProbeJson>
   }
   readonly stats: InterrogationStatsJson
 }
@@ -239,6 +262,8 @@ export interface InterrogateAppOptions extends RunVerifyCampaignOptions {
     readonly roleMatrix?: boolean
     readonly secretSentinels?: boolean
     readonly workflows?: boolean
+    readonly writeIntegrity?: boolean
+    readonly emailRecipients?: boolean
   }
 }
 
@@ -448,14 +473,16 @@ function semanticCandidateForField(fieldName: string, world: VerifyWorld, seq: n
   }
   if (low.endsWith('id') && low.length > 2) {
     const stem = low.slice(0, -2).replace(/_/g, '')
+    const stemIes = stem.endsWith('y') ? `${stem.slice(0, -1)}ies` : ''
     for (const [tblName, rec] of world.ownerRecords) {
       const tblNorm = tblName.toLowerCase().replace(/_/g, '')
       if (
         tblNorm === stem ||
         tblNorm === `${stem}s` ||
         `${tblNorm}s` === stem ||
+        (stemIes.length > 0 && tblNorm === stemIes) ||
         (stem === 'org' && tblNorm.startsWith('org')) ||
-        (stem.length >= 4 && (tblNorm.endsWith(stem) || tblNorm.endsWith(`${stem}s`)))
+        (stem.length >= 4 && (tblNorm.endsWith(stem) || tblNorm.endsWith(`${stem}s`) || (stemIes.length > 0 && tblNorm.endsWith(stemIes))))
       ) {
         if (rec.id !== undefined) return String(rec.id)
       }
@@ -840,6 +867,8 @@ export async function interrogateApp(
     roleMatrix: options.probes?.roleMatrix ?? true,
     secretSentinels: options.probes?.secretSentinels ?? true,
     workflows: options.probes?.workflows ?? true,
+    writeIntegrity: options.probes?.writeIntegrity ?? true,
+    emailRecipients: options.probes?.emailRecipients ?? true,
   }
 
   // --------------------------------------------------------------------------
@@ -903,9 +932,18 @@ export async function interrogateApp(
       ...userOverrides,
     })
     try {
-      await drizzleDb.insert(userTable.table).values([adminBuilt.row, viewerBuilt.row])
+      await drizzleDb.insert(userTable.table).values(adminBuilt.row)
+      await drizzleDb.insert(userTable.table).values(viewerBuilt.row)
       adminUser = adminBuilt.row
       viewerUser = viewerBuilt.row
+      // Read back full DB rows so nullable user columns match real Better Auth rows
+      try {
+        const persisted = await drizzleDb.select().from(userTable.table)
+        adminUser = persisted.find((r) => String(r.email) === 'admin@verify.local') ?? adminUser
+        viewerUser = persisted.find((r) => String(r.email) === 'viewer@verify.local') ?? viewerUser
+      } catch {
+        // Keep built rows on dialect read-back failure
+      }
 
       for (const mt of membershipTables) {
         const mtOverrides = armedRowOverrides[mt.sqlName]
@@ -954,6 +992,9 @@ export async function interrogateApp(
     }
   }
 
+  const origin = options.origin ?? 'http://localhost'
+  const skipSet = new Set(options.skipRoutes ?? [])
+
   const baseBindings: Record<string, unknown> = {
     SIGN_IN_LIMITER: testRateLimiter({ limit: 100_000 }),
     ...(options.bindings ?? {}),
@@ -968,6 +1009,21 @@ export async function interrogateApp(
     if (baseBindings[binding] === undefined) baseBindings[binding] = q
   }
 
+  // Auto-populate declared manifest environment variables when not overridden:
+  // `APP_URL`, `ENVIRONMENT`, and `STAFF_EMAILS` / `ADMIN_EMAILS` -> `owner@verify.local`
+  for (const envEntry of manifest.env ?? []) {
+    if (baseBindings[envEntry.name] !== undefined) continue
+    if (envEntry.kind === 'variable') {
+      if (envEntry.name === 'APP_URL') {
+        baseBindings[envEntry.name] = origin
+      } else if (envEntry.name === 'ENVIRONMENT' || envEntry.name === 'NODE_ENV') {
+        baseBindings[envEntry.name] = 'test'
+      } else if (/^(STAFF|ADMIN|OWNER)_EMAILS?$/i.test(envEntry.name)) {
+        baseBindings[envEntry.name] = String(world.ownerUser.email ?? 'owner@verify.local')
+      }
+    }
+  }
+
   if (enabled.secretSentinels) {
     for (const envEntry of manifest.env ?? []) {
       if (envEntry.kind !== 'secret') continue
@@ -975,18 +1031,17 @@ export async function interrogateApp(
       if (typeof existing === 'string' && existing.length >= 16) {
         secretSentinels.push({ sentinel: existing, source: `env:${envEntry.name}` })
       } else if (existing === undefined) {
-        const sentinel = `__PW_ENV_SECRET_${envEntry.name}__`
+        // Leave optional external-API secrets (e.g. `STRIPE_SECRET_KEY` with `hosts: ['api.stripe.com']`)
+        // unset unless the caller supplied them, so verification never triggers live outbound API calls.
+        const isOptionalExternal = envEntry.optional && envEntry.hosts !== undefined && envEntry.hosts.length > 0
+        if (isOptionalExternal) continue
+        const rawSentinel = `__PW_ENV_SECRET_${envEntry.name}__`
+        const sentinel = rawSentinel.length >= 32 ? rawSentinel : rawSentinel.padEnd(32, '_')
         baseBindings[envEntry.name] = sentinel
         secretSentinels.push({ sentinel, source: `env:${envEntry.name}` })
       }
     }
   }
-
-  const snapshotter = createDbSnapshotter(options.db, options.schema, manifest)
-  const baseline = await snapshotter.capture()
-
-  const origin = options.origin ?? 'http://localhost'
-  const skipSet = new Set(options.skipRoutes ?? [])
 
   const envForRole = (role: InterrogationRole): unknown => {
     const userRow =
@@ -1018,7 +1073,10 @@ export async function interrogateApp(
     return testEnv(layer, baseBindings as never, { database: options.db as never })
   }
 
-  // Capture any framework-set cookies (such as signed `active_org` cookies) on a read-only home/dashboard bootstrap GET!
+  // First-visit read-only warm-up BEFORE capturing `baseline`!
+  // Captures framework-set cookies (such as signed `active_org` cookies) AND keeps
+  // idempotent first-visit provisioning (such as personal-org creation on first login)
+  // inside `baseline` so subsequent refused trials never trigger false `side-effect-on-refusal` flags!
   const roleCookies: Partial<Record<InterrogationRole, string>> = { ...(options.cookies ?? {}) }
   const bootstrapPaths = new Set<string>()
   if (manifest.auth?.homePath !== undefined) bootstrapPaths.add(manifest.auth.homePath)
@@ -1041,7 +1099,16 @@ export async function interrogateApp(
         },
       })
       try {
-        const res = await web.app.request(req, undefined, envForRole(role))
+        const bootPending: Array<Promise<unknown>> = []
+        const bootCtx = {
+          waitUntil: (p: Promise<unknown>) => {
+            bootPending.push(Promise.resolve(p).catch(() => undefined))
+          },
+          passThroughOnException: () => undefined,
+          props: {},
+        }
+        const res = await web.app.request(req, undefined, envForRole(role), bootCtx)
+        if (bootPending.length > 0) await Promise.all(bootPending.splice(0))
         const setCookies =
           typeof res.headers.getSetCookie === 'function'
             ? res.headers.getSetCookie()
@@ -1056,10 +1123,147 @@ export async function interrogateApp(
       }
     }
   }
-  // Restore baseline in case any first-visit guard wrote rows during cookie bootstrap
-  const postBootSnap = await snapshotter.capture()
-  if (snapshotter.diff(baseline, postBootSnap).length > 0) {
-    await snapshotter.restore(baseline)
+
+  let rawIpSeq = 1
+  const nextTestIp = (): string => {
+    const ip = `203.0.${Math.floor(rawIpSeq / 250) % 250}.${(rawIpSeq % 250) + 1}`
+    rawIpSeq += 1
+    return ip
+  }
+
+  // Automatic Better Auth credential & email-verification token bootstrap (zero config!):
+  // When an app declares standard `/register` + `/login` (+ optional `/verify-email`) routes,
+  // register a dedicated verified login-probe account and a pending unverified account BEFORE
+  // capturing `baseline`, capturing the real signed verification token from `mailbox` so
+  // `POST /login`, `GET /verify-email`, `POST /verify-email`, and `POST /register` are all
+  // exercised end-to-end against real Better Auth!
+  const authFormOverrides: Record<string, Record<string, unknown>> = {}
+  const authQueryOverrides: Record<string, Record<string, string>> = {}
+  if (manifest.auth !== undefined) {
+    const signInPathLower = manifest.auth.signInPath.toLowerCase()
+    const registerRoute = manifest.routes.find(
+      (r) =>
+        r.method.toLowerCase() === 'post' &&
+        (r.routePath === '/register' || r.routePath === '/sign-up' || r.routePath === '/signup')
+    )
+    const loginRoute = manifest.routes.find(
+      (r) => r.method.toLowerCase() === 'post' && r.routePath.toLowerCase() === signInPathLower
+    )
+    const getVerifyRoute = manifest.routes.find(
+      (r) => r.method.toLowerCase() === 'get' && (r.routePath === '/verify-email' || r.routePath.endsWith('/verify-email'))
+    )
+    const postVerifyRoute = manifest.routes.find(
+      (r) => r.method.toLowerCase() === 'post' && (r.routePath === '/verify-email' || r.routePath.endsWith('/verify-email'))
+    )
+
+    const bootPost = async (path: string, bodyObj: Record<string, unknown>): Promise<Response> => {
+      const pending: Array<Promise<unknown>> = []
+      const ctx = {
+        waitUntil: (p: Promise<unknown>) => { pending.push(Promise.resolve(p).catch(() => undefined)) },
+        passThroughOnException: () => undefined,
+        props: {},
+      }
+      const res = await web.app.request(
+        new Request(`${origin}${path}`, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            Origin: origin,
+            'Content-Type': 'application/json',
+            'CF-Connecting-IP': nextTestIp(),
+          },
+          body: JSON.stringify(bodyObj),
+        }),
+        undefined,
+        envForRole('signedOut'),
+        ctx
+      )
+      if (pending.length > 0) await Promise.all(pending.splice(0))
+      return res
+    }
+
+    const extractTokenFromLatestMail = (startIdx: number): string | undefined => {
+      const sent = mailbox.sent().slice(startIdx)
+      for (let i = sent.length - 1; i >= 0; i -= 1) {
+        const hay = `${sent[i]!.text}\n${sent[i]!.html ?? ''}`
+        const m = hay.match(/[?&]token=([^&\s"'<>]+)/)
+        if (m !== null && m[1] !== undefined) {
+          try {
+            return decodeURIComponent(m[1])
+          } catch {
+            return m[1]
+          }
+        }
+      }
+      return undefined
+    }
+
+    const probePass = 'CorrectHorseBatteryStaple123!'
+    if (registerRoute !== undefined) {
+      // 1. Register + confirm a real Better Auth user for `POST /login`
+      if (loginRoute !== undefined) {
+        try {
+          const mailBefore = mailbox.sent().length
+          const regRes = await bootPost(registerRoute.routePath, {
+            name: 'Verify Login Account',
+            email: 'auth-login@verify.local',
+            password: probePass,
+          })
+          if (is2xxOrPrg(regRes.status)) {
+            const tok = extractTokenFromLatestMail(mailBefore)
+            if (tok !== undefined && postVerifyRoute !== undefined) {
+              await bootPost(postVerifyRoute.routePath, { token: tok, password: probePass })
+            }
+            authFormOverrides[loginRoute.id] = { email: 'auth-login@verify.local', password: probePass }
+          }
+        } catch {
+          // Optional bootstrap; fall back to normal schema synthesis
+        }
+      }
+
+      // 2. Register a second pending account whose real signed token stays unverified in `baseline`
+      //    so `GET /verify-email?token=...` and `POST /verify-email` succeed deterministically!
+      if (getVerifyRoute !== undefined || postVerifyRoute !== undefined) {
+        try {
+          const mailBefore = mailbox.sent().length
+          const regRes = await bootPost(registerRoute.routePath, {
+            name: 'Verify Pending Account',
+            email: 'auth-pending@verify.local',
+            password: probePass,
+          })
+          if (is2xxOrPrg(regRes.status)) {
+            const tok = extractTokenFromLatestMail(mailBefore)
+            if (tok !== undefined) {
+              if (getVerifyRoute !== undefined) {
+                authQueryOverrides[getVerifyRoute.id] = { token: tok }
+              }
+              if (postVerifyRoute !== undefined) {
+                authFormOverrides[postVerifyRoute.id] = { token: tok, password: probePass }
+              }
+            }
+          }
+        } catch {
+          // Optional bootstrap
+        }
+      }
+
+      // Ensure `POST /register` trials use a distinct fresh address not in `baseline`
+      authFormOverrides[registerRoute.id] = {
+        name: 'Verify New Signup',
+        email: 'auth-signup-trial@verify.local',
+        password: probePass,
+      }
+    }
+  }
+
+  const snapshotter = createDbSnapshotter(options.db, options.schema, manifest)
+  const baseline = await snapshotter.capture()
+  // oxlint-disable-next-line effecttsgo/async-function -- Fast dirty-table restore helper.
+  const restoreIfDirty = async (snap: DbSnapshot): Promise<void> => {
+    const d = snapshotter.diff(baseline, snap)
+    if (d.length > 0) {
+      await snapshotter.restore(baseline, d.map((x) => x.table))
+    }
   }
 
   // oxlint-disable-next-line effecttsgo/async-function -- Low-level HTTP sender against app.request.
@@ -1085,6 +1289,7 @@ export async function interrogateApp(
     const headers = new Headers({
       Accept: 'application/json',
       Origin: origin,
+      'CF-Connecting-IP': nextTestIp(),
       ...(cookie !== undefined && cookie.length > 0 ? { Cookie: cookie } : {}),
       ...dynamicHeaders,
       ...(bodyStr !== undefined ? { 'Content-Type': 'application/json' } : {}),
@@ -1095,8 +1300,17 @@ export async function interrogateApp(
       headers,
       ...(bodyStr !== undefined ? { body: bodyStr } : {}),
     })
-    const res = await web.app.request(req, undefined, envForRole(role))
+    const pending: Array<Promise<unknown>> = []
+    const executionCtx = {
+      waitUntil: (p: Promise<unknown>) => {
+        pending.push(Promise.resolve(p).catch(() => undefined))
+      },
+      passThroughOnException: () => undefined,
+      props: {},
+    }
+    const res = await web.app.request(req, undefined, envForRole(role), executionCtx)
     const text = await res.text()
+    if (pending.length > 0) await Promise.all(pending.splice(0))
     return { status: res.status, body: text, location: res.headers.get('location') ?? '' }
   }
 
@@ -1130,7 +1344,7 @@ export async function interrogateApp(
     const primaryRole: InterrogationRole = needsAuth ? 'owner' : 'signedOut'
     const routeRow = routeRowById.get(r.id)
 
-    let candidate = synthesizeSmartBody(r, routeRow, world, seq++, options.forms)
+    let candidate = synthesizeSmartBody(r, routeRow, world, seq++, { ...authFormOverrides, ...(options.forms ?? {}) })
     effectiveForms[r.id] = candidate
 
     if (!enabled.repair422) continue
@@ -1138,7 +1352,7 @@ export async function interrogateApp(
     let res = await sendRaw(r, method, validPath, primaryRole, candidate)
     let afterSnap = await snapshotter.capture()
     let diff = snapshotter.diff(baseline, afterSnap)
-    if (diff.length > 0) await snapshotter.restore(baseline)
+    if (diff.length > 0) await snapshotter.restore(baseline, diff.map((x) => x.table))
 
     if (is2xxOrPrg(res.status)) {
       controlSnapshots.set(r.id, { status: res.status, snap: afterSnap, body: res.body })
@@ -1185,7 +1399,7 @@ export async function interrogateApp(
         res = await sendRaw(r, method, validPath, primaryRole, current)
         afterSnap = await snapshotter.capture()
         diff = snapshotter.diff(baseline, afterSnap)
-        if (diff.length > 0) await snapshotter.restore(baseline)
+        if (diff.length > 0) await snapshotter.restore(baseline, diff.map((x) => x.table))
 
         if (is2xxOrPrg(res.status)) {
           effectiveForms[r.id] = current
@@ -1216,7 +1430,8 @@ export async function interrogateApp(
     envFor: (identity) => envForRole(identity),
     headersFor: (identity, route, w, ctx) =>
       options.roleHeadersFor?.(identity, route, w, ctx) ?? options.headersFor?.(identity, route, w, ctx),
-    forms: { ...(options.forms ?? {}), ...effectiveForms },
+    queryParams: { ...authQueryOverrides, ...(options.queryParams ?? {}) },
+    forms: { ...authFormOverrides, ...(options.forms ?? {}), ...effectiveForms },
   })
 
   const secretLeaks: SecretLeakEvidenceJson[] = []
@@ -1264,7 +1479,7 @@ export async function interrogateApp(
     const validPath = resolveRoutePath(r, world, false, options.params)
     const res = await sendRaw(r, r.method, validPath, role, bodyObj)
     const snap = await snapshotter.capture()
-    if (snapshotter.diff(baseline, snap).length > 0) await snapshotter.restore(baseline)
+    await restoreIfDirty(snap)
     const entry = { status: res.status, snap, body: res.body }
     controlSnapshots.set(r.id, entry)
     return entry
@@ -1336,9 +1551,7 @@ export async function interrogateApp(
       const validPath = resolveRoutePath(r, world, false, options.params)
       const res = await sendRaw(r, method, validPath, role, injectedPayload)
       const injectedSnap = await snapshotter.capture()
-      if (snapshotter.diff(baseline, injectedSnap).length > 0) {
-        await snapshotter.restore(baseline)
-      }
+      await restoreIfDirty(injectedSnap)
 
       const unexpected: ColumnMutationJson[] = []
       if (is2xxOrPrg(res.status)) {
@@ -1499,7 +1712,7 @@ export async function interrogateApp(
           const probeBody = { ...bodyObj, [field]: sentVal }
           const res = await sendRaw(r, method, validPath, role, probeBody)
           const snap = await snapshotter.capture()
-          if (snapshotter.diff(baseline, snap).length > 0) await snapshotter.restore(baseline)
+          await restoreIfDirty(snap)
 
           const anomalies = scanBalanceAnomalies(ctrl.snap, snap, c.kind === 'negative-amount', looksLikeDebit)
           conservationProbes.push({
@@ -1527,7 +1740,7 @@ export async function interrogateApp(
         for (const bc of bCases) {
           const res = await sendRaw(r, method, validPath, role, { ...bodyObj, [strField]: bc.val })
           const snap = await snapshotter.capture()
-          if (snapshotter.diff(baseline, snap).length > 0) await snapshotter.restore(baseline)
+          await restoreIfDirty(snap)
           boundaryProbes.push({
             route_id: r.id,
             field: strField,
@@ -1540,7 +1753,7 @@ export async function interrogateApp(
       // Malformed JSON body must return 400/422, NEVER 500!
       const badJsonRes = await sendRaw(r, method, validPath, role, '{malformed-json')
       const badSnap = await snapshotter.capture()
-      if (snapshotter.diff(baseline, badSnap).length > 0) await snapshotter.restore(baseline)
+      await restoreIfDirty(badSnap)
       boundaryProbes.push({
         route_id: r.id,
         field: '_body',
@@ -1649,7 +1862,7 @@ export async function interrogateApp(
       const createdRow = (afterCreateSnap.rowsByTable.get(tableSql) ?? []).find((row) => !basePks.has(stablePk(row, pks)))
 
       if (!is2xxOrPrg(createRes.status) || createdRow === undefined) {
-        if (snapshotter.diff(baseline, afterCreateSnap).length > 0) await snapshotter.restore(baseline)
+        await restoreIfDirty(afterCreateSnap)
         continue
       }
 
@@ -1799,7 +2012,7 @@ export async function interrogateApp(
           )
 
           if (!is2xxOrPrg(mutRes.status) || !dbHasFresh) {
-            if (snapshotter.diff(baseline, afterMutSnap).length > 0) await snapshotter.restore(baseline)
+            await restoreIfDirty(afterMutSnap)
             continue
           }
 
@@ -2021,7 +2234,7 @@ export async function interrogateApp(
           ])
           const afterDupSnap = await snapshotter.capture()
           const dupDiff = snapshotter.diff(baseline, afterDupSnap)
-          if (dupDiff.length > 0) await snapshotter.restore(baseline)
+          if (dupDiff.length > 0) await snapshotter.restore(baseline, dupDiff.map((x) => x.table))
 
           // Check if duplicate non-PK unique values were inserted
           const uniqueCol = insTable.meta.columns.find((c) => !c.primaryKey && c.unique)
@@ -2071,6 +2284,7 @@ export async function interrogateApp(
       const validPath = resolveRoutePath(r, world, false, options.params)
       const bodyObj = isUnsafeHttpMethod(method) && method !== 'DELETE' ? effectiveForms[r.id] : undefined
 
+      const signInPath = (manifest.auth?.signInPath ?? '/login').toLowerCase()
       // oxlint-disable-next-line effecttsgo/async-function -- Isolated role probe with DB restore.
       const runRole = async (role: InterrogationRole): Promise<number> => {
         if (role === 'admin' && adminUser === undefined) return 0
@@ -2078,7 +2292,14 @@ export async function interrogateApp(
         const res = await sendRaw(r, method, validPath, role, bodyObj)
         scanSecrets(r.id, role, res.status, res.body, res.location, [])
         const snap = await snapshotter.capture()
-        if (snapshotter.diff(baseline, snap).length > 0) await snapshotter.restore(baseline)
+        await restoreIfDirty(snap)
+        const locLow = res.location.toLowerCase()
+        if (
+          (res.status === 302 || res.status === 303) &&
+          (locLow.includes(signInPath) || locLow.includes('/login') || locLow.includes('/sign-in'))
+        ) {
+          return 401
+        }
         return res.status
       }
 
@@ -2230,9 +2451,7 @@ export async function interrogateApp(
 
       // Restore clean baseline after workflow execution
       const afterWfSnap = await snapshotter.capture()
-      if (snapshotter.diff(baseline, afterWfSnap).length > 0) {
-        await snapshotter.restore(baseline)
-      }
+      await restoreIfDirty(afterWfSnap)
 
       workflowProbes.push({
         workflow_id: spec.name,
@@ -2243,6 +2462,330 @@ export async function interrogateApp(
         duplicate_signal_accepted: duplicateAccepted,
         error: wfError,
       })
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Phase 9: Automatic Write-Integrity & Email-Recipient Probes (zero contracts)
+  // --------------------------------------------------------------------------
+  const writeIntegrityProbes: WriteIntegrityProbeJson[] = []
+  const emailRecipientProbes: EmailRecipientProbeJson[] = []
+
+  const routeById = new Map<string, WebRouteJson>(manifest.routes.map((r) => [r.id, r]))
+  const NON_DOMAIN_WRITE_TABLES = new Set([
+    'user',
+    'users',
+    'session',
+    'sessions',
+    'account',
+    'verification',
+    'rate_limit',
+    'rate_limits',
+    'ratelimit',
+    'audit_logs',
+    'audit_log',
+  ])
+
+  const isSkippablePersistenceField = (fieldName: string): boolean => {
+    const low = fieldName.toLowerCase()
+    return (
+      low.includes('password') ||
+      low.includes('hash') ||
+      low.includes('token') ||
+      low.includes('secret') ||
+      low.includes('redirect') ||
+      low.includes('return') ||
+      low.includes('confirm') ||
+      low.includes('csrf') ||
+      low.includes('captcha') ||
+      low.includes('slug') ||
+      low.includes('url') ||
+      low.includes('domain') ||
+      low.includes('stage') ||
+      low.includes('status') ||
+      low.includes('role') ||
+      low.includes('size') ||
+      low === 'id' ||
+      low.endsWith('_id') ||
+      low.endsWith('id')
+    )
+  }
+
+  if (enabled.writeIntegrity) {
+    // 9A. Single-record DELETE blast-radius check (catches missing WHERE id -> deleted > 1!)
+    for (const rtTrans of baseResult.transcript.routes) {
+      const mRoute = routeById.get(rtTrans.route_id)
+      if (mRoute === undefined || mRoute.method.toUpperCase() !== 'DELETE' || mRoute.models.length === 0) continue
+      const ownerTrial = rtTrans.trials.find((t) => t.identity === 'owner' && t.probe === 'valid')
+      if (ownerTrial === undefined || !is2xxOrPrg(ownerTrial.status)) continue
+      const lastModel = mRoute.models[mRoute.models.length - 1]!
+      const tblSql = tableBySql.has(lastModel.table) ? lastModel.table : camelToSnake(lastModel.table)
+      const tblDiff = ownerTrial.db_diff.find((d) => d.table === tblSql)
+      writeIntegrityProbes.push({
+        route_id: mRoute.id,
+        method: 'DELETE',
+        table: tblSql,
+        targeted_single_record: true,
+        rows_inserted: tblDiff?.inserted ?? 0,
+        rows_updated: tblDiff?.updated ?? 0,
+        rows_deleted: tblDiff?.deleted ?? 0,
+        missing_fields: [],
+        unit_mismatches: [],
+        clobbered_fields: [],
+      })
+    }
+
+    // 9B. POST / PUT / PATCH blast-radius, field-persistence, unit-scaling & partial-PATCH clobber checks
+    for (const r of manifest.routes) {
+      if (skipSet.has(r.id) || skipSet.has(r.routePath)) continue
+      const method = r.method.toUpperCase()
+      if (method !== 'POST' && method !== 'PUT' && method !== 'PATCH') continue
+      const bodyObj = effectiveForms[r.id]
+      const ctrl = controlSnapshots.get(r.id)
+      if (bodyObj === undefined || ctrl === undefined || !is2xxOrPrg(ctrl.status)) continue
+
+      const diff = snapshotter.diff(baseline, ctrl.snap)
+      let primaryTableSql: string | undefined
+      const targetedSingle = (method === 'PUT' || method === 'PATCH') && r.models.length > 0
+      if (targetedSingle) {
+        const lastModel = r.models[r.models.length - 1]!
+        primaryTableSql = tableBySql.has(lastModel.table) ? lastModel.table : camelToSnake(lastModel.table)
+      } else if (method === 'POST') {
+        const ins = diff.find((d) => d.inserted > 0 && !NON_DOMAIN_WRITE_TABLES.has(d.table.toLowerCase()))
+        primaryTableSql = ins?.table
+      }
+      if (primaryTableSql === undefined) continue
+      const rt = tableBySql.get(primaryTableSql)
+      if (rt === undefined) continue
+
+      const tblDiff = diff.find((d) => d.table === primaryTableSql)
+      const rowsInserted = tblDiff?.inserted ?? 0
+      const rowsUpdated = tblDiff?.updated ?? 0
+      const rowsDeleted = tblDiff?.deleted ?? 0
+
+      const pks = pkMap.get(primaryTableSql) ?? []
+      const baseRows = baseline.rowsByTable.get(primaryTableSql) ?? []
+      const afterRows = ctrl.snap.rowsByTable.get(primaryTableSql) ?? []
+      const baseByPk = new Map(baseRows.map((row) => [stablePk(row, pks), row]))
+
+      let writtenRow: Record<string, unknown> | undefined
+      let beforeRow: Record<string, unknown> | undefined
+      if (method === 'POST' && rowsInserted > 0) {
+        writtenRow = afterRows.find((row) => !baseByPk.has(stablePk(row, pks)))
+      } else if (targetedSingle && rowsUpdated > 0) {
+        const owner1 = world.ownerRecords.get(primaryTableSql)
+        const owner1Pk = owner1 !== undefined ? stablePk(owner1, pks) : undefined
+        const changedPairs: Array<{ readonly before: Record<string, unknown>; readonly after: Record<string, unknown> }> = []
+        for (const aRow of afterRows) {
+          const pk = stablePk(aRow, pks)
+          const bRow = baseByPk.get(pk)
+          if (bRow !== undefined && JSON.stringify(bRow) !== JSON.stringify(aRow)) {
+            changedPairs.push({ before: bRow, after: aRow })
+          }
+        }
+        const preferred =
+          owner1Pk !== undefined ? changedPairs.find((p) => stablePk(p.after, pks) === owner1Pk) : undefined
+        const chosen = preferred ?? changedPairs[0]
+        if (chosen !== undefined) {
+          beforeRow = chosen.before
+          writtenRow = chosen.after
+        }
+      }
+
+      const missingFields: string[] = []
+      const unitMismatches: string[] = []
+      const clobberedFields: string[] = []
+
+      if (writtenRow !== undefined) {
+        // 1. Unit scaling verification (e.g. `valueDollars` -> `value_cents` MUST be scaled x100!)
+        for (const [fieldKey, rawSent] of Object.entries(bodyObj)) {
+          const sentNum = asFiniteNumber(rawSent)
+          if (sentNum === undefined || sentNum === 0) continue
+          if (/_?dollars?$/i.test(fieldKey)) {
+            const stem = normKey(fieldKey.replace(/_?dollars?$/i, ''))
+            const centsCol = rt.meta.columns.find((c) => {
+              const cn = normKey(c.name)
+              return (stem.length > 0 && cn === `${stem}cents`) || (stem.length === 0 && cn === 'cents')
+            })
+            if (centsCol !== undefined) {
+              const colJs = rt.sqlToJs.get(centsCol.name) ?? centsCol.name
+              const persisted = asFiniteNumber(writtenRow[colJs])
+              const expected = Math.round(sentNum * 100)
+              if (persisted !== undefined && Math.abs(persisted - expected) > 1) {
+                unitMismatches.push(
+                  `${fieldKey}=${sentNum} persisted as ${centsCol.name}=${persisted} (expected ${expected} cents)`
+                )
+              }
+            }
+          }
+        }
+
+        // 2. Scalar text field persistence check (catches dropped fields in INSERT / UPDATE!)
+        for (const [fieldKey, rawSent] of Object.entries(bodyObj)) {
+          if (typeof rawSent !== 'string' || rawSent.trim().length < 3) continue
+          if (isSkippablePersistenceField(fieldKey)) continue
+          const fNorm = normKey(fieldKey)
+          const col = rt.meta.columns.find((c) => {
+            if (c.primaryKey || c.references !== null || c.unique) return false
+            const js = rt.sqlToJs.get(c.name) ?? c.name
+            return normKey(c.name) === fNorm || normKey(js) === fNorm
+          })
+          if (col === undefined) continue
+          const jsKey = rt.sqlToJs.get(col.name) ?? col.name
+          const dc = rt.jsCols.get(jsKey)?.col
+          if (dc?.enumValues && dc.enumValues.length > 0) continue
+          if (isIntColumn(col, dc) || isBoolColumn(col, dc) || isDateColumn(col, dc) || isJsonColumn(col, dc) || isUuidColumn(col, dc)) {
+            continue
+          }
+
+          const sentNorm = rawSent.trim().toLowerCase()
+          const persistedVal = writtenRow[jsKey]
+          const persistedNorm =
+            persistedVal === null || persistedVal === undefined ? '' : String(persistedVal).trim().toLowerCase()
+
+          if (method === 'POST') {
+            if (persistedNorm.length === 0) {
+              missingFields.push(fieldKey)
+            }
+          } else if (beforeRow !== undefined) {
+            const beforeVal = beforeRow[jsKey]
+            const beforeNorm = beforeVal === null || beforeVal === undefined ? '' : String(beforeVal).trim().toLowerCase()
+            if (beforeNorm !== sentNorm && (persistedNorm.length === 0 || persistedNorm === beforeNorm)) {
+              missingFields.push(fieldKey)
+            }
+          }
+        }
+      }
+
+      // 3. Partial-PATCH clobber check: omitting an optional field on PATCH MUST NOT wipe a non-null DB value!
+      const seededOpts = world.nonNullOptionalFields?.get(primaryTableSql) ?? []
+      if (method === 'PATCH' && targetedSingle && seededOpts.length > 0) {
+        const jSchema = r.input?.schema ?? r.contract?.body
+        const jProps = Predicate.isObject(jSchema?.properties) ? (jSchema.properties as Record<string, JsonSchema>) : {}
+        const reqSet = new Set(Array.isArray(jSchema?.required) ? (jSchema.required as ReadonlyArray<string>) : [])
+        const needsAuth = r.visitors === 'signed-in' || routeIsOwned(r) || routeIsOpaqueGuarded(r)
+        const role: InterrogationRole = needsAuth ? 'owner' : 'signedOut'
+        const validPath = resolveRoutePath(r, world, false, options.params)
+        const owner1 = world.ownerRecords.get(primaryTableSql)
+        const owner1Pk = owner1 !== undefined ? stablePk(owner1, pks) : undefined
+
+        for (const opt of seededOpts) {
+          const bodyKey = Object.keys({ ...jProps, ...bodyObj }).find(
+            (k) => normKey(k) === normKey(opt.jsKey) || normKey(k) === normKey(opt.sqlCol)
+          )
+          if (bodyKey === undefined || reqSet.has(bodyKey) || owner1Pk === undefined) continue
+          const partialBody: Record<string, unknown> = { ...bodyObj }
+          delete partialBody[bodyKey]
+          if (Object.keys(partialBody).length === 0) continue
+
+          const patchRes = await sendRaw(r, 'PATCH', validPath, role, partialBody)
+          const patchSnap = await snapshotter.capture()
+          await restoreIfDirty(patchSnap)
+
+          if (is2xxOrPrg(patchRes.status)) {
+            const afterOwner1 = (patchSnap.rowsByTable.get(primaryTableSql) ?? []).find(
+              (row) => stablePk(row, pks) === owner1Pk
+            )
+            const afterVal = afterOwner1?.[opt.jsKey]
+            if (afterVal === null || afterVal === undefined || String(afterVal).trim().length === 0) {
+              clobberedFields.push(bodyKey)
+            }
+          }
+        }
+      }
+
+      writeIntegrityProbes.push({
+        route_id: r.id,
+        method,
+        table: primaryTableSql,
+        targeted_single_record: targetedSingle,
+        rows_inserted: rowsInserted,
+        rows_updated: rowsUpdated,
+        rows_deleted: rowsDeleted,
+        missing_fields: missingFields,
+        unit_mismatches: unitMismatches,
+        clobbered_fields: clobberedFields,
+      })
+    }
+  }
+
+  // 9C. Email-recipient verification across base campaign trials
+  if (enabled.emailRecipients) {
+    const emailRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+    const strangerEmailLow = String(world.strangerUser.email ?? 'stranger@verify.local').trim().toLowerCase()
+    const staffEmailsLow = new Set<string>()
+    for (const [k, v] of Object.entries(baseBindings)) {
+      if (/^(STAFF|ADMIN|OWNER)_EMAILS?$/i.test(k) && typeof v === 'string') {
+        for (const part of v.split(',')) {
+          const clean = part.trim().toLowerCase()
+          if (clean.length > 0) staffEmailsLow.add(clean)
+        }
+      }
+    }
+
+    for (const rtTrans of baseResult.transcript.routes) {
+      const mRoute = routeById.get(rtTrans.route_id)
+      const bodyObj = effectiveForms[rtTrans.route_id]
+      for (const tr of rtTrans.trials) {
+        if (tr.mail_diff.length === 0) continue
+        if (tr.identity !== 'owner' && !(tr.identity === 'signedOut' && tr.probe === 'valid')) continue
+
+        const expected = new Set<string>(staffEmailsLow)
+        const submittedEmails: string[] = []
+        if (bodyObj !== undefined) {
+          for (const v of Object.values(bodyObj)) {
+            if (typeof v === 'string' && emailRe.test(v.trim())) {
+              const low = v.trim().toLowerCase()
+              submittedEmails.push(low)
+              expected.add(low)
+            }
+          }
+        }
+        if (tr.identity === 'owner') {
+          const ownerEmail = String(world.ownerUser.email ?? '').trim().toLowerCase()
+          if (ownerEmail.length > 0) expected.add(ownerEmail)
+          for (const mdl of mRoute?.models ?? []) {
+            const rec =
+              world.ownerRecords.get(mdl.table) ??
+              world.ownerRecords.get(camelToSnake(mdl.table))
+            if (rec !== undefined) {
+              for (const v of Object.values(rec)) {
+                if (typeof v === 'string' && emailRe.test(v.trim())) {
+                  const low = v.trim().toLowerCase()
+                  if (low !== strangerEmailLow) expected.add(low)
+                }
+              }
+            }
+          }
+        }
+
+        const byKind = new Map<string, string[]>()
+        for (const md of tr.mail_diff) {
+          const list = byKind.get(md.kind) ?? []
+          list.push(md.to)
+          byKind.set(md.kind, list)
+        }
+
+        for (const [kind, recipients] of byKind) {
+          const unexpected: string[] = []
+          for (const recAddr of recipients) {
+            const low = recAddr.trim().toLowerCase()
+            const sentToStranger = low === strangerEmailLow && !submittedEmails.includes(strangerEmailLow)
+            const outsideExpected =
+              (tr.identity === 'owner' || submittedEmails.length > 0) && expected.size > 0 && !expected.has(low)
+            if (sentToStranger || outsideExpected) {
+              unexpected.push(recAddr)
+            }
+          }
+          emailRecipientProbes.push({
+            route_id: rtTrans.route_id,
+            identity: tr.identity,
+            kind,
+            expected_recipients: [...expected],
+            unexpected_recipients: unexpected,
+          })
+        }
+      }
     }
   }
 
@@ -2261,6 +2804,8 @@ export async function interrogateApp(
         role_matrix: roleMatrix,
         secret_leaks: secretLeaks,
         workflows: workflowProbes,
+        write_integrity: writeIntegrityProbes,
+        email_recipients: emailRecipientProbes,
       },
       stats: {
         repaired_422_routes: repaired422Count,

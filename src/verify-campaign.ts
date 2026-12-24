@@ -202,12 +202,24 @@ export function topoSortTables(tables: ReadonlyArray<ResolvedTable>): ReadonlyAr
 // Multi-Tenant FK-Topological Auto-Seeder (`seedVerifyWorld`)
 // ============================================================================
 
+export interface NonNullOptionalField {
+  readonly sqlCol: string
+  readonly jsKey: string
+  readonly value: string
+}
+
 export interface VerifyWorld {
   readonly ownerUser: Record<string, unknown>
   readonly memberUser: Record<string, unknown>
   readonly strangerUser: Record<string, unknown>
   readonly ownerRecords: ReadonlyMap<string, Record<string, unknown>>
   readonly strangerRecords: ReadonlyMap<string, Record<string, unknown>>
+  /** Published rows seeded for tables with `publicWhen` route bindings (no private canaries). */
+  readonly publicRecords?: ReadonlyMap<string, Record<string, unknown>>
+  /** Second Tenant A sibling rows per domain table (enables multi-row blast-radius detection). */
+  readonly ownerSiblingRecords?: ReadonlyMap<string, Record<string, unknown>>
+  /** Optional nullable text columns explicitly seeded non-null on `owner_1` (for PATCH clobber detection). */
+  readonly nonNullOptionalFields?: ReadonlyMap<string, ReadonlyArray<NonNullOptionalField>>
   readonly canaries: CanarySetJson
   readonly seededTables: ReadonlyArray<string>
   readonly seedWarnings: ReadonlyArray<string>
@@ -270,16 +282,42 @@ export function isJsonColumn(col: WebTableColumnJson, drizzleCol: DrizzleColumnM
 
 export function isMembershipTable(t: ResolvedTable, userTableName: string): boolean {
   const lower = t.sqlName.toLowerCase()
-  if (lower === 'member' || lower === 'members' || lower === 'memberships' || lower.endsWith('_members') || lower.endsWith('_member')) {
+  if (
+    lower === 'member' ||
+    lower === 'members' ||
+    lower === 'membership' ||
+    lower === 'memberships' ||
+    lower.endsWith('_members') ||
+    lower.endsWith('_member') ||
+    lower.endsWith('_memberships') ||
+    lower.endsWith('_membership')
+  ) {
     return true
   }
   let refsUser = false
-  let refsOther = false
+  let refsOrgContainer = false
   for (const c of t.meta.columns) {
-    if (c.references?.table === userTableName) refsUser = true
-    else if (c.references !== null) refsOther = true
+    if (c.references?.table === userTableName) {
+      refsUser = true
+    } else if (c.references !== null) {
+      const refLow = c.references.table.toLowerCase()
+      if (
+        refLow === 'org' ||
+        refLow === 'orgs' ||
+        refLow === 'organization' ||
+        refLow === 'organizations' ||
+        refLow === 'workspace' ||
+        refLow === 'workspaces' ||
+        refLow === 'team' ||
+        refLow === 'teams' ||
+        refLow === 'tenant' ||
+        refLow === 'tenants'
+      ) {
+        refsOrgContainer = true
+      }
+    }
   }
-  return refsUser && refsOther && t.meta.columns.some((c) => c.name.toLowerCase().includes('role'))
+  return refsUser && refsOrgContainer && t.meta.columns.some((c) => c.name.toLowerCase().includes('role'))
 }
 
 function pickEnumValue(
@@ -305,6 +343,77 @@ function pickEnumValue(
   }
   const active = enumValues.find((v) => v === 'active' || v === 'open' || v === 'enabled' || v === 'private')
   return active ?? enumValues[0] ?? 'active'
+}
+
+function isAuditAuthorColumn(colName: string): boolean {
+  const lc = colName.toLowerCase()
+  return (
+    lc === 'created_by' ||
+    lc === 'createdby' ||
+    lc === 'updated_by' ||
+    lc === 'updatedby' ||
+    lc === 'modified_by' ||
+    lc === 'modifiedby' ||
+    lc === 'deleted_by' ||
+    lc === 'deletedby' ||
+    lc === 'decided_by' ||
+    lc === 'decidedby' ||
+    lc === 'reviewed_by' ||
+    lc === 'reviewedby' ||
+    lc === 'approved_by' ||
+    lc === 'approvedby' ||
+    lc === 'uploaded_by' ||
+    lc === 'uploadedby' ||
+    lc === 'archived_by' ||
+    lc === 'archivedby' ||
+    lc === 'assigned_by' ||
+    lc === 'assignedby' ||
+    lc.endsWith('_by_user_id') ||
+    lc.endsWith('byuserid')
+  )
+}
+
+function normTableTag(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+function negatePublicWhenValue(v: unknown): unknown {
+  if (typeof v === 'boolean') return !v
+  if (typeof v === 'number') return v === 0 ? 1 : 0
+  if (typeof v === 'string') {
+    const low = v.toLowerCase()
+    if (low === 'public' || low === 'published') return 'private'
+    if (low === 'true') return 'false'
+    if (low === 'active') return 'draft'
+    return `private-${v}`
+  }
+  return null
+}
+
+function isSeedableOptionalTextColumn(rt: ResolvedTable, col: WebTableColumnJson): boolean {
+  if (col.required || col.primaryKey || col.references !== null || col.unique) return false
+  const jsKey = rt.sqlToJs.get(col.name) ?? col.name
+  const dc = rt.jsCols.get(jsKey)?.col
+  if (dc?.enumValues && dc.enumValues.length > 0) return false
+  if (isUuidColumn(col, dc) || isIntColumn(col, dc) || isBoolColumn(col, dc) || isDateColumn(col, dc) || isJsonColumn(col, dc)) {
+    return false
+  }
+  const low = col.name.toLowerCase()
+  if (low.endsWith('_json') || low.endsWith('json') || low.includes('email') || low.includes('url') || low.includes('domain') || low.includes('date') || low.includes('at') || low.includes('hash') || low.includes('secret') || low.includes('token') || low.includes('password') || low.includes('stripe') || low.includes('slug')) {
+    return false
+  }
+  return (
+    low === 'notes' ||
+    low === 'note' ||
+    low === 'description' ||
+    low === 'phone' ||
+    low === 'industry' ||
+    low === 'tagline' ||
+    low === 'bio' ||
+    low === 'summary' ||
+    low === 'company' ||
+    low === 'excerpt'
+  )
 }
 
 export function buildRowForTable(
@@ -381,8 +490,9 @@ export function buildRowForTable(
 
     // Heuristic user_id / owner_id link even when schema omits explicit FK
     const low = col.name.toLowerCase()
+    const isSubRef = (low === 'reference_id' || low === 'referenceid') && rt.sqlName.toLowerCase().includes('subscription')
     if (
-      (low === 'user_id' || low === 'userid' || low === 'owner_id' || low === 'ownerid' || low === 'created_by') &&
+      (low === 'user_id' || low === 'userid' || low === 'owner_id' || low === 'ownerid' || low === 'created_by' || isSubRef) &&
       tenantRecords.has(userTableName)
     ) {
       const uRow = tenantRecords.get(userTableName)
@@ -511,9 +621,100 @@ export async function seedVerifyWorld(
   const userTable = resolved.find((t) => t.meta.role === 'user' || t.sqlName === 'user' || t.sqlName === 'users')
   const userTableName = userTable?.sqlName ?? 'user'
 
+  // Classify tables by manifest semantics (zero app-specific hardcoding):
+  //   1. `publicWhenByTable`: tables bound with `publicWhen: { col: val }` ->
+  //      private canary rows negate the predicate; a separate public row matches it.
+  //   2. `publicCacheTags`: tables named in a `visitors: 'anyone'` route's `cache.tags`
+  //      (without `publicWhen`) -> owner/staff row is public site config (not an owner canary),
+  //      while stranger row STILL carries a stranger canary!
+  //   3. `strictTenantScoped`: tables owned by a user/org directly or via a REQUIRED non-audit FK ->
+  //      both owner and stranger canaries are armed.
+  //   4. Business-wide non-tenant guarded/internal tables (no user_id/org_id and no required tenant FK,
+  //      not publicly cached/bound) -> owner canary ONLY (catches leaks to stranger/signedOut,
+  //      zero phantom stranger-canary false alarms for staff!).
+  const publicWhenByTable = new Map<string, Record<string, unknown>>()
+  const publicBoundTables = new Set<string>()
+  const publicCacheTags = new Set<string>()
+  for (const route of manifest.routes ?? []) {
+    if (route.visitors === 'anyone') {
+      const rawCache = route.cache as unknown
+      if (Predicate.isObject(rawCache) && Array.isArray((rawCache as { readonly tags?: unknown }).tags)) {
+        for (const tag of (rawCache as { readonly tags: ReadonlyArray<unknown> }).tags) {
+          if (typeof tag === 'string') publicCacheTags.add(normTableTag(tag))
+        }
+      }
+    }
+    for (const mdl of route.models ?? []) {
+      const tblMatch = resolved.find((t) => t.sqlName === mdl.table || t.key === mdl.table || camelToSnake(mdl.table) === t.sqlName)
+      const tblSql = tblMatch?.sqlName ?? mdl.table
+      if (typeof mdl.access === 'object' && mdl.access !== null && 'publicWhen' in mdl.access) {
+        const pw = (mdl.access as { readonly publicWhen: Record<string, unknown> }).publicWhen
+        if (Predicate.isObject(pw)) publicWhenByTable.set(tblSql, pw)
+      } else if (mdl.access === 'public') {
+        publicBoundTables.add(tblSql)
+      }
+    }
+  }
+
+  const strictTenantScoped = new Set<string>([userTableName])
+  const hasMembership = resolved.some((t) => isMembershipTable(t, userTableName))
+  for (const rt of resolved) {
+    if (rt.meta.ownedBy !== null) {
+      strictTenantScoped.add(rt.sqlName)
+      continue
+    }
+    const lowTbl = rt.sqlName.toLowerCase()
+    if (hasMembership && (lowTbl === 'organizations' || lowTbl === 'organization' || lowTbl === 'orgs' || lowTbl === 'teams' || lowTbl === 'workspaces')) {
+      strictTenantScoped.add(rt.sqlName)
+      continue
+    }
+    for (const c of rt.meta.columns) {
+      if (isAuditAuthorColumn(c.name)) continue
+      const lc = c.name.toLowerCase()
+      const isSubRef = (lc === 'reference_id' || lc === 'referenceid') && lowTbl.includes('subscription')
+      if (
+        lc === 'user_id' ||
+        lc === 'userid' ||
+        lc === 'owner_id' ||
+        lc === 'ownerid' ||
+        lc === 'org_id' ||
+        lc === 'orgid' ||
+        lc === 'organization_id' ||
+        lc === 'organizationid' ||
+        lc === 'workspace_id' ||
+        lc === 'workspaceid' ||
+        lc === 'team_id' ||
+        lc === 'teamid' ||
+        isSubRef
+      ) {
+        strictTenantScoped.add(rt.sqlName)
+        break
+      }
+    }
+  }
+  let grown = true
+  while (grown) {
+    grown = false
+    for (const rt of resolved) {
+      if (strictTenantScoped.has(rt.sqlName)) continue
+      for (const c of rt.meta.columns) {
+        // Only REQUIRED non-audit FKs confer strict per-tenant ownership
+        // (nullable links like `inbound_leads.deal_id` or audit `created_by` stay business-wide/shared!).
+        if (c.required && c.references !== null && !isAuditAuthorColumn(c.name) && strictTenantScoped.has(c.references.table)) {
+          strictTenantScoped.add(rt.sqlName)
+          grown = true
+          break
+        }
+      }
+    }
+  }
+
   const ownerRecords = new Map<string, Record<string, unknown>>()
+  const ownerSiblingRecords = new Map<string, Record<string, unknown>>()
+  const publicRecords = new Map<string, Record<string, unknown>>()
   const strangerRecords = new Map<string, Record<string, unknown>>()
   const memberRecords = new Map<string, Record<string, unknown>>()
+  const nonNullOptionalFields = new Map<string, Array<NonNullOptionalField>>()
   const ownerCanaries: string[] = []
   const strangerCanaries: string[] = []
   const seededTables: string[] = []
@@ -551,7 +752,25 @@ export async function seedVerifyWorld(
       memberUser = mBuilt.row
       strangerUser = sBuilt.row
       try {
-        await drizzleDb.insert(rt.table).values([ownerUser, memberUser, strangerUser])
+        for (const uRow of [ownerUser, memberUser, strangerUser]) {
+          await drizzleDb.insert(rt.table).values(uRow)
+        }
+        // Read back full DB rows so nullable columns (e.g. `stripeCustomerId: null`)
+        // and DB defaults match real Better Auth session rows identically!
+        try {
+          const persistedUsers = await drizzleDb.select().from(rt.table)
+          const matchUser = (fallback: Record<string, unknown>): Record<string, unknown> =>
+            persistedUsers.find(
+              (r) =>
+                (fallback.id !== undefined && String(r.id) === String(fallback.id)) ||
+                (fallback.email !== undefined && String(r.email) === String(fallback.email))
+            ) ?? fallback
+          ownerUser = matchUser(ownerUser)
+          memberUser = matchUser(memberUser)
+          strangerUser = matchUser(strangerUser)
+        } catch {
+          // Keep built rows if dialect read-back fails
+        }
         ownerRecords.set(rt.sqlName, ownerUser)
         ownerRecords.set(rt.key, ownerUser)
         memberRecords.set(rt.sqlName, memberUser)
@@ -565,22 +784,111 @@ export async function seedVerifyWorld(
       continue
     }
 
+    const isSessionTable = rt.sqlName === 'session' || rt.sqlName === 'sessions' || rt.meta.role === 'session'
+    const isStrictTenant = strictTenantScoped.has(rt.sqlName) && !isSessionTable
+    const publicWhenPred = publicWhenByTable.get(rt.sqlName)
+    const isPubliclyCachedConfig =
+      publicWhenPred === undefined &&
+      (publicBoundTables.has(rt.sqlName) ||
+        publicCacheTags.has(normTableTag(rt.sqlName)) ||
+        publicCacheTags.has(normTableTag(rt.key)))
+    const isBusinessWidePrivate = !isStrictTenant && !isSessionTable && !isPubliclyCachedConfig
+
+    // Negate `publicWhen` columns on private canary rows so drafts/private rows never leak into public feeds!
+    const privateOverrides: Record<string, unknown> = { ...(overrides ?? {}) }
+    if (publicWhenPred !== undefined) {
+      for (const [k, v] of Object.entries(publicWhenPred)) {
+        const jsKey = rt.sqlToJs.get(k) ?? rt.sqlToJs.get(camelToSnake(k)) ?? k
+        if (!(jsKey in privateOverrides) && !(k in privateOverrides)) {
+          privateOverrides[jsKey] = negatePublicWhenValue(v)
+        }
+      }
+    }
+
+    // Seed one optional nullable text column non-null on `owner_1` (enables PATCH clobber detection!)
+    const seededOptCols: NonNullOptionalField[] = []
+    const owner1Overrides: Record<string, unknown> = { ...privateOverrides }
+    if (isStrictTenant && !isMembershipTable(rt, userTableName)) {
+      const optCol = rt.meta.columns.find((c) => isSeedableOptionalTextColumn(rt, c))
+      if (optCol !== undefined) {
+        const jsKey = rt.sqlToJs.get(optCol.name) ?? optCol.name
+        if (!(jsKey in owner1Overrides) && !(optCol.name in owner1Overrides)) {
+          const optVal = `Seeded ${optCol.name} value`
+          owner1Overrides[jsKey] = optVal
+          seededOptCols.push({ sqlCol: optCol.name, jsKey, value: optVal })
+        }
+      }
+    }
+
     const ownerMarker = `__PW_CANARY_OWNER_${rt.sqlName}__`
     const strangerMarker = `__PW_CANARY_STRANGER_${rt.sqlName}__`
 
-    const oBuilt = buildRowForTable(rt, 'owner', slot++, userTableName, ownerRecords, ownerMarker, overrides)
-    const sBuilt = buildRowForTable(rt, 'stranger', slot++, userTableName, strangerRecords, strangerMarker, overrides)
+    const oBuilt = buildRowForTable(rt, 'owner', slot++, userTableName, ownerRecords, ownerMarker, owner1Overrides)
 
     try {
       await drizzleDb.insert(rt.table).values(oBuilt.row)
       ownerRecords.set(rt.sqlName, oBuilt.row)
       ownerRecords.set(rt.key, oBuilt.row)
-      if (oBuilt.placedCanary && rt.sqlName !== 'session') ownerCanaries.push(ownerMarker)
+      if (seededOptCols.length > 0) nonNullOptionalFields.set(rt.sqlName, seededOptCols)
 
-      await drizzleDb.insert(rt.table).values(sBuilt.row)
-      strangerRecords.set(rt.sqlName, sBuilt.row)
-      strangerRecords.set(rt.key, sBuilt.row)
-      if (sBuilt.placedCanary && rt.sqlName !== 'session') strangerCanaries.push(strangerMarker)
+      // Arm owner canary on strictly tenant-owned tables (unless publicly cached config!)
+      // AND on business-wide private/guarded tables (catches leaks to stranger/signedOut!).
+      if (oBuilt.placedCanary && ((isStrictTenant && !isPubliclyCachedConfig) || isBusinessWidePrivate)) {
+        ownerCanaries.push(ownerMarker)
+      }
+
+      // Seed a second Tenant A sibling row (`owner_2`) on domain tables so single-record
+      // DELETE / PUT / PATCH missing-WHERE blast-radius bugs hit >= 2 rows and are caught!
+      if ((isStrictTenant || isBusinessWidePrivate) && !isMembershipTable(rt, userTableName)) {
+        const sibBuilt = buildRowForTable(
+          rt,
+          'owner',
+          slot++,
+          userTableName,
+          ownerRecords,
+          `Verify Sibling ${rt.sqlName}`,
+          privateOverrides
+        )
+        try {
+          await drizzleDb.insert(rt.table).values(sibBuilt.row)
+          ownerSiblingRecords.set(rt.sqlName, sibBuilt.row)
+          ownerSiblingRecords.set(rt.key, sibBuilt.row)
+        } catch {
+          // 1:1 tables (like `blog_settings` keyed by `user_id`) naturally reject a second owner row
+        }
+      }
+
+      // For `publicWhen` tables (e.g. `posts` with `{ published: true }`), seed a dedicated
+      // published row owned by `owner` (NO private canary!) so public routes return 200!
+      if (publicWhenPred !== undefined) {
+        const pubOverrides: Record<string, unknown> = { ...(overrides ?? {}) }
+        for (const [k, v] of Object.entries(publicWhenPred)) {
+          const jsKey = rt.sqlToJs.get(k) ?? rt.sqlToJs.get(camelToSnake(k)) ?? k
+          pubOverrides[jsKey] = v
+        }
+        const pubBuilt = buildRowForTable(rt, 'owner', slot++, userTableName, ownerRecords, `Verify Public ${rt.sqlName}`, pubOverrides)
+        try {
+          await drizzleDb.insert(rt.table).values(pubBuilt.row)
+          publicRecords.set(rt.sqlName, pubBuilt.row)
+          publicRecords.set(rt.key, pubBuilt.row)
+        } catch {
+          // Optional public row if table has unique constraints
+        }
+      }
+
+      // Seed Tenant B (`stranger`) row on tenant-scoped tables (never arm a phantom stranger canary
+      // on business-wide tables with no tenant column like `inbound_leads` or `winback_outreach`!).
+      if (!isBusinessWidePrivate) {
+        const sBuilt = buildRowForTable(rt, 'stranger', slot++, userTableName, strangerRecords, strangerMarker, privateOverrides)
+        try {
+          await drizzleDb.insert(rt.table).values(sBuilt.row)
+          strangerRecords.set(rt.sqlName, sBuilt.row)
+          strangerRecords.set(rt.key, sBuilt.row)
+          if (sBuilt.placedCanary && isStrictTenant) strangerCanaries.push(strangerMarker)
+        } catch {
+          // Optional stranger row on singleton tables
+        }
+      }
 
       // For membership tables, also seed Tenant A's low-privilege `member` row!
       if (isMembershipTable(rt, userTableName)) {
@@ -608,6 +916,9 @@ export async function seedVerifyWorld(
     strangerUser,
     ownerRecords,
     strangerRecords,
+    publicRecords,
+    ownerSiblingRecords,
+    nonNullOptionalFields,
     canaries: {
       owner: ownerCanaries,
       stranger: strangerCanaries,
@@ -636,7 +947,7 @@ export interface DbSnapshot {
 export interface DbSnapshotter {
   capture(): Promise<DbSnapshot>
   diff(before: DbSnapshot, after: DbSnapshot): ReadonlyArray<TableDiffJson>
-  restore(snapshot: DbSnapshot): Promise<void>
+  restore(snapshot: DbSnapshot, dirtyTables?: ReadonlyArray<string>): Promise<void>
 }
 
 function stableRowKey(row: Record<string, unknown>, pkJsCols: ReadonlyArray<string>): string {
@@ -668,24 +979,62 @@ export function createDbSnapshotter(
   const drizzleDb = db as DrizzleDbLike
   const ordered = topoSortTables(resolveSchemaTables(schema, manifest))
   const pkMap = new Map<string, ReadonlyArray<string>>()
+  const childrenOf = new Map<string, Set<string>>()
+  const userTable = ordered.find((t) => t.meta.role === 'user' || t.sqlName === 'user' || t.sqlName === 'users')
   for (const rt of ordered) {
     const pks = rt.meta.primaryKey.map((sqlCol) => rt.sqlToJs.get(sqlCol) ?? sqlCol)
     pkMap.set(rt.sqlName, pks)
+    for (const col of rt.meta.columns) {
+      const parent = col.references?.table
+      if (parent !== undefined && parent !== rt.sqlName) {
+        const set = childrenOf.get(parent) ?? new Set<string>()
+        set.add(rt.sqlName)
+        childrenOf.set(parent, set)
+      }
+      if (userTable !== undefined && rt.sqlName !== userTable.sqlName) {
+        const lc = col.name.toLowerCase()
+        if (lc === 'user_id' || lc === 'userid' || lc === 'owner_id' || lc === 'ownerid') {
+          const set = childrenOf.get(userTable.sqlName) ?? new Set<string>()
+          set.add(rt.sqlName)
+          childrenOf.set(userTable.sqlName, set)
+        }
+      }
+    }
+  }
+
+  const expandDirtyWithDescendants = (dirtyTables: ReadonlyArray<string>): Set<string> => {
+    // Include transitive FK child tables so `DELETE FROM parent` with `ON DELETE CASCADE`
+    // or `ON DELETE SET NULL` never leaves child tables silently wiped or nulled!
+    const expanded = new Set<string>(dirtyTables)
+    const queue = [...dirtyTables]
+    while (queue.length > 0) {
+      const cur = queue.shift()!
+      const kids = childrenOf.get(cur)
+      if (kids === undefined) continue
+      for (const kid of kids) {
+        if (!expanded.has(kid)) {
+          expanded.add(kid)
+          queue.push(kid)
+        }
+      }
+    }
+    return expanded
   }
 
   return {
     // oxlint-disable-next-line effecttsgo/async-function -- Async DB snapshot capture.
     async capture(): Promise<DbSnapshot> {
-      const rowsByTable = new Map<string, ReadonlyArray<Record<string, unknown>>>()
-      for (const rt of ordered) {
-        try {
-          const rows = await drizzleDb.select().from(rt.table)
-          rowsByTable.set(rt.sqlName, rows.map(cloneRow))
-        } catch {
-          rowsByTable.set(rt.sqlName, [])
-        }
-      }
-      return { rowsByTable }
+      const entries = await Promise.all(
+        ordered.map(async (rt): Promise<readonly [string, ReadonlyArray<Record<string, unknown>>]> => {
+          try {
+            const rows = await drizzleDb.select().from(rt.table)
+            return [rt.sqlName, rows.map(cloneRow)] as const
+          } catch {
+            return [rt.sqlName, []] as const
+          }
+        })
+      )
+      return { rowsByTable: new Map(entries) }
     },
 
     diff(before: DbSnapshot, after: DbSnapshot): ReadonlyArray<TableDiffJson> {
@@ -722,21 +1071,77 @@ export function createDbSnapshotter(
     },
 
     // oxlint-disable-next-line effecttsgo/async-function -- Async DB snapshot restore.
-    async restore(snapshot: DbSnapshot): Promise<void> {
-      // Delete children before parents (reverse topological order)
-      for (let i = ordered.length - 1; i >= 0; i -= 1) {
-        const rt = ordered[i]!
-        try {
-          await drizzleDb.delete(rt.table)
-        } catch {
-          // Best-effort second pass handles self-FKs if needed
+    async restore(snapshot: DbSnapshot, dirtyTables?: ReadonlyArray<string>): Promise<void> {
+      const insertTableRows = async (rt: ResolvedTable): Promise<void> => {
+        const rows = snapshot.rowsByTable.get(rt.sqlName) ?? []
+        if (rows.length === 0) return
+        const colCount = Math.max(1, Object.keys(rows[0]!).length)
+        const chunkSize = Math.max(1, Math.floor(80 / colCount))
+        for (let i = 0; i < rows.length; i += chunkSize) {
+          const chunk = rows.slice(i, i + chunkSize).map(cloneRow)
+          try {
+            await drizzleDb.insert(rt.table).values(chunk.length === 1 ? chunk[0]! : chunk)
+          } catch {
+            for (const row of chunk) {
+              try {
+                await drizzleDb.insert(rt.table).values(row)
+              } catch {
+                // Row already present from baseline
+              }
+            }
+          }
         }
       }
-      // Re-insert parents before children (forward topological order)
+
+      // Fast path: when caller supplies the exact changed tables, expand with transitive FK
+      // children (to protect against `ON DELETE CASCADE` / `ON DELETE SET NULL`) and restore that closure!
+      if (dirtyTables !== undefined && dirtyTables.length > 0 && dirtyTables.length < ordered.length) {
+        const dirtySet = expandDirtyWithDescendants(dirtyTables)
+        if (dirtySet.size < ordered.length) {
+          const subset = ordered.filter((rt) => dirtySet.has(rt.sqlName))
+          let fastOk = true
+          let subPending = [...subset].reverse()
+          for (let pass = 0; pass < 4 && subPending.length > 0; pass += 1) {
+            const subFailed: ResolvedTable[] = []
+            for (const rt of subPending) {
+              try {
+                await drizzleDb.delete(rt.table)
+              } catch {
+                subFailed.push(rt)
+              }
+            }
+            if (subFailed.length === subPending.length) {
+              fastOk = false
+              break
+            }
+            subPending = subFailed
+          }
+          if (fastOk && subPending.length === 0) {
+            for (const rt of subset) {
+              await insertTableRows(rt)
+            }
+            return
+          }
+        }
+      }
+
+      // Multi-pass full restore in reverse topological order handles cyclic / non-FK-declared
+      // parent-child references cleanly on both D1/SQLite (PRAGMA foreign_keys=ON) and Postgres.
+      let pending = [...ordered].reverse()
+      for (let pass = 0; pass < 4 && pending.length > 0; pass += 1) {
+        const failed: ResolvedTable[] = []
+        for (const rt of pending) {
+          try {
+            await drizzleDb.delete(rt.table)
+          } catch {
+            failed.push(rt)
+          }
+        }
+        if (failed.length === pending.length) break
+        pending = failed
+      }
       for (const rt of ordered) {
-        const rows = snapshot.rowsByTable.get(rt.sqlName) ?? []
-        if (rows.length === 0) continue
-        await drizzleDb.insert(rt.table).values(rows.map(cloneRow))
+        await insertTableRows(rt)
       }
     },
   }
@@ -796,12 +1201,18 @@ export function synthesizeValueFromJsonSchema(
   const low = fieldName.toLowerCase()
   const minLen = typeof schema.minLength === 'number' ? schema.minLength : 0
 
-  // Check if fieldName refers to a seeded Tenant A record ID (e.g. projectId, organizationId)
+  // Check if fieldName refers to a seeded Tenant A record ID (e.g. projectId, companyId -> companies, organizationId)
   if (low.endsWith('id') && low.length > 2) {
     const stem = low.slice(0, -2).replace(/_/g, '')
+    const stemIes = stem.endsWith('y') ? `${stem.slice(0, -1)}ies` : ''
     for (const [tblName, rec] of world.ownerRecords) {
       const tblNorm = tblName.toLowerCase().replace(/_/g, '')
-      if (tblNorm === stem || tblNorm === `${stem}s` || `${tblNorm}s` === stem) {
+      if (
+        tblNorm === stem ||
+        tblNorm === `${stem}s` ||
+        `${tblNorm}s` === stem ||
+        (stemIes.length > 0 && tblNorm === stemIes)
+      ) {
         if (rec.id !== undefined) return String(rec.id)
       }
     }
@@ -864,10 +1275,20 @@ export function resolveRoutePath(
       continue
     }
 
-    // Look up bound model's table in Tenant A's seeded world (handles both camelCase schema key and snake_case SQL name!)
+    // Look up bound model's table in Tenant A's seeded world (preferring `publicRecords` for `publicWhen` models!)
     const mdl = modelByParam.get(paramName)
     if (mdl !== undefined) {
+      const wantsPublic =
+        mdl.access === 'public' ||
+        (typeof mdl.access === 'object' && mdl.access !== null && 'publicWhen' in mdl.access)
+      const pubRec =
+        wantsPublic && world.publicRecords !== undefined
+          ? world.publicRecords.get(mdl.table) ??
+            world.publicRecords.get(camelToSnake(mdl.table)) ??
+            world.publicRecords.get(snakeToCamel(mdl.table))
+          : undefined
       const rec =
+        pubRec ??
         world.ownerRecords.get(mdl.table) ??
         world.ownerRecords.get(camelToSnake(mdl.table)) ??
         world.ownerRecords.get(snakeToCamel(mdl.table))
@@ -886,17 +1307,19 @@ export function resolveRoutePath(
       }
     }
 
-    // Heuristic table lookup by param name (e.g. {workspace}, {org}, {ruleId}, {destinationId}, {silenceId})
+    // Heuristic table lookup by param name (e.g. {workspace}, {org}, {company}, {activity}, {ruleId})
     const pNormRaw = paramName.toLowerCase().replace(/_/g, '')
     const pNorm = pNormRaw.endsWith('id') && pNormRaw.length > 2 ? pNormRaw.slice(0, -2) : pNormRaw
+    const pNormIes = pNorm.endsWith('y') ? `${pNorm.slice(0, -1)}ies` : ''
     let matched: string | undefined
     for (const [tblName, rec] of world.ownerRecords) {
       const tNorm = tblName.toLowerCase().replace(/_/g, '')
       if (
         tNorm === pNorm ||
         tNorm === `${pNorm}s` ||
+        (pNormIes.length > 0 && tNorm === pNormIes) ||
         (pNorm === 'org' && tNorm.startsWith('org')) ||
-        (pNorm.length >= 4 && (tNorm.endsWith(pNorm) || tNorm.endsWith(`${pNorm}s`)))
+        (pNorm.length >= 4 && (tNorm.endsWith(pNorm) || tNorm.endsWith(`${pNorm}s`) || (pNormIes.length > 0 && tNorm.endsWith(pNormIes))))
       ) {
         const val =
           explicitCol !== undefined
@@ -936,7 +1359,12 @@ function camelToSnake(s: string): string {
 
 export interface VerifyCampaignAppLike {
   readonly app: {
-    request(input: RequestInfo | URL, requestInit?: RequestInit, env?: unknown): Response | Promise<Response>
+    request(
+      input: RequestInfo | URL,
+      requestInit?: RequestInit,
+      env?: unknown,
+      executionCtx?: unknown
+    ): Response | Promise<Response>
   }
   toJson(): WebJson
 }
@@ -970,6 +1398,8 @@ export interface RunVerifyCampaignOptions {
   ) => Record<string, string> | undefined
   /** Explicit URL path parameter overrides on top of auto-seeded records. */
   readonly params?: Readonly<Record<string, string>>
+  /** Explicit URL query parameters keyed by `route.id` or `route.routePath` (e.g. `?token=...`). */
+  readonly queryParams?: Readonly<Record<string, Readonly<Record<string, string>>>>
   /** Explicit request JSON body overrides keyed by `route.id` or `route.routePath`. */
   readonly forms?: Readonly<Record<string, Record<string, unknown>>>
   /** Routes to exclude from execution (e.g. `['/api/auth/*']`). */
@@ -1042,6 +1472,7 @@ export async function runVerifyCampaign(
 
   const origin = options.origin ?? 'http://localhost'
   const skipSet = new Set(options.skipRoutes ?? [])
+  let trialIpSeq = 1
 
   const envFor = (identity: VerifyIdentity): unknown => {
     if (options.envFor !== undefined) return options.envFor(identity, world)
@@ -1089,9 +1520,12 @@ export async function runVerifyCampaign(
       if (probe === 'cross-origin' && hk.toLowerCase() === 'authorization') continue
       dynamicHeaders[hk] = hv
     }
+    const trialIp = `198.51.${Math.floor(trialIpSeq / 250) % 250}.${(trialIpSeq % 250) + 1}`
+    trialIpSeq += 1
     const headers = new Headers({
       Accept: 'application/json',
       Origin: origin,
+      'CF-Connecting-IP': trialIp,
       ...(identityCookie !== undefined && identityCookie.length > 0 ? { Cookie: identityCookie } : {}),
       ...dynamicHeaders,
       ...(bodyStr !== undefined ? { 'Content-Type': 'application/json' } : {}),
@@ -1104,13 +1538,23 @@ export async function runVerifyCampaign(
       ...(bodyStr !== undefined ? { body: bodyStr } : {}),
     })
 
-    const res = await web.app.request(req, undefined, envFor(identity))
+    const pending: Array<Promise<unknown>> = []
+    const executionCtx = {
+      waitUntil: (p: Promise<unknown>) => {
+        pending.push(Promise.resolve(p).catch(() => undefined))
+      },
+      passThroughOnException: () => undefined,
+      props: {},
+    }
+
+    const res = await web.app.request(req, undefined, envFor(identity), executionCtx)
     const text = await res.text()
+    if (pending.length > 0) await Promise.all(pending.splice(0))
 
     const afterSnap = await snapshotter.capture()
     const dbDiff = snapshotter.diff(baseline, afterSnap)
     if (dbDiff.length > 0) {
-      await snapshotter.restore(baseline)
+      await snapshotter.restore(baseline, dbDiff.map((d) => d.table))
     }
 
     const mailDiff: MailDiffJson[] = mailbox
@@ -1150,7 +1594,12 @@ export async function runVerifyCampaign(
   for (const r of manifest.routes) {
     if (skipSet.has(r.id) || skipSet.has(r.routePath)) continue
     const method = r.method.toUpperCase()
-    const validPath = resolveRoutePath(r, world, false, options.params)
+    const rawValidPath = resolveRoutePath(r, world, false, options.params)
+    const qOverride = options.queryParams?.[r.id] ?? options.queryParams?.[r.routePath]
+    const validPath =
+      qOverride !== undefined && Object.keys(qOverride).length > 0
+        ? `${rawValidPath}${rawValidPath.includes('?') ? '&' : '?'}${new URLSearchParams(qOverride).toString()}`
+        : rawValidPath
     const missingPath = resolveRoutePath(r, world, true, options.params)
     const owned = routeIsOwned(r)
     const opaqueG = routeIsOpaqueGuarded(r)

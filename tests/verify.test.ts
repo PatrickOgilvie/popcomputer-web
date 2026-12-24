@@ -811,7 +811,7 @@ describe('@popcomputer/web/verify adapter', () => {
   )
 
   test.skipIf(!HAS_BIN)(
-    'Pillar 10: zero-config interrogateApp + popweb-verify interrogate passes clean SaaS app and catches 9 planted semantic bugs without hand-written forms or contracts',
+    'Pillar 10: zero-config interrogateApp + popweb-verify interrogate passes clean SaaS app and catches 15 planted semantic bugs (incl. write-integrity, email recipient & access-baseline regression) without hand-written forms or contracts',
     async () => {
       const user = pgTable('user', {
         id: text('id').primaryKey(),
@@ -834,6 +834,8 @@ describe('@popcomputer/web/verify adapter', () => {
         userId: text('user_id').notNull().references(() => user.id),
         orgId: text('org_id').notNull().references(() => organizations.id),
         title: text('title').notNull(),
+        notes: text('notes'),
+        valueCents: integer('value_cents').notNull().default(0),
         plan: text('plan').notNull(),
       })
       const wallets = pgTable('wallets', {
@@ -854,7 +856,7 @@ describe('@popcomputer/web/verify adapter', () => {
         CREATE TABLE "user" (id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, password_hash TEXT NOT NULL);
         CREATE TABLE organizations (id TEXT PRIMARY KEY, name TEXT NOT NULL);
         CREATE TABLE memberships (id TEXT PRIMARY KEY, org_id TEXT NOT NULL REFERENCES organizations(id), user_id TEXT NOT NULL REFERENCES "user"(id), role TEXT NOT NULL);
-        CREATE TABLE projects (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES "user"(id), org_id TEXT NOT NULL REFERENCES organizations(id), title TEXT NOT NULL, plan TEXT NOT NULL);
+        CREATE TABLE projects (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES "user"(id), org_id TEXT NOT NULL REFERENCES organizations(id), title TEXT NOT NULL, notes TEXT, value_cents INTEGER NOT NULL DEFAULT 0, plan TEXT NOT NULL);
         CREATE TABLE wallets (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES "user"(id), balance INTEGER NOT NULL);
         CREATE TABLE rate_limit (id TEXT PRIMARY KEY, key TEXT NOT NULL, count INTEGER NOT NULL, last_request INTEGER NOT NULL);
       `)
@@ -871,6 +873,12 @@ describe('@popcomputer/web/verify adapter', () => {
         | 'viewer-delete'
         | 'secret-leak-db'
         | 'secret-leak-env'
+        | 'delete-blast-radius'
+        | 'update-blast-radius'
+        | 'dollars-as-cents'
+        | 'partial-patch-clobber'
+        | 'wrong-email-recipient'
+        | 'member-role-widened'
 
       const envDef = defineEnv({
         STRIPE_SECRET_KEY: secret(S.String),
@@ -979,27 +987,40 @@ describe('@popcomputer/web/verify adapter', () => {
           { cache: 'private' }
         )
 
-        // 2. Projects CRUD (tests Lifecycle + Boundary 500 + Mass-Assignment + Stale Cache!)
+        // 2. Projects CRUD (tests Lifecycle + Boundary 500 + Mass-Assignment + Stale Cache + Write-Integrity + Email Recipient!)
         let projSeq = 1
         authed.post(
           paths.projects,
-          action(form(S.Struct({ title: bug === 'boundary-500' ? S.String : requiredString })), (input) =>
-            Effect.gen(function* () {
-              const auth = yield* authorize()
-              const orgRows = yield* dbQuery(() => db.select().from(schema.organizations))
-              const orgId = orgRows[0]?.id ?? 'org-1'
-              const newId = `proj-live-${projSeq++}`
-              yield* dbMutation(() =>
-                db.insert(schema.projects).values({
-                  id: newId,
-                  userId: auth.user.id,
-                  orgId,
-                  title: input.title,
-                  plan: 'free',
-                })
-              )
-              return yield* json(S.Struct({ id: S.String, title: S.String }), { id: newId, title: input.title }, { status: 201 })
-            })
+          action(
+            form(
+              S.Struct({
+                title: bug === 'boundary-500' ? S.String : requiredString,
+                valueDollars: coercedNumber.check(S.isGreaterThanOrEqualTo(0), S.isLessThanOrEqualTo(1_000_000)),
+              })
+            ),
+            (input) =>
+              Effect.gen(function* () {
+                const auth = yield* authorize()
+                const orgRows = yield* dbQuery(() => db.select().from(schema.organizations))
+                const orgId = orgRows[0]?.id ?? 'org-1'
+                const newId = `proj-live-${projSeq++}`
+                const valueCents = bug === 'dollars-as-cents' ? Math.round(input.valueDollars) : Math.round(input.valueDollars * 100)
+                yield* dbMutation(() =>
+                  db.insert(schema.projects).values({
+                    id: newId,
+                    userId: auth.user.id,
+                    orgId,
+                    title: input.title,
+                    notes: null,
+                    valueCents,
+                    plan: 'free',
+                  })
+                )
+                if (bug === 'wrong-email-recipient') {
+                  yield* emails.send.welcome('wrong-person@evil.example', { name: input.title })
+                }
+                return yield* json(S.Struct({ id: S.String, title: S.String }), { id: newId, title: input.title }, { status: 201 })
+              })
           ),
           { cache: 'private', purges: ['projects'] }
         )
@@ -1023,18 +1044,25 @@ describe('@popcomputer/web/verify adapter', () => {
 
         authed.patch(
           paths.project,
-          action(form(S.Struct({ title: requiredString })), (input) =>
+          action(form(S.Struct({ title: requiredString, notes: S.optional(S.NullOr(S.String)) })), (input) =>
             Effect.gen(function* () {
-              const p = (yield* bound('project')) as unknown as { readonly id: string; readonly title: string; readonly plan: string }
+              const p = (yield* bound('project')) as unknown as { readonly id: string; readonly userId: string; readonly title: string; readonly plan: string }
+              const updates: Record<string, unknown> = { title: input.title }
+              if (input.notes !== undefined) {
+                updates.notes = input.notes
+              } else if (bug === 'partial-patch-clobber') {
+                updates.notes = null
+              }
               if (bug === 'mass-assignment') {
                 // Planted mass-assignment bug: reads raw request body and spreads undeclared fields into DB update!
                 const req = yield* RequestService
                 const raw = (yield* Effect.promise(() => req.json().catch(() => ({})))) as Record<string, unknown>
-                const updates: Record<string, unknown> = { title: input.title }
                 if (typeof raw.plan === 'string') updates.plan = raw.plan
-                yield* dbMutation(() => db.update(schema.projects).set(updates).where(eq(schema.projects.id, p.id)))
+              }
+              if (bug === 'update-blast-radius') {
+                yield* dbMutation(() => db.update(schema.projects).set(updates).where(eq(schema.projects.userId, p.userId)))
               } else {
-                yield* dbMutation(() => db.update(schema.projects).set({ title: input.title }).where(eq(schema.projects.id, p.id)))
+                yield* dbMutation(() => db.update(schema.projects).set(updates).where(eq(schema.projects.id, p.id)))
               }
               if (bug !== 'stale-cache') {
                 projectCache.delete(p.id)
@@ -1049,8 +1077,11 @@ describe('@popcomputer/web/verify adapter', () => {
           paths.project,
           action(
             Effect.gen(function* () {
-              const p = (yield* bound('project')) as unknown as { readonly id: string }
-              if (bug !== 'phantom-delete') {
+              const p = (yield* bound('project')) as unknown as { readonly id: string; readonly userId: string }
+              if (bug === 'delete-blast-radius') {
+                yield* dbMutation(() => db.delete(schema.projects).where(eq(schema.projects.userId, p.userId)))
+                projectCache.clear()
+              } else if (bug !== 'phantom-delete') {
                 yield* dbMutation(() => db.delete(schema.projects).where(eq(schema.projects.id, p.id)))
                 projectCache.delete(p.id)
               }
@@ -1135,6 +1166,10 @@ describe('@popcomputer/web/verify adapter', () => {
               if (mem.role !== 'owner' && mem.role !== 'admin' && mem.role !== 'viewer') {
                 return yield* Effect.fail(new ForbiddenError({ message: 'Admin required' }))
               }
+            } else if (bug === 'member-role-widened') {
+              if (mem.role !== 'owner' && mem.role !== 'admin' && mem.role !== 'member') {
+                return yield* Effect.fail(new ForbiddenError({ message: 'Admin required' }))
+              }
             } else if (mem.role !== 'owner' && mem.role !== 'admin') {
               return yield* Effect.fail(new ForbiddenError({ message: 'Admin required' }))
             }
@@ -1168,8 +1203,9 @@ describe('@popcomputer/web/verify adapter', () => {
 
       const mPath = join(tmpdir(), `pw-p10-m-${Date.now()}.json`)
       const iPath = join(tmpdir(), `pw-p10-i-${Date.now()}.json`)
+      const blPath = join(tmpdir(), `pw-p10-bl-${Date.now()}.json`)
       try {
-        // 1. Clean SaaS app: ZERO hand-written forms/fixtures/contracts -> MUST pass TESTED!
+        // 1. Clean SaaS app: ZERO hand-written forms/fixtures/contracts -> MUST pass TESTED and emit access baseline!
         const cleanWeb = buildSaasApp('none')
         const cleanRes = await interrogateApp(cleanWeb, { appName: 'saas-clean', db, schema })
         expect(cleanRes.interrogation.stats.repaired_422_routes).toBeGreaterThanOrEqual(1)
@@ -1184,7 +1220,16 @@ describe('@popcomputer/web/verify adapter', () => {
 
         writeFileSync(mPath, JSON.stringify(cleanRes.manifest))
         writeFileSync(iPath, JSON.stringify(cleanRes.interrogation))
-        const okGate = await runVerify(['gate', '--manifest', mPath, '--interrogation', iPath, '--json'])
+        const okGate = await runVerify([
+          'gate',
+          '--manifest',
+          mPath,
+          '--interrogation',
+          iPath,
+          '--write-access-baseline',
+          blPath,
+          '--json',
+        ])
         if (okGate.status !== 0) {
           throw new Error(`clean Pillar 10 gate failed (exit ${okGate.status}):\n${okGate.stdout}\n${okGate.stderr}`)
         }
@@ -1203,6 +1248,12 @@ describe('@popcomputer/web/verify adapter', () => {
           ['viewer-delete', 'viewer-delete-allowed'],
           ['secret-leak-db', 'runtime-secret-sentinel-leak'],
           ['secret-leak-env', 'runtime-secret-sentinel-leak'],
+          ['delete-blast-radius', 'delete-blast-radius'],
+          ['update-blast-radius', 'update-blast-radius'],
+          ['dollars-as-cents', 'write-unit-scaling-mismatch'],
+          ['partial-patch-clobber', 'partial-update-clobbered-field'],
+          ['wrong-email-recipient', 'wrong-email-recipient'],
+          ['member-role-widened', 'access-matrix-widened'],
         ]
 
         for (const [bugMode, expectedCode] of bugExpectations) {
@@ -1212,7 +1263,11 @@ describe('@popcomputer/web/verify adapter', () => {
           const res = await interrogateApp(buggyWeb, { appName: `saas-${bugMode}`, db, schema })
           writeFileSync(mPath, JSON.stringify(res.manifest))
           writeFileSync(iPath, JSON.stringify(res.interrogation))
-          const out = await runVerify(['interrogate', iPath, '--manifest', mPath])
+          const args = ['interrogate', iPath, '--manifest', mPath]
+          if (bugMode === 'member-role-widened') {
+            args.push('--access-baseline', blPath)
+          }
+          const out = await runVerify(args)
           if (out.status !== 1 || !out.stdout.includes(expectedCode)) {
             throw new Error(`Pillar 10 missed '${bugMode}' (expected '${expectedCode}'): exit=${out.status}\n${out.stdout}\n${out.stderr}`)
           }
@@ -1223,6 +1278,7 @@ describe('@popcomputer/web/verify adapter', () => {
         await pglite.close()
         if (existsSync(mPath)) unlinkSync(mPath)
         if (existsSync(iPath)) unlinkSync(iPath)
+        if (existsSync(blPath)) unlinkSync(blPath)
       }
     },
     60_000

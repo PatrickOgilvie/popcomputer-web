@@ -2579,6 +2579,7 @@ export {
   type DbSnapshot,
   type DbSnapshotter,
   type MailDiffJson,
+  type NonNullOptionalField,
   type QueueDiffJson,
   type RouteTranscriptJson,
   type RunVerifyCampaignOptions,
@@ -2601,6 +2602,7 @@ export {
   type ColumnMutationJson,
   type ConcurrentRaceProbeJson,
   type ConservationProbeJson,
+  type EmailRecipientProbeJson,
   type GainColumnJson,
   type InterrogateAppOptions,
   type InterrogateAppResult,
@@ -2614,4 +2616,5 @@ export {
   type RoleMatrixEntryJson,
   type SecretLeakEvidenceJson,
   type WorkflowExecProbeJson,
+  type WriteIntegrityProbeJson,
 } from './verify-interrogate.js'
