@@ -1,7 +1,7 @@
-# Upgrading to @popcomputer/web 1.27.2
+# Upgrading to @popcomputer/web 1.27.3
 
 This guide takes an application on any release before 1.0.0, or on the
-`honertia` package it was renamed from, to 1.27.2.
+`honertia` package it was renamed from, to 1.27.3.
 
 1.1.0, 1.2.0, 1.2.2, 1.2.3, 1.2.4 and 1.3.0 change nothing that an application
 written for 1.0.0 needs to change, and the `1.0.0-next` pre-releases were never
@@ -78,10 +78,12 @@ FOUC (`reloadWorkerModules()` auto-links compiled `?direct` stylesheets,
 `vite.hmrHead()` hands them off to HMR `<style>` tags) and adds
 `manifestAssets()` for transitive production CSS, and 1.27.2 keeps default
 `pageCache` off for non-GET, JSON, and signed-in routes and adds the
-`@popcomputer/web/verify` adapter without breaking changes.
+`@popcomputer/web/verify` adapter, and 1.27.3 wires all 12 `@popcomputer/web/verify`
+protocol SUTs directly to real framework internals with `expected_state` checks
+and multi-initial `exportMachineTable` support without breaking changes.
 So the path is one jump: make
 the 1.0.0 changes below,
-install 1.27.2, give each binding its option as [From 1.3 to 1.4](#from-13-to-14)
+install 1.27.3, give each binding its option as [From 1.3 to 1.4](#from-13-to-14)
 shows, check the lists in [From 1.4 to 1.5](#from-14-to-15),
 [From 1.5 to 1.6](#from-15-to-16), [From 1.6 to 1.7](#from-16-to-17),
 [From 1.7 to 1.8](#from-17-to-18), [From 1.8 to 1.9](#from-18-to-19),

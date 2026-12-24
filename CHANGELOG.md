@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.27.3] - 2026-12-24
+
+### Improved
+
+- **Real-framework conformance in `@popcomputer/web/verify`:** All 12 protocol SUTs in `createProtocolSutHandler` / `serveProtocolSut` now execute real `@popcomputer/web` internals (including real SQLite Drizzle `withinSignInLimits`/`sweepSignInFailures`, real `setupWeb` + `routeBinding` + `guard`, real `pageCache` + `privacy`, real `file(Stream)` + `disposeDatabase`, real `intendedUrl`, real `sessionCookies` + `finishResponse`, and real `workflowSpec` + `executeWorkflowStep`), compare observed state fields against Blood's `expected_state`, and report `real_framework: true`.
+- **Multi-initial `exportMachineTable`:** `exportMachineTable` now accepts an array of initial states (emitting `initials`) so persisted multi-entry state tables such as `flashCookieTable` (`['Empty', 'Holding', 'Unreadable']`) verify cleanly.
+
 ## [1.27.2] - 2026-12-24
 
 ### Fixed
