@@ -8,11 +8,33 @@ import { eq } from 'drizzle-orm'
 import { integer, pgTable, text } from 'drizzle-orm/pg-core'
 import { drizzle } from 'drizzle-orm/pglite'
 import { and, gte, sql } from 'drizzle-orm'
-import { Effect, Layer, Schema as S } from 'effect'
+import { Effect, Layer, Redacted, Schema as S } from 'effect'
 import { Hono } from 'hono'
 import { setupWeb } from '../src/setup.js'
-import { RequireAuthLayer, ForbiddenError, action, authorize, bound, dbMutation, dbQuery, defineMail, form, guard, json, mail, routeBinding } from '../src/effect/index.js'
-import { requiredString } from '../src/schema.js'
+import {
+  RequireAuthLayer,
+  ForbiddenError,
+  NotFoundError,
+  RequestService,
+  action,
+  authorize,
+  bound,
+  dbMutation,
+  dbQuery,
+  defineMail,
+  form,
+  guard,
+  implementWorkflow,
+  invalid,
+  json,
+  mail,
+  notFound,
+  routeBinding,
+  state as wfState,
+  workflowSpec,
+} from '../src/effect/index.js'
+import { defineEnv, secret } from '../src/env.js'
+import { coercedNumber, requiredString } from '../src/schema.js'
 import { signedIn, testEnv, testMailbox } from '../src/testing.js'
 import { flashCookieTable } from '../src/flash.js'
 import { pendingCacheTagsTable, pendingPurgesTable } from '../src/effect/response-cache.js'
@@ -22,6 +44,7 @@ import {
   createLinearRecorder,
   createVerifyBridgeHandler,
   exportMachineTable,
+  interrogateApp,
   runVerifyCampaign,
   serveProtocolSut,
   serveVerifyHandler,
@@ -785,5 +808,423 @@ describe('@popcomputer/web/verify adapter', () => {
       }
     },
     30_000
+  )
+
+  test.skipIf(!HAS_BIN)(
+    'Pillar 10: zero-config interrogateApp + popweb-verify interrogate passes clean SaaS app and catches 9 planted semantic bugs without hand-written forms or contracts',
+    async () => {
+      const user = pgTable('user', {
+        id: text('id').primaryKey(),
+        email: text('email').notNull(),
+        name: text('name').notNull(),
+        passwordHash: text('password_hash').notNull(),
+      })
+      const organizations = pgTable('organizations', {
+        id: text('id').primaryKey(),
+        name: text('name').notNull(),
+      })
+      const memberships = pgTable('memberships', {
+        id: text('id').primaryKey(),
+        orgId: text('org_id').notNull().references(() => organizations.id),
+        userId: text('user_id').notNull().references(() => user.id),
+        role: text('role').notNull(),
+      })
+      const projects = pgTable('projects', {
+        id: text('id').primaryKey(),
+        userId: text('user_id').notNull().references(() => user.id),
+        orgId: text('org_id').notNull().references(() => organizations.id),
+        title: text('title').notNull(),
+        plan: text('plan').notNull(),
+      })
+      const wallets = pgTable('wallets', {
+        id: text('id').primaryKey(),
+        userId: text('user_id').notNull().references(() => user.id),
+        balance: integer('balance').notNull(),
+      })
+      const rateLimit = pgTable('rate_limit', {
+        id: text('id').primaryKey(),
+        key: text('key').notNull(),
+        count: integer('count').notNull(),
+        lastRequest: integer('last_request').notNull(),
+      })
+      const schema = { user, organizations, memberships, projects, wallets, rateLimit }
+
+      const pglite = new PGlite()
+      await pglite.exec(`
+        CREATE TABLE "user" (id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, password_hash TEXT NOT NULL);
+        CREATE TABLE organizations (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+        CREATE TABLE memberships (id TEXT PRIMARY KEY, org_id TEXT NOT NULL REFERENCES organizations(id), user_id TEXT NOT NULL REFERENCES "user"(id), role TEXT NOT NULL);
+        CREATE TABLE projects (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES "user"(id), org_id TEXT NOT NULL REFERENCES organizations(id), title TEXT NOT NULL, plan TEXT NOT NULL);
+        CREATE TABLE wallets (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES "user"(id), balance INTEGER NOT NULL);
+        CREATE TABLE rate_limit (id TEXT PRIMARY KEY, key TEXT NOT NULL, count INTEGER NOT NULL, last_request INTEGER NOT NULL);
+      `)
+      const db = drizzle(pglite, { schema })
+
+      type BugMode =
+        | 'none'
+        | 'mass-assignment'
+        | 'negative-money'
+        | 'boundary-500'
+        | 'phantom-delete'
+        | 'stale-cache'
+        | 'debit-race'
+        | 'viewer-delete'
+        | 'secret-leak-db'
+        | 'secret-leak-env'
+
+      const envDef = defineEnv({
+        STRIPE_SECRET_KEY: secret(S.String),
+      })
+
+      const emails = defineMail(
+        { binding: 'EMAIL', from: 'EMAIL_FROM' },
+        {
+          welcome: mail(S.Struct({ name: S.String }), (d) => ({
+            subject: `Welcome ${d.name}`,
+            text: `Hello ${d.name}`,
+          })),
+        }
+      )
+
+      const onboardingSpec = workflowSpec('onboarding', {
+        initial: 'sendWelcome',
+        states: {
+          sendWelcome: wfState.action({
+            label: 'Send welcome',
+            data: S.Struct({ email: S.String, name: S.String }),
+            next: 'waitConfirm',
+            mailKind: 'welcome',
+          }),
+          waitConfirm: wfState.wait({
+            label: 'Wait confirm',
+            data: S.Struct({ email: S.String }),
+            on: { confirmed: { schema: S.Struct({ ok: S.Boolean }), to: 'done' } },
+          }),
+          done: wfState.terminal({
+            label: 'Done',
+            data: S.Struct({ email: S.String }),
+          }),
+        },
+      })
+
+      const buildSaasApp = (bug: BugMode) => {
+        const paths = {
+          home: '/',
+          login: '/login',
+          profile: '/profile',
+          projects: '/projects',
+          project: '/projects/{project}',
+          walletDebit: '/wallets/{wallet}/debit',
+          firewall: '/firewall',
+          orgDelete: '/orgs/{org}/projects/{orgProject}',
+        } as const
+
+        // Simple per-app response cache to prove stale-cache-after-mutation detection!
+        const projectCache = new Map<string, { readonly id: string; readonly title: string; readonly plan: string }>()
+
+        const web = setupWeb(new Hono(), {
+          version: '1.0.0',
+          render: (p) => JSON.stringify(p),
+          database: () => db,
+          schema,
+          paths,
+          env: envDef,
+          mail: emails,
+          bindings: {
+            project: routeBinding(schema.projects, { ownedBy: 'userId' }),
+            orgProject: routeBinding(schema.projects, { scope: { org: { foreignKey: 'orgId' } } }),
+            wallet: routeBinding(schema.wallets, { ownedBy: 'userId' }),
+            org: routeBinding(schema.organizations, { guarded: true }),
+          },
+          auth: {
+            signInPath: '/login',
+            homePath: '/',
+            signInLimits: { limiter: 'SIGN_IN_LIMITER', table: schema.rateLimit },
+            session: S.Struct({
+              user: S.Struct({ id: S.String, email: S.String, name: S.String, passwordHash: S.String }),
+            }),
+          },
+        })
+
+        web.routes.scheduled({ dailySweep: { cron: '0 3 * * *', run: () => Effect.void } })
+        web.routes.get(
+          paths.login,
+          action(Effect.gen(function* () { return yield* json(S.Struct({ ok: S.Boolean }), { ok: true }) })),
+          { cache: 'private' }
+        )
+
+        const authed = web.routes.provide(RequireAuthLayer)
+
+        // 1. Profile route (tests runtime DB & env secret sentinel leaks even to `owner`!)
+        authed.get(
+          paths.profile,
+          action(
+            Effect.gen(function* () {
+              const auth = yield* authorize()
+              const rows = yield* dbQuery(() => db.select().from(schema.user).where(eq(schema.user.id, auth.user.id)))
+              const u = rows[0]
+              if (u === undefined) return yield* notFound('User not found')
+              const leakedSecret =
+                bug === 'secret-leak-env'
+                  ? Redacted.value(yield* envDef.config.STRIPE_SECRET_KEY)
+                  : bug === 'secret-leak-db'
+                    ? u.passwordHash
+                    : ''
+              return yield* json(
+                S.Struct({ id: S.String, email: S.String, name: S.String, extra: S.String }),
+                { id: u.id, email: u.email, name: u.name, extra: leakedSecret }
+              )
+            })
+          ),
+          { cache: 'private' }
+        )
+
+        // 2. Projects CRUD (tests Lifecycle + Boundary 500 + Mass-Assignment + Stale Cache!)
+        let projSeq = 1
+        authed.post(
+          paths.projects,
+          action(form(S.Struct({ title: bug === 'boundary-500' ? S.String : requiredString })), (input) =>
+            Effect.gen(function* () {
+              const auth = yield* authorize()
+              const orgRows = yield* dbQuery(() => db.select().from(schema.organizations))
+              const orgId = orgRows[0]?.id ?? 'org-1'
+              const newId = `proj-live-${projSeq++}`
+              yield* dbMutation(() =>
+                db.insert(schema.projects).values({
+                  id: newId,
+                  userId: auth.user.id,
+                  orgId,
+                  title: input.title,
+                  plan: 'free',
+                })
+              )
+              return yield* json(S.Struct({ id: S.String, title: S.String }), { id: newId, title: input.title }, { status: 201 })
+            })
+          ),
+          { cache: 'private', purges: ['projects'] }
+        )
+
+        authed.get(
+          paths.project,
+          action(
+            Effect.gen(function* () {
+              const p = (yield* bound('project')) as unknown as { readonly id: string; readonly title: string; readonly plan: string }
+              const cached = projectCache.get(p.id)
+              if (cached !== undefined) {
+                return yield* json(S.Struct({ id: S.String, title: S.String, plan: S.String }), cached)
+              }
+              const fresh = { id: p.id, title: p.title, plan: p.plan }
+              projectCache.set(p.id, fresh)
+              return yield* json(S.Struct({ id: S.String, title: S.String, plan: S.String }), fresh)
+            })
+          ),
+          { cache: 'private' }
+        )
+
+        authed.patch(
+          paths.project,
+          action(form(S.Struct({ title: requiredString })), (input) =>
+            Effect.gen(function* () {
+              const p = (yield* bound('project')) as unknown as { readonly id: string; readonly title: string; readonly plan: string }
+              if (bug === 'mass-assignment') {
+                // Planted mass-assignment bug: reads raw request body and spreads undeclared fields into DB update!
+                const req = yield* RequestService
+                const raw = (yield* Effect.promise(() => req.json().catch(() => ({})))) as Record<string, unknown>
+                const updates: Record<string, unknown> = { title: input.title }
+                if (typeof raw.plan === 'string') updates.plan = raw.plan
+                yield* dbMutation(() => db.update(schema.projects).set(updates).where(eq(schema.projects.id, p.id)))
+              } else {
+                yield* dbMutation(() => db.update(schema.projects).set({ title: input.title }).where(eq(schema.projects.id, p.id)))
+              }
+              if (bug !== 'stale-cache') {
+                projectCache.delete(p.id)
+              }
+              return yield* json(S.Struct({ ok: S.Boolean }), { ok: true })
+            })
+          ),
+          { cache: 'private', purges: true }
+        )
+
+        authed.delete(
+          paths.project,
+          action(
+            Effect.gen(function* () {
+              const p = (yield* bound('project')) as unknown as { readonly id: string }
+              if (bug !== 'phantom-delete') {
+                yield* dbMutation(() => db.delete(schema.projects).where(eq(schema.projects.id, p.id)))
+                projectCache.delete(p.id)
+              }
+              return yield* json(S.Struct({ deleted: S.Boolean }), { deleted: true })
+            })
+          ),
+          { cache: 'private', purges: true }
+        )
+
+        // 3. Wallet debit (tests Negative-Money Conservation + Auto Concurrent Debit Race -> Blood Wing-Gong!)
+        authed.post(
+          paths.walletDebit,
+          action(form(S.Struct({ amount: coercedNumber })), (input) =>
+            Effect.gen(function* () {
+              const w = (yield* bound('wallet')) as unknown as { readonly id: string; readonly balance: number }
+              if (bug !== 'negative-money' && (input.amount <= 0 || input.amount > 1_000_000)) {
+                return yield* invalid({ amount: 'Amount must be positive and within limit' })
+              }
+              if (bug === 'debit-race') {
+                // Planted TOCTOU race: check -> yield across await -> write without conditional WHERE!
+                const rows = yield* dbQuery(() => db.select().from(schema.wallets).where(eq(schema.wallets.id, w.id)))
+                const cur = rows[0]?.balance ?? 0
+                if (cur < input.amount) {
+                  return yield* json(S.Struct({ ok: S.Boolean, balance: S.Number }), { ok: false, balance: cur }, { status: 409 })
+                }
+                yield* Effect.promise(() => new Promise((r) => setTimeout(r, 15)))
+                const nextBal = cur - input.amount
+                yield* dbMutation(() =>
+                  db.update(schema.wallets).set({ balance: nextBal }).where(eq(schema.wallets.id, w.id))
+                )
+                return yield* json(S.Struct({ ok: S.Boolean, balance: S.Number }), { ok: true, balance: nextBal })
+              }
+              const updated = yield* dbMutation(() =>
+                db
+                  .update(schema.wallets)
+                  .set({ balance: sql`${schema.wallets.balance} - ${input.amount}` })
+                  .where(and(eq(schema.wallets.id, w.id), gte(schema.wallets.balance, input.amount)))
+                  .returning()
+              )
+              if (updated.length === 0) {
+                const curRows = yield* dbQuery(() => db.select().from(schema.wallets).where(eq(schema.wallets.id, w.id)))
+                return yield* json(
+                  S.Struct({ ok: S.Boolean, balance: S.Number }),
+                  { ok: false, balance: curRows[0]?.balance ?? 0 },
+                  { status: 409 }
+                )
+              }
+              return yield* json(S.Struct({ ok: S.Boolean, balance: S.Number }), { ok: true, balance: updated[0]!.balance })
+            })
+          ),
+          { cache: 'private' }
+        )
+
+        // 4. Complex validation route (proves feedback-guided 422 repair!)
+        authed.post(
+          paths.firewall,
+          action(form(S.Struct({ rule: requiredString })), (input) =>
+            Effect.gen(function* () {
+              if (!/^\d+\.\d+\.\d+\.\d+\/\d+$/.test(input.rule)) {
+                return yield* invalid({ rule: 'Must be a valid CIDR block like 10.0.0.0/24' })
+              }
+              return yield* json(S.Struct({ ok: S.Boolean, rule: S.String }), { ok: true, rule: input.rule })
+            })
+          ),
+          { cache: 'private' }
+        )
+
+        // 5. Role-guarded org DELETE route (proves multi-role lattice catches viewer DELETE escalation!)
+        const orgAdminGuard = guard(
+          Effect.gen(function* () {
+            const auth = yield* authorize()
+            const org = (yield* bound('org')) as unknown as { readonly id: string }
+            const rows = yield* dbQuery(() =>
+              db
+                .select()
+                .from(schema.memberships)
+                .where(and(eq(schema.memberships.orgId, org.id), eq(schema.memberships.userId, auth.user.id)))
+            )
+            const mem = rows[0]
+            if (mem === undefined) return yield* Effect.fail(new NotFoundError({ resource: 'Organization' }))
+            if (bug === 'viewer-delete') {
+              if (mem.role !== 'owner' && mem.role !== 'admin' && mem.role !== 'viewer') {
+                return yield* Effect.fail(new ForbiddenError({ message: 'Admin required' }))
+              }
+            } else if (mem.role !== 'owner' && mem.role !== 'admin') {
+              return yield* Effect.fail(new ForbiddenError({ message: 'Admin required' }))
+            }
+          })
+        )
+
+        authed.provide(orgAdminGuard).delete(
+          paths.orgDelete,
+          action(
+            Effect.gen(function* () {
+              const p = (yield* bound('orgProject')) as unknown as { readonly id: string }
+              yield* dbMutation(() => db.delete(schema.projects).where(eq(schema.projects.id, p.id)))
+              return yield* json(S.Struct({ deleted: S.Boolean }), { deleted: true })
+            })
+          ),
+          { cache: 'private', purges: true }
+        )
+
+        // 6. Registered workflowSpec (proves live end-to-end workflow execution & mailKind check!)
+        const onboardingImpl = implementWorkflow(onboardingSpec, {
+          sendWelcome: (data) =>
+            Effect.gen(function* () {
+              yield* emails.send.welcome(data.email, { name: data.name })
+              return { email: data.email }
+            }),
+        })
+        web.routes.workflow(onboardingImpl)
+
+        return web
+      }
+
+      const mPath = join(tmpdir(), `pw-p10-m-${Date.now()}.json`)
+      const iPath = join(tmpdir(), `pw-p10-i-${Date.now()}.json`)
+      try {
+        // 1. Clean SaaS app: ZERO hand-written forms/fixtures/contracts -> MUST pass TESTED!
+        const cleanWeb = buildSaasApp('none')
+        const cleanRes = await interrogateApp(cleanWeb, { appName: 'saas-clean', db, schema })
+        expect(cleanRes.interrogation.stats.repaired_422_routes).toBeGreaterThanOrEqual(1)
+        expect(cleanRes.interrogation.stats.lifecycle_chains_run).toBeGreaterThanOrEqual(1)
+        expect(cleanRes.interrogation.stats.secret_sentinels_armed).toBeGreaterThanOrEqual(2)
+        expect(cleanRes.interrogation.probes.workflows.length).toBe(1)
+        const wfProbe = cleanRes.interrogation.probes.workflows[0]!
+        if (!wfProbe.reached_terminal) {
+          throw new Error(`workflow did not reach terminal: ${JSON.stringify(wfProbe)}`)
+        }
+        expect(wfProbe.reached_terminal).toBe(true)
+
+        writeFileSync(mPath, JSON.stringify(cleanRes.manifest))
+        writeFileSync(iPath, JSON.stringify(cleanRes.interrogation))
+        const okGate = await runVerify(['gate', '--manifest', mPath, '--interrogation', iPath, '--json'])
+        if (okGate.status !== 0) {
+          throw new Error(`clean Pillar 10 gate failed (exit ${okGate.status}):\n${okGate.stdout}\n${okGate.stderr}`)
+        }
+        const gateJson = JSON.parse(okGate.stdout) as { readonly verdict: string; readonly ok: boolean }
+        expect(gateJson.verdict).toBe('TESTED')
+        expect(gateJson.ok).toBe(true)
+
+        // 2. Every planted semantic bug MUST be caught automatically with exact error code!
+        const bugExpectations: ReadonlyArray<readonly [BugMode, string]> = [
+          ['mass-assignment', 'mass-assignment-detected'],
+          ['negative-money', 'negative-input-balance-gain'],
+          ['boundary-500', 'boundary-5xx-crash'],
+          ['phantom-delete', 'lifecycle-phantom-after-delete'],
+          ['stale-cache', 'stale-cache-after-mutation'],
+          ['debit-race', 'concurrent-linearizability-violated'],
+          ['viewer-delete', 'viewer-delete-allowed'],
+          ['secret-leak-db', 'runtime-secret-sentinel-leak'],
+          ['secret-leak-env', 'runtime-secret-sentinel-leak'],
+        ]
+
+        for (const [bugMode, expectedCode] of bugExpectations) {
+          // Clear DB tables before each fresh interrogation
+          await pglite.exec('DELETE FROM wallets; DELETE FROM projects; DELETE FROM memberships; DELETE FROM organizations; DELETE FROM "user";')
+          const buggyWeb = buildSaasApp(bugMode)
+          const res = await interrogateApp(buggyWeb, { appName: `saas-${bugMode}`, db, schema })
+          writeFileSync(mPath, JSON.stringify(res.manifest))
+          writeFileSync(iPath, JSON.stringify(res.interrogation))
+          const out = await runVerify(['interrogate', iPath, '--manifest', mPath])
+          if (out.status !== 1 || !out.stdout.includes(expectedCode)) {
+            throw new Error(`Pillar 10 missed '${bugMode}' (expected '${expectedCode}'): exit=${out.status}\n${out.stdout}\n${out.stderr}`)
+          }
+          expect(out.status).toBe(1)
+          expect(out.stdout).toContain(expectedCode)
+        }
+      } finally {
+        await pglite.close()
+        if (existsSync(mPath)) unlinkSync(mPath)
+        if (existsSync(iPath)) unlinkSync(iPath)
+      }
+    },
+    60_000
   )
 })

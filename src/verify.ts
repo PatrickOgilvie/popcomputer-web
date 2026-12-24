@@ -2593,3 +2593,25 @@ export {
   type VerifyTranscriptJson,
   type VerifyWorld,
 } from './verify-campaign.js'
+
+export {
+  interrogateApp,
+  type BoundaryProbeJson,
+  type CacheCoherenceProbeJson,
+  type ColumnMutationJson,
+  type ConcurrentRaceProbeJson,
+  type ConservationProbeJson,
+  type GainColumnJson,
+  type InterrogateAppOptions,
+  type InterrogateAppResult,
+  type InterrogationLinearCallJson,
+  type InterrogationRole,
+  type InterrogationStatsJson,
+  type InterrogationTranscriptJson,
+  type LifecycleProbeJson,
+  type MassAssignmentProbeJson,
+  type NegativeColumnJson,
+  type RoleMatrixEntryJson,
+  type SecretLeakEvidenceJson,
+  type WorkflowExecProbeJson,
+} from './verify-interrogate.js'

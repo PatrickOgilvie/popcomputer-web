@@ -103,7 +103,7 @@ export interface VerifyTranscriptJson {
 const DRIZZLE_COLUMNS = Symbol.for('drizzle:Columns')
 const DRIZZLE_NAME = Symbol.for('drizzle:Name')
 
-interface DrizzleColumnMeta {
+export interface DrizzleColumnMeta {
   readonly name: string
   readonly dataType?: string
   readonly columnType?: string
@@ -114,7 +114,7 @@ interface DrizzleColumnMeta {
   readonly enumValues?: ReadonlyArray<string>
 }
 
-interface ResolvedTable {
+export interface ResolvedTable {
   readonly key: string
   readonly sqlName: string
   readonly table: unknown
@@ -123,17 +123,20 @@ interface ResolvedTable {
   readonly sqlToJs: ReadonlyMap<string, string>
 }
 
-interface DrizzleDbLike {
+export interface DrizzleDbLike {
   select(): { from(table: unknown): Promise<ReadonlyArray<Record<string, unknown>>> }
   insert(table: unknown): { values(v: Record<string, unknown> | ReadonlyArray<Record<string, unknown>>): Promise<unknown> }
   delete(table: unknown): Promise<unknown>
+  update?: (table: unknown) => {
+    set(values: Record<string, unknown>): { where(cond: unknown): Promise<unknown> }
+  }
 }
 
 function isDrizzleTableObject(v: unknown): v is object {
   return Predicate.isObject(v) && DRIZZLE_COLUMNS in v && DRIZZLE_NAME in v
 }
 
-function resolveSchemaTables(schema: Record<string, unknown>, manifest: WebJson): ReadonlyArray<ResolvedTable> {
+export function resolveSchemaTables(schema: Record<string, unknown>, manifest: WebJson): ReadonlyArray<ResolvedTable> {
   const metaByName = new Map<string, WebTableJson>()
   const metaByKey = new Map<string, WebTableJson>()
   for (const t of manifest.tables ?? []) {
@@ -166,7 +169,7 @@ function resolveSchemaTables(schema: Record<string, unknown>, manifest: WebJson)
   return out
 }
 
-function topoSortTables(tables: ReadonlyArray<ResolvedTable>): ReadonlyArray<ResolvedTable> {
+export function topoSortTables(tables: ReadonlyArray<ResolvedTable>): ReadonlyArray<ResolvedTable> {
   const byName = new Map(tables.map((t) => [t.sqlName, t]))
   const visited = new Set<string>()
   const visiting = new Set<string>()
@@ -226,13 +229,13 @@ function deterministicUuid(slot: number): string {
   return `10000000-0000-4000-8000-${hex}`
 }
 
-function isUuidColumn(col: WebTableColumnJson, drizzleCol: DrizzleColumnMeta | undefined): boolean {
+export function isUuidColumn(col: WebTableColumnJson, drizzleCol: DrizzleColumnMeta | undefined): boolean {
   const ct = (drizzleCol?.columnType ?? col.columnType).toLowerCase()
   const dt = (drizzleCol?.dataType ?? col.dataType).toLowerCase()
   return ct.includes('uuid') || dt.includes('uuid')
 }
 
-function isIntColumn(col: WebTableColumnJson, drizzleCol: DrizzleColumnMeta | undefined): boolean {
+export function isIntColumn(col: WebTableColumnJson, drizzleCol: DrizzleColumnMeta | undefined): boolean {
   const ct = (drizzleCol?.columnType ?? col.columnType).toLowerCase()
   const dt = (drizzleCol?.dataType ?? col.dataType).toLowerCase()
   return (
@@ -247,25 +250,25 @@ function isIntColumn(col: WebTableColumnJson, drizzleCol: DrizzleColumnMeta | un
   )
 }
 
-function isBoolColumn(col: WebTableColumnJson, drizzleCol: DrizzleColumnMeta | undefined): boolean {
+export function isBoolColumn(col: WebTableColumnJson, drizzleCol: DrizzleColumnMeta | undefined): boolean {
   const ct = (drizzleCol?.columnType ?? col.columnType).toLowerCase()
   const dt = (drizzleCol?.dataType ?? col.dataType).toLowerCase()
   return dt === 'boolean' || ct.includes('bool')
 }
 
-function isDateColumn(col: WebTableColumnJson, drizzleCol: DrizzleColumnMeta | undefined): boolean {
+export function isDateColumn(col: WebTableColumnJson, drizzleCol: DrizzleColumnMeta | undefined): boolean {
   const ct = (drizzleCol?.columnType ?? col.columnType).toLowerCase()
   const dt = (drizzleCol?.dataType ?? col.dataType).toLowerCase()
   return dt === 'date' || ct.includes('timestamp') || ct.includes('date')
 }
 
-function isJsonColumn(col: WebTableColumnJson, drizzleCol: DrizzleColumnMeta | undefined): boolean {
+export function isJsonColumn(col: WebTableColumnJson, drizzleCol: DrizzleColumnMeta | undefined): boolean {
   const ct = (drizzleCol?.columnType ?? col.columnType).toLowerCase()
   const dt = (drizzleCol?.dataType ?? col.dataType).toLowerCase()
   return dt === 'json' || ct.includes('json')
 }
 
-function isMembershipTable(t: ResolvedTable, userTableName: string): boolean {
+export function isMembershipTable(t: ResolvedTable, userTableName: string): boolean {
   const lower = t.sqlName.toLowerCase()
   if (lower === 'member' || lower === 'members' || lower === 'memberships' || lower.endsWith('_members') || lower.endsWith('_member')) {
     return true
@@ -279,14 +282,24 @@ function isMembershipTable(t: ResolvedTable, userTableName: string): boolean {
   return refsUser && refsOther && t.meta.columns.some((c) => c.name.toLowerCase().includes('role'))
 }
 
-function pickEnumValue(enumValues: ReadonlyArray<string>, tenant: 'owner' | 'member' | 'stranger', colName: string): string {
+function pickEnumValue(
+  enumValues: ReadonlyArray<string>,
+  tenant: 'owner' | 'admin' | 'member' | 'viewer' | 'stranger',
+  colName: string
+): string {
   const low = colName.toLowerCase()
   if (low.includes('role')) {
     if (tenant === 'owner') {
       const pref = enumValues.find((v) => v === 'owner' || v === 'admin')
       if (pref !== undefined) return pref
+    } else if (tenant === 'admin') {
+      const pref = enumValues.find((v) => v === 'admin' || v === 'owner')
+      if (pref !== undefined) return pref
+    } else if (tenant === 'viewer') {
+      const pref = enumValues.find((v) => v === 'viewer' || v === 'readonly' || v === 'read_only' || v === 'guest')
+      if (pref !== undefined) return pref
     } else if (tenant === 'member') {
-      const pref = enumValues.find((v) => v === 'member' || v === 'viewer' || v === 'user')
+      const pref = enumValues.find((v) => v === 'member' || v === 'editor' || v === 'user' || v === 'viewer')
       if (pref !== undefined) return pref
     }
   }
@@ -294,9 +307,9 @@ function pickEnumValue(enumValues: ReadonlyArray<string>, tenant: 'owner' | 'mem
   return active ?? enumValues[0] ?? 'active'
 }
 
-function buildRowForTable(
+export function buildRowForTable(
   rt: ResolvedTable,
-  tenant: 'owner' | 'member' | 'stranger',
+  tenant: 'owner' | 'admin' | 'member' | 'viewer' | 'stranger',
   slotBase: number,
   userTableName: string,
   tenantRecords: ReadonlyMap<string, Record<string, unknown>>,
@@ -305,7 +318,7 @@ function buildRowForTable(
 ): { readonly row: Record<string, unknown>; readonly placedCanary: boolean } {
   const row: Record<string, unknown> = {}
   let placedCanary = false
-  const tenantPrefix = tenant === 'owner' ? 'owner' : tenant === 'member' ? 'member' : 'stranger'
+  const tenantPrefix = tenant
 
   // Pick the best text column to host the unique canary string
   const canaryTargetCol = rt.meta.columns.find((c) => {
@@ -334,11 +347,19 @@ function buildRowForTable(
     const dc = rt.jsCols.get(jsKey)?.col
 
     if (overrideCols !== undefined && jsKey in overrideCols) {
-      row[jsKey] = overrideCols[jsKey]
+      const ov = overrideCols[jsKey]
+      row[jsKey] =
+        col.unique && typeof ov === 'string' && ov.startsWith('__PW_DB_SECRET_')
+          ? `${ov}_${tenantPrefix}_${slotBase}`
+          : ov
       continue
     }
     if (overrideCols !== undefined && col.name in overrideCols) {
-      row[jsKey] = overrideCols[col.name]
+      const ov = overrideCols[col.name]
+      row[jsKey] =
+        col.unique && typeof ov === 'string' && ov.startsWith('__PW_DB_SECRET_')
+          ? `${ov}_${tenantPrefix}_${slotBase}`
+          : ov
       continue
     }
 
@@ -441,7 +462,7 @@ function buildRowForTable(
       } else if (low.includes('slug') || low.includes('handle') || low.includes('subdomain') || low.includes('code')) {
         row[jsKey] = `verify-${tenantPrefix}-${rt.sqlName.replace(/_/g, '-')}-${slotBase}`
       } else if (low.includes('role')) {
-        row[jsKey] = tenant === 'owner' ? 'owner' : 'member'
+        row[jsKey] = tenant === 'owner' ? 'owner' : tenant === 'admin' ? 'admin' : tenant === 'viewer' ? 'viewer' : 'member'
       } else if (low.includes('visibility')) {
         row[jsKey] = 'private'
       } else if (low.includes('status') || low.includes('state')) {
@@ -715,7 +736,7 @@ export function createDbSnapshotter(
 // JSON-Schema Valid Body Synthesizer & Route Param Resolver
 // ============================================================================
 
-function synthesizeValueFromJsonSchema(
+export function synthesizeValueFromJsonSchema(
   schema: JsonSchema | undefined,
   fieldName: string,
   world: VerifyWorld
@@ -791,7 +812,7 @@ function synthesizeValueFromJsonSchema(
   return base.length >= minLen ? base : base.padEnd(minLen, 'x')
 }
 
-function resolveRoutePath(
+export function resolveRoutePath(
   route: WebRouteJson,
   world: VerifyWorld,
   missing: boolean,
@@ -925,11 +946,11 @@ export interface VerifyCampaignResult {
   readonly manifest: WebJson
 }
 
-function routeIsOwned(r: WebRouteJson): boolean {
+export function routeIsOwned(r: WebRouteJson): boolean {
   return r.models.some((m) => typeof m.access === 'object' && m.access !== null && 'ownedBy' in m.access)
 }
 
-function routeIsOpaqueGuarded(r: WebRouteJson): boolean {
+export function routeIsOpaqueGuarded(r: WebRouteJson): boolean {
   const owned = routeIsOwned(r)
   const hasGuardedModel = r.models.some((m) => m.access === 'guarded')
   if (hasGuardedModel) return true
@@ -939,7 +960,7 @@ function routeIsOpaqueGuarded(r: WebRouteJson): boolean {
   return false
 }
 
-function isUnsafeHttpMethod(method: string): boolean {
+export function isUnsafeHttpMethod(method: string): boolean {
   const m = method.toUpperCase()
   return m === 'POST' || m === 'PUT' || m === 'PATCH' || m === 'DELETE'
 }
