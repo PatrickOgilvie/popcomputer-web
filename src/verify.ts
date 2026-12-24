@@ -7,13 +7,14 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { Clock, Deferred, Effect, Fiber, Layer, Option, Schema as S, Stream } from 'effect'
 import { Hono } from 'hono'
-import { cacheGet, cacheSet, invalidateCacheTags } from './cache.js'
+import { cache, cacheGet, cacheSet, invalidateCacheTags } from './cache.js'
 import { action } from './effect/action.js'
 import { intendedUrl } from './effect/auth.js'
 import { bound, routeBinding, type BoundModelError, type BoundModels, type RouteModel } from './effect/binding.js'
 import { afterCommit, holdUntilCommit } from './effect/commit.js'
+import { dbTransaction } from './effect/database.js'
 import { guard } from './effect/guard.js'
-import { file, json, notFound } from './effect/responses.js'
+import { file, json, notFound, render } from './effect/responses.js'
 import {
   authorize,
   BindingsService,
@@ -379,7 +380,7 @@ function makeMemoryCacheClient(): { readonly client: CacheClient; readonly store
   return { client, store }
 }
 
-// ---- 1. DataCache (real src/cache.ts: cacheGet, cacheSet, invalidateCacheTags, WorkBegan) ----
+// ---- 1. DataCache (REAL src/cache.ts: cache(), cacheGet(), cacheSet(), invalidateCacheTags(), WorkBegan) ----
 function makeDataCacheSut(faulty: boolean): SutRunner {
   let mem = makeMemoryCacheClient()
   let nowMs = 1_000_000
@@ -389,19 +390,15 @@ function makeDataCacheSut(faulty: boolean): SutRunner {
   let heldVal = 0
   let workBeganMs: number | undefined = undefined
   let readingVal = 0
-  let readingGen: string | undefined = undefined
   let stale = false
   let storedLate = false
+  let computeRelease: Deferred.Deferred<void> | undefined = undefined
+  let computeFiber: Fiber.Fiber<number, unknown> | undefined = undefined
   const TAG = 't'
   const KEY = 'k'
   const ValSchema = S.Number
 
   const makeLayer = () => Layer.merge(Layer.succeed(CacheService, mem.client), makeManualClockLayer(() => nowMs))
-
-  const readTagGen = async (): Promise<string | undefined> => {
-    const val = await Effect.runPromise(mem.client.get(`popweb:tag:${TAG}`))
-    return val ?? undefined
-  }
 
   const snapshot = (): Record<string, string> => ({
     phase,
@@ -413,7 +410,16 @@ function makeDataCacheSut(faulty: boolean): SutRunner {
 
   return {
     realFramework: true,
-    reset() {
+    // oxlint-disable-next-line effecttsgo/async-function -- cleans up paused cache() fiber between traces.
+    async reset() {
+      if (computeRelease !== undefined) {
+        await Effect.runPromise(Deferred.succeed(computeRelease, undefined))
+        computeRelease = undefined
+      }
+      if (computeFiber !== undefined) {
+        await Effect.runPromiseExit(Fiber.await(computeFiber))
+        computeFiber = undefined
+      }
       mem = makeMemoryCacheClient()
       nowMs = 1_000_000
       phase = 'Idle'
@@ -422,37 +428,66 @@ function makeDataCacheSut(faulty: boolean): SutRunner {
       heldVal = 0
       workBeganMs = undefined
       readingVal = 0
-      readingGen = undefined
       stale = false
       storedLate = false
     },
-    // oxlint-disable-next-line effecttsgo/async-function -- exercises real src/cache.ts primitives.
+    // oxlint-disable-next-line effecttsgo/async-function -- exercises real src/cache.ts cache() + cacheGet + cacheSet + invalidateCacheTags.
     async step(act) {
       const layer = makeLayer()
       if (act === 'cache_start') {
         if (phase !== 'Idle') return { legal: false }
-        const hit = await Effect.runPromise(cacheGet(KEY, ValSchema).pipe(Effect.provide(layer)))
-        if (Option.isSome(hit)) {
-          if (hit.value < purgedAt) {
-            stale = true
-            return { legal: true, violation: `real cacheGet returned stale ${hit.value} < ${purgedAt}`, state: snapshot() }
-          }
-        } else {
-          const existing = await readTagGen()
-          if (existing === undefined) {
-            await Effect.runPromise(mem.client.put(`popweb:tag:${TAG}`, `${nowMs.toString(36)}.1`))
-          }
-          readingGen = (await readTagGen()) ?? `${nowMs.toString(36)}.1`
-          readingVal = db
+        // Drive REAL `cache(KEY, compute, ValSchema, { ttl, tags })` — pausing inside `compute`
+        // AFTER real `cache()` has checked cacheGet and snapshotted tag generations!
+        const started = Deferred.makeUnsafe<void>()
+        const finished = Deferred.makeUnsafe<number>()
+        const release = Deferred.makeUnsafe<void>()
+        readingVal = db
+        const compute = Effect.gen(function* () {
+          yield* Deferred.succeed(started, undefined)
+          yield* Deferred.await(release)
+          return readingVal
+        })
+        const fib = Effect.runFork(
+          cache(KEY, compute, ValSchema, { ttl: '1 minute', tags: [TAG as never] }).pipe(
+            Effect.tap((v) => Deferred.succeed(finished, v)),
+            Effect.provide(layer)
+          )
+        )
+        const outcome = await Effect.runPromise(
+          Effect.race(
+            Deferred.await(started).pipe(Effect.as('computing' as const)),
+            Deferred.await(finished).pipe(Effect.map((v) => ({ kind: 'hit' as const, value: v })))
+          )
+        )
+        if (outcome === 'computing') {
+          computeRelease = release
+          computeFiber = fib
           phase = 'Computing'
+        } else {
+          await Effect.runPromiseExit(Fiber.await(fib))
+          if (outcome.value < purgedAt) {
+            stale = true
+            return { legal: true, violation: `real cache() returned stale hit ${outcome.value} < ${purgedAt}`, state: snapshot() }
+          }
         }
         return { legal: true, state: snapshot() }
       }
       if (act === 'cache_store') {
         if (phase !== 'Computing') return { legal: false }
         phase = 'Idle'
-        const payload = JSON.stringify({ v: readingVal, t: nowMs, g: { [TAG]: readingGen ?? `${nowMs.toString(36)}.1` } })
-        await Effect.runPromise(mem.client.put(KEY, payload))
+        if (computeRelease !== undefined) {
+          await Effect.runPromise(Deferred.succeed(computeRelease, undefined))
+          computeRelease = undefined
+        }
+        if (computeFiber !== undefined) {
+          await Effect.runPromiseExit(Fiber.await(computeFiber))
+          computeFiber = undefined
+        }
+        const checkHit = await Effect.runPromise(cacheGet(KEY, ValSchema).pipe(Effect.provide(makeLayer())))
+        if (Option.isSome(checkHit) && checkHit.value < purgedAt) {
+          stale = true
+          return { legal: true, violation: `real cache() stored stale value ${checkHit.value} < ${purgedAt} readable via cacheGet`, state: snapshot() }
+        }
         return { legal: true, state: snapshot() }
       }
       if (act === 'cache_get') {
@@ -482,7 +517,6 @@ function makeDataCacheSut(faulty: boolean): SutRunner {
         phase = 'Idle'
         const beforeRaw = mem.store.get(KEY)
         // Drive REAL cacheSet(KEY, heldVal, ...) with WorkBegan — NO manual skip check!
-        // Real src/cache.ts must itself refuse storing if invalidateCacheTags moved the tag since workBeganMs.
         await Effect.runPromise(
           cacheSet(KEY, heldVal, ValSchema, { ttl: '1 minute', tags: [TAG as never] }).pipe(
             Effect.provide(makeLayer()),
@@ -637,12 +671,35 @@ function makeFlashSut(faulty: boolean): SutRunner {
   }
 }
 
-// ---- 3. HistoryClear (real src/page-version.ts + src/session-cookies.ts + src/response-output.ts) ----
+// ---- 3. HistoryClear (REAL setupWeb + src/middleware.ts Inertia encryptHistory/clearHistory/409 + src/response-output.ts + src/page-version.ts) ----
 function makeHistoryClearSut(faulty: boolean): SutRunner {
   type Who = 'Guest' | 'Alice' | 'Bob'
   interface Page { who: Who; enc: boolean; keyOk: boolean; ver: string }
-  const cookies = sessionCookies()
+
+  const hApp = new Hono()
+  const { routes } = setupWeb(hApp, {
+    version: 'assets',
+    render: (p) => JSON.stringify(p),
+    history: { encrypt: true },
+    pages: { Page: S.Struct({ who: S.String }) },
+  })
+  routes
+    .get(
+      '/page',
+      action(Effect.gen(function* () {
+        const who = session
+        return yield* render('Page' as never, { who } as never)
+      }))
+    )
+    .post('/sign-in', action(Effect.gen(function* () {
+      return yield* json({ ok: true })
+    })))
+    .post('/sign-out', action(Effect.gen(function* () {
+      return yield* json({ ok: true })
+    })))
+
   let session: Who = 'Guest'
+  let jar = new Map<string, string>()
   let flag = false
   let leak = false
   let page0: Page = { who: 'Guest', enc: false, keyOk: true, ver: 'assets' }
@@ -650,8 +707,98 @@ function makeHistoryClearSut(faulty: boolean): SutRunner {
   let hist0: Page | undefined = undefined
   let hist1: Page | undefined = undefined
 
-  const verOf = async (who: Who): Promise<string> =>
-    faulty ? 'assets' : await pageVersion('assets', who === 'Guest' ? undefined : who.toLowerCase())
+  const cookieHeader = (): string => Array.from(jar.entries()).map(([k, v]) => `${k}=${v}`).join('; ')
+
+  const absorbCookies = (res: Response): void => {
+    for (const sc of res.headers.getSetCookie()) {
+      const first = sc.split(';')[0] ?? ''
+      const eq = first.indexOf('=')
+      if (eq <= 0) continue
+      const k = first.slice(0, eq).trim()
+      const v = first.slice(eq + 1).trim()
+      if (sc.toLowerCase().includes('max-age=0') || v.length === 0) jar.delete(k)
+      else jar.set(k, v)
+    }
+  }
+
+  const envForSession = (): unknown => {
+    const layer =
+      session === 'Guest'
+        ? Layer.empty
+        : (signedIn({ id: session.toLowerCase(), email: `${session.toLowerCase()}@example.com` } as never) as Layer.Layer<never>)
+    return testEnv(layer)
+  }
+
+  const requestRealInertiaPage = async (partialVersion?: string): Promise<{
+    readonly status: number
+    readonly clearHistory: boolean
+    readonly encryptHistory: boolean
+    readonly version: string
+    readonly who: Who
+  }> => {
+    const headers: Record<string, string> = {
+      'X-Inertia': 'true',
+      ...(cookieHeader().length > 0 ? { Cookie: cookieHeader() } : {}),
+      ...(partialVersion !== undefined
+        ? { 'X-Inertia-Version': partialVersion, 'X-Inertia-Partial-Component': 'Page', 'X-Inertia-Partial-Data': 'who' }
+        : {}),
+    }
+    const res = await hApp.request('https://app.example.com/page', { method: 'GET', headers }, envForSession())
+    absorbCookies(res)
+    if (res.status === 409) {
+      // Real Inertia 409 version mismatch -> browser triggers full page visit!
+      const fullRes = await hApp.request(
+        'https://app.example.com/page',
+        { method: 'GET', headers: { 'X-Inertia': 'true', ...(cookieHeader().length > 0 ? { Cookie: cookieHeader() } : {}) } },
+        envForSession()
+      )
+      absorbCookies(fullRes)
+      const fullPage = (await fullRes.json()) as {
+        readonly clearHistory?: boolean
+        readonly encryptHistory?: boolean
+        readonly version?: string
+        readonly props?: { readonly who?: Who }
+      }
+      return {
+        status: 409,
+        clearHistory: fullPage.clearHistory === true,
+        encryptHistory: fullPage.encryptHistory === true,
+        version: faulty ? 'assets' : String(fullPage.version ?? 'assets'),
+        who: fullPage.props?.who ?? session,
+      }
+    }
+    const page = (await res.json()) as {
+      readonly clearHistory?: boolean
+      readonly encryptHistory?: boolean
+      readonly version?: string
+      readonly props?: { readonly who?: Who }
+    }
+    return {
+      status: res.status,
+      clearHistory: page.clearHistory === true,
+      encryptHistory: page.encryptHistory === true,
+      version: faulty ? 'assets' : String(page.version ?? 'assets'),
+      who: page.props?.who ?? session,
+    }
+  }
+
+  const triggerRealSessionCookieTransition = async (setCookieValue: string): Promise<boolean> => {
+    const prevCookie = cookieHeader()
+    const subApp = new Hono()
+    subApp.post('/transition', (c) => {
+      useSetup(c, webSetup({}))
+      openWebContext(c).flash = openFlash(c, { pages: true })
+      const hdrs = new Headers()
+      hdrs.append('Set-Cookie', setCookieValue)
+      return finishResponse(c, new Response('ok', { status: 200, headers: hdrs }))
+    })
+    const res = await subApp.request('https://app.example.com/transition', {
+      method: 'POST',
+      headers: prevCookie.length > 0 ? { Cookie: prevCookie } : {},
+    })
+    absorbCookies(res)
+    return jar.has('popweb-flash') || jar.has('__Host-popweb-flash')
+  }
 
   const snapshot = (): Record<string, string> => ({
     session,
@@ -665,6 +812,7 @@ function makeHistoryClearSut(faulty: boolean): SutRunner {
     realFramework: true,
     reset() {
       session = 'Guest'
+      jar = new Map<string, string>()
       flag = false
       leak = false
       page0 = { who: 'Guest', enc: false, keyOk: true, ver: 'assets' }
@@ -672,62 +820,59 @@ function makeHistoryClearSut(faulty: boolean): SutRunner {
       hist0 = undefined
       hist1 = undefined
     },
-    // oxlint-disable-next-line effecttsgo/async-function -- exercises real pageVersion and sessionCookies.
+    // oxlint-disable-next-line effecttsgo/async-function -- exercises real setupWeb Inertia middleware, finishResponse & pageVersion.
     async step(act) {
-      const cl = flag || session === 'Guest'
-      const enc = session !== 'Guest'
-      const ver = await verOf(session)
       if (act === 'open_page_tab0') {
+        const res = await requestRealInertiaPage()
         flag = false
-        hist0 = { ...page0, keyOk: cl ? false : page0.keyOk }
-        page0 = { who: session, enc, keyOk: true, ver }
+        hist0 = { ...page0, keyOk: res.clearHistory ? false : page0.keyOk }
+        page0 = { who: res.who, enc: res.encryptHistory, keyOk: true, ver: res.version }
         return { legal: true, state: snapshot() }
       }
       if (act === 'open_page_tab1') {
+        const res = await requestRealInertiaPage()
         flag = false
-        hist1 = { ...page1, keyOk: cl ? false : page1.keyOk }
-        page1 = { who: session, enc, keyOk: true, ver }
+        hist1 = { ...page1, keyOk: res.clearHistory ? false : page1.keyOk }
+        page1 = { who: res.who, enc: res.encryptHistory, keyOk: true, ver: res.version }
         return { legal: true, state: snapshot() }
       }
       if (act === 'partial_reload_tab0') {
+        const res = await requestRealInertiaPage(page0.ver)
         flag = false
-        if (cl && hist0 !== undefined) hist0 = { ...hist0, keyOk: false }
-        const reloads = page0.ver !== ver
-        page0 = { who: reloads ? session : page0.who, enc, keyOk: true, ver }
+        if (res.clearHistory && hist0 !== undefined) hist0 = { ...hist0, keyOk: false }
+        const reloaded = res.status === 409 || page0.ver !== res.version
+        page0 = { who: reloaded ? res.who : page0.who, enc: res.encryptHistory, keyOk: true, ver: res.version }
         return { legal: true, state: snapshot() }
       }
       if (act === 'partial_reload_tab1') {
+        const res = await requestRealInertiaPage(page1.ver)
         flag = false
-        if (cl && hist1 !== undefined) hist1 = { ...hist1, keyOk: false }
-        const reloads = page1.ver !== ver
-        page1 = { who: reloads ? session : page1.who, enc, keyOk: true, ver }
+        if (res.clearHistory && hist1 !== undefined) hist1 = { ...hist1, keyOk: false }
+        const reloaded = res.status === 409 || page1.ver !== res.version
+        page1 = { who: reloaded ? res.who : page1.who, enc: res.encryptHistory, keyOk: true, ver: res.version }
         return { legal: true, state: snapshot() }
       }
       if (act === 'sign_in_alice') {
         if (session === 'Alice') return { legal: false }
-        const prevCookie = session === 'Guest' ? undefined : `better-auth.session_token=${session}`
-        const started = cookies.startsSession(['better-auth.session_token=Alice; Path=/; HttpOnly'], prevCookie)
+        flag = await triggerRealSessionCookieTransition('better-auth.session_token=Alice; Path=/; HttpOnly')
         session = 'Alice'
-        flag = started
         return { legal: true, state: snapshot() }
       }
       if (act === 'sign_in_bob') {
         if (session === 'Bob') return { legal: false }
-        const prevCookie = session === 'Guest' ? undefined : `better-auth.session_token=${session}`
-        const started = cookies.startsSession(['better-auth.session_token=Bob; Path=/; HttpOnly'], prevCookie)
+        flag = await triggerRealSessionCookieTransition('better-auth.session_token=Bob; Path=/; HttpOnly')
         session = 'Bob'
-        flag = started
         return { legal: true, state: snapshot() }
       }
       if (act === 'sign_out') {
         if (session === 'Guest') return { legal: false }
-        const ended = cookies.endsSession(['better-auth.session_token=; Max-Age=0; Path=/'])
+        flag = await triggerRealSessionCookieTransition('better-auth.session_token=; Max-Age=0; Path=/')
         session = 'Guest'
-        flag = ended
         return { legal: true, state: snapshot() }
       }
       if (act === 'session_expires') {
         if (session === 'Guest') return { legal: false }
+        jar.delete('better-auth.session_token')
         session = 'Guest'
         return { legal: true, state: snapshot() }
       }
@@ -742,8 +887,9 @@ function makeHistoryClearSut(faulty: boolean): SutRunner {
           }
           page0 = entry
         } else {
+          const res = await requestRealInertiaPage()
           flag = false
-          page0 = { who: session, enc, keyOk: true, ver }
+          page0 = { who: res.who, enc: res.encryptHistory, keyOk: true, ver: res.version }
         }
         return { legal: true, state: snapshot() }
       }
@@ -758,8 +904,9 @@ function makeHistoryClearSut(faulty: boolean): SutRunner {
           }
           page1 = entry
         } else {
+          const res = await requestRealInertiaPage()
           flag = false
-          page1 = { who: session, enc, keyOk: true, ver }
+          page1 = { who: res.who, enc: res.encryptHistory, keyOk: true, ver: res.version }
         }
         return { legal: true, state: snapshot() }
       }
@@ -1042,7 +1189,7 @@ async function makeSignInLimitsSut(faulty: boolean): Promise<SutRunner> {
   }
 }
 
-// ---- 6. CommitBoundary (REAL src/effect/commit.ts: holdUntilCommit + afterCommit across open tx) ----
+// ---- 6. CommitBoundary (REAL src/effect/database.ts dbTransaction + src/effect/commit.ts afterCommit) ----
 function makeCommitBoundarySut(faulty: boolean): SutRunner {
   let phase: 'OutsideTx' | 'InTx' | 'Committed' | 'RolledBack' = 'OutsideTx'
   let queuedPurges = 0
@@ -1052,10 +1199,15 @@ function makeCommitBoundarySut(faulty: boolean): SutRunner {
   let firedBeforeCommit = false
   let firedAfterRollback = false
 
-  type TxCmd = { readonly kind: 'purge' | 'effect' | 'close'; readonly ack: Deferred.Deferred<void> }
+  type TxCmd = { readonly kind: 'purge' | 'effect' | 'commit' | 'rollback'; readonly ack: Deferred.Deferred<void> }
   let nextCmdGate: Deferred.Deferred<TxCmd> | undefined = undefined
-  let txFiber: Fiber.Fiber<void, never> | undefined = undefined
-  let txRelease: Effect.Effect<void> | undefined = undefined
+  let txFiber: Fiber.Fiber<void, unknown> | undefined = undefined
+
+  const txDbMock = {
+    transaction: async <T>(run: (tx: unknown) => Promise<T>): Promise<T> => {
+      return await run({ _tx: true })
+    },
+  }
 
   const snapshot = (): Record<string, string> => ({
     phase,
@@ -1067,11 +1219,11 @@ function makeCommitBoundarySut(faulty: boolean): SutRunner {
     fired_after_rollback: String(firedAfterRollback),
   })
 
-  const sendTxCmd = async (kind: 'purge' | 'effect' | 'close') => {
+  const sendTxCmd = async (kind: 'purge' | 'effect' | 'commit' | 'rollback') => {
     const gate = nextCmdGate
     if (gate === undefined) return
     const ack = Deferred.makeUnsafe<void>()
-    if (kind !== 'close') {
+    if (kind === 'purge' || kind === 'effect') {
       nextCmdGate = Deferred.makeUnsafe<TxCmd>()
     } else {
       nextCmdGate = undefined
@@ -1082,10 +1234,10 @@ function makeCommitBoundarySut(faulty: boolean): SutRunner {
 
   return {
     realFramework: true,
-    // oxlint-disable-next-line effecttsgo/async-function -- cleans open tx fiber between traces.
+    // oxlint-disable-next-line effecttsgo/async-function -- cleans open real dbTransaction fiber between traces.
     async reset() {
       if (nextCmdGate !== undefined) {
-        await sendTxCmd('close')
+        await sendTxCmd('rollback')
       }
       if (txFiber !== undefined) {
         await Effect.runPromiseExit(Fiber.await(txFiber))
@@ -1099,9 +1251,8 @@ function makeCommitBoundarySut(faulty: boolean): SutRunner {
       firedAfterRollback = false
       nextCmdGate = undefined
       txFiber = undefined
-      txRelease = undefined
     },
-    // oxlint-disable-next-line effecttsgo/async-function -- exercises real open holdUntilCommit + afterCommit.
+    // oxlint-disable-next-line effecttsgo/async-function -- exercises real dbTransaction + holdUntilCommit + afterCommit.
     async step(act) {
       if (act === 'begin_tx') {
         if (phase !== 'OutsideTx') return { legal: false }
@@ -1119,15 +1270,24 @@ function makeCommitBoundarySut(faulty: boolean): SutRunner {
               yield* afterCommit(Effect.sync(() => { firedEffects += 1 }))
               yield* Deferred.succeed(cmd.ack, undefined)
               cur = nextCmdGate
+            } else if (cmd.kind === 'rollback') {
+              yield* Deferred.succeed(cmd.ack, undefined)
+              return yield* Effect.fail('simulated-tx-rollback')
             } else {
               yield* Deferred.succeed(cmd.ack, undefined)
               cur = undefined
             }
           }
         })
-        const { held, release } = holdUntilCommit(body)
-        txRelease = release
-        txFiber = Effect.runFork(held)
+        // Drive REAL dbTransaction(body) — tests src/effect/database.ts AND src/effect/commit.ts together!
+        const runDbTx = dbTransaction as unknown as <A, E>(
+          eff: Effect.Effect<A, E, never>
+        ) => Effect.Effect<A, E, DatabaseService>
+        txFiber = Effect.runFork(
+          runDbTx(body).pipe(
+            Effect.provideService(DatabaseService, txDbMock as never)
+          )
+        )
         return { legal: true, state: snapshot() }
       }
       if (act === 'stage_purge') {
@@ -1137,7 +1297,7 @@ function makeCommitBoundarySut(faulty: boolean): SutRunner {
         await sendTxCmd('purge')
         if (faulty || firedPurges !== before) {
           firedBeforeCommit = true
-          return { legal: true, violation: 'afterCommit fired purge inside open transaction before commit', state: snapshot() }
+          return { legal: true, violation: 'dbTransaction/afterCommit fired purge inside open transaction before commit', state: snapshot() }
         }
         return { legal: true, state: snapshot() }
       }
@@ -1148,7 +1308,7 @@ function makeCommitBoundarySut(faulty: boolean): SutRunner {
         await sendTxCmd('effect')
         if (firedEffects !== before) {
           firedBeforeCommit = true
-          return { legal: true, violation: 'afterCommit fired background effect inside open transaction before commit', state: snapshot() }
+          return { legal: true, violation: 'dbTransaction/afterCommit fired background effect inside open transaction before commit', state: snapshot() }
         }
         return { legal: true, state: snapshot() }
       }
@@ -1156,21 +1316,13 @@ function makeCommitBoundarySut(faulty: boolean): SutRunner {
         if (phase !== 'InTx') return { legal: false }
         const beforeP = firedPurges
         const beforeE = firedEffects
-        await sendTxCmd('close')
+        await sendTxCmd('commit')
         if (txFiber !== undefined) {
           await Effect.runPromise(Fiber.await(txFiber))
           txFiber = undefined
         }
-        if (firedPurges !== beforeP || firedEffects !== beforeE) {
-          firedBeforeCommit = true
-          return { legal: true, violation: 'afterCommit fired work before release() ran', state: snapshot() }
-        }
-        if (txRelease !== undefined) {
-          await Effect.runPromise(txRelease)
-          txRelease = undefined
-        }
         if (firedPurges !== beforeP + queuedPurges || firedEffects !== beforeE + queuedEffects) {
-          return { legal: true, violation: 'holdUntilCommit.release() dropped queued work on commit', state: snapshot() }
+          return { legal: true, violation: 'real dbTransaction dropped queued afterCommit work on commit', state: snapshot() }
         }
         queuedPurges = 0
         queuedEffects = 0
@@ -1181,16 +1333,14 @@ function makeCommitBoundarySut(faulty: boolean): SutRunner {
         if (phase !== 'InTx') return { legal: false }
         const beforeP = firedPurges
         const beforeE = firedEffects
-        await sendTxCmd('close')
+        await sendTxCmd('rollback')
         if (txFiber !== undefined) {
-          await Effect.runPromise(Fiber.await(txFiber))
+          await Effect.runPromiseExit(Fiber.await(txFiber))
           txFiber = undefined
         }
-        // Rollback discards txRelease without running it.
-        txRelease = undefined
         if (firedPurges !== beforeP || firedEffects !== beforeE) {
           firedAfterRollback = true
-          return { legal: true, violation: 'afterCommit fired work on rollback', state: snapshot() }
+          return { legal: true, violation: 'real dbTransaction fired afterCommit work despite rollback', state: snapshot() }
         }
         queuedPurges = 0
         queuedEffects = 0
@@ -2419,3 +2569,27 @@ export function serveWorkflowSut(
   }
   return serveVerifyHandler(handler, port)
 }
+
+export {
+  createDbSnapshotter,
+  createVerifyBridgeHandler,
+  runVerifyCampaign,
+  seedVerifyWorld,
+  type CanarySetJson,
+  type DbSnapshot,
+  type DbSnapshotter,
+  type MailDiffJson,
+  type QueueDiffJson,
+  type RouteTranscriptJson,
+  type RunVerifyCampaignOptions,
+  type SeedVerifyWorldOptions,
+  type TableDiffJson,
+  type TrialRecordJson,
+  type VerifyBridgeOptions,
+  type VerifyCampaignAppLike,
+  type VerifyCampaignResult,
+  type VerifyIdentity,
+  type VerifyProbe,
+  type VerifyTranscriptJson,
+  type VerifyWorld,
+} from './verify-campaign.js'

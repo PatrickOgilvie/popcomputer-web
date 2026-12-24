@@ -3,14 +3,26 @@ import { spawn } from 'node:child_process'
 import { existsSync, writeFileSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PGlite } from '@electric-sql/pglite'
+import { eq } from 'drizzle-orm'
+import { integer, pgTable, text } from 'drizzle-orm/pg-core'
+import { drizzle } from 'drizzle-orm/pglite'
+import { and, gte, sql } from 'drizzle-orm'
+import { Effect, Layer, Schema as S } from 'effect'
 import { Hono } from 'hono'
+import { setupWeb } from '../src/setup.js'
+import { RequireAuthLayer, ForbiddenError, action, authorize, bound, dbMutation, dbQuery, defineMail, form, guard, json, mail, routeBinding } from '../src/effect/index.js'
+import { requiredString } from '../src/schema.js'
+import { signedIn, testEnv, testMailbox } from '../src/testing.js'
 import { flashCookieTable } from '../src/flash.js'
 import { pendingCacheTagsTable, pendingPurgesTable } from '../src/effect/response-cache.js'
 import { transactionTable } from '../src/effect/database.js'
 import { securityHeaders, verifyOrigin } from '../src/security.js'
 import {
   createLinearRecorder,
+  createVerifyBridgeHandler,
   exportMachineTable,
+  runVerifyCampaign,
   serveProtocolSut,
   serveVerifyHandler,
   serveWorkflowSut,
@@ -334,4 +346,444 @@ describe('@popcomputer/web/verify adapter', () => {
       unlinkSync(manifestPath)
     }
   })
+
+  test.skipIf(!HAS_BIN)(
+    'Pillar 8: auto-seeded DB-resetting runVerifyCampaign + popweb-verify judge passes clean app (incl. DELETE + logout + guarded models:[]) and catches list-page leak + stranger edit',
+    async () => {
+      const user = pgTable('user', {
+        id: text('id').primaryKey(),
+        email: text('email').notNull(),
+        name: text('name').notNull(),
+      })
+      const projects = pgTable('projects', {
+        id: text('id').primaryKey(),
+        userId: text('user_id').notNull().references(() => user.id),
+        title: text('title').notNull(),
+      })
+      const schema = { user, projects }
+
+      const pglite = new PGlite()
+      await pglite.exec(`
+        CREATE TABLE "user" (id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL);
+        CREATE TABLE projects (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES "user"(id), title TEXT NOT NULL);
+      `)
+      const db = drizzle(pglite, { schema })
+
+      const buildApp = (bug: 'none' | 'list-leak' | 'guarded-bypass') => {
+        const paths = {
+          home: '/',
+          login: '/login',
+          projects: '/projects',
+          project: '/projects/{project}',
+          logout: '/logout',
+          adminPanel: '/admin/panel',
+        } as const
+        const web = setupWeb(new Hono(), {
+          version: '1.0.0',
+          render: (p) => JSON.stringify(p),
+          database: () => db,
+          schema,
+          paths,
+          bindings: {
+            project: routeBinding(schema.projects, { ownedBy: 'userId' }),
+          },
+          auth: {
+            signInPath: '/login',
+            homePath: '/',
+            session: S.Struct({ user: S.Struct({ id: S.String, email: S.String, name: S.String }) }),
+          },
+        })
+
+        web.routes.get(
+          paths.home,
+          action(Effect.gen(function* () { return yield* json(S.Struct({ ok: S.Boolean }), { ok: true }) })),
+          { cache: 'private' }
+        )
+
+        const authed = web.routes.provide(RequireAuthLayer)
+        // List page: in `list-leak` mode omits `.where(eq(projects.userId, u.id))`!
+        authed.get(
+          paths.projects,
+          action(Effect.gen(function* () {
+            const u = yield* authorize()
+            const rows =
+              bug === 'list-leak'
+                ? yield* dbQuery(() => db.select().from(schema.projects))
+                : yield* dbQuery(() => db.select().from(schema.projects).where(eq(schema.projects.userId, u.user.id)))
+            return yield* json(S.Struct({ items: S.Array(S.Struct({ id: S.String, title: S.String })) }), {
+              items: rows.map((r) => ({ id: r.id, title: r.title })),
+            })
+          })),
+          { cache: 'private' }
+        )
+
+        authed.get(
+          paths.project,
+          action(Effect.gen(function* () {
+            const p = (yield* bound('project')) as unknown as { readonly id: string; readonly title: string }
+            return yield* json(S.Struct({ id: S.String, title: S.String }), { id: p.id, title: p.title })
+          })),
+          { cache: 'private' }
+        )
+
+        authed.patch(
+          paths.project,
+          action(form(S.Struct({ title: requiredString })), (input) =>
+            Effect.gen(function* () {
+              const p = (yield* bound('project')) as unknown as { readonly id: string; readonly title: string }
+              yield* dbMutation(() => db.update(schema.projects).set({ title: input.title }).where(eq(schema.projects.id, p.id)))
+              return yield* json(S.Struct({ ok: S.Boolean }), { ok: true })
+            })
+          ),
+          { cache: 'private', purges: true }
+        )
+
+        authed.delete(
+          paths.project,
+          action(Effect.gen(function* () {
+            const p = (yield* bound('project')) as unknown as { readonly id: string; readonly title: string }
+            yield* dbMutation(() => db.delete(schema.projects).where(eq(schema.projects.id, p.id)))
+            return yield* json(S.Struct({ deleted: S.Boolean }), { deleted: true })
+          })),
+          { cache: 'private', purges: true }
+        )
+
+        authed.post(
+          paths.logout,
+          action(Effect.gen(function* () {
+            return yield* json(S.Struct({ signedOut: S.Boolean }), { signedOut: true })
+          })),
+          { cache: 'private' }
+        )
+
+        // Guarded route with `models: []` (Reviewer 2 case #5!)
+        const ownerOnlyGuard = guard(
+          Effect.gen(function* () {
+            const auth = yield* authorize()
+            if (bug !== 'guarded-bypass' && auth.user.email !== 'owner@verify.local') {
+              return yield* Effect.fail(new ForbiddenError({ message: 'owner only' }))
+            }
+          })
+        )
+        authed.provide(ownerOnlyGuard).get(
+          paths.adminPanel,
+          action(Effect.gen(function* () {
+            return yield* json(S.Struct({ panel: S.String }), { panel: 'secret-admin' })
+          })),
+          { cache: 'private' }
+        )
+
+        return web
+      }
+
+      const mPath = join(tmpdir(), `pw-judge-manifest-${Date.now()}.json`)
+      const tPath = join(tmpdir(), `pw-judge-transcript-${Date.now()}.json`)
+      try {
+        // 1. Clean app: DELETE + PATCH + logout + guarded models:[] ALL pass 100% VERIFIED!
+        const cleanWeb = buildApp('none')
+        const cleanRes = await runVerifyCampaign(cleanWeb, { appName: 'clean-projects', db, schema })
+        writeFileSync(mPath, JSON.stringify(cleanRes.manifest))
+        writeFileSync(tPath, JSON.stringify(cleanRes.transcript))
+        const jClean = await runVerify(['judge', tPath, '--manifest', mPath, '--json'])
+        expect(jClean.status).toBe(0)
+        const jCleanObj = JSON.parse(jClean.stdout) as { readonly verdict: string; readonly routes_verified: number; readonly routes_untested: number }
+        expect(jCleanObj.verdict).toBe('TESTED')
+        expect(jCleanObj.routes_verified).toBe(7)
+        expect(jCleanObj.routes_untested).toBe(0)
+
+        // 2. List-page cross-tenant leak (ZERO manual --canary!): CAUGHT automatically!
+        const leakWeb = buildApp('list-leak')
+        const leakRes = await runVerifyCampaign(leakWeb, { appName: 'leak-projects', db, schema, world: cleanRes.world })
+        writeFileSync(tPath, JSON.stringify(leakRes.transcript))
+        const jLeak = await runVerify(['judge', tPath, '--manifest', mPath])
+        expect(jLeak.status).toBe(1)
+        expect(jLeak.stdout).toContain('cross-tenant-canary-leak')
+
+        // 3. Guarded route with models: [] admitting stranger: CAUGHT!
+        const bypassWeb = buildApp('guarded-bypass')
+        const bypassRes = await runVerifyCampaign(bypassWeb, { appName: 'bypass-projects', db, schema, world: cleanRes.world })
+        writeFileSync(tPath, JSON.stringify(bypassRes.transcript))
+        const jBypass = await runVerify(['judge', tPath, '--manifest', mPath])
+        expect(jBypass.status).toBe(1)
+        expect(jBypass.stdout).toContain('guarded-bypass-stranger')
+      } finally {
+        await pglite.close()
+        if (existsSync(mPath)) unlinkSync(mPath)
+        if (existsSync(tPath)) unlinkSync(tPath)
+      }
+    },
+    20_000
+  )
+
+  test.skipIf(!HAS_BIN)(
+    'Pillar 9: popweb-verify contract catches all 5 billing bugs + fault-rollback leak + live parallel HTTP wallet race and passes clean app',
+    async () => {
+      const user = pgTable('user', { id: text('id').primaryKey(), email: text('email').notNull() })
+      const charges = pgTable('charges', {
+        id: text('id').primaryKey(),
+        idempotencyKey: text('idempotency_key').notNull(),
+        amountCents: integer('amount_cents').notNull(),
+      })
+      const wallets = pgTable('wallets', { id: text('id').primaryKey(), balance: integer('balance').notNull() })
+      const schema = { user, charges, wallets }
+
+      const pglite = new PGlite()
+      await pglite.exec(`
+        CREATE TABLE "user" (id TEXT PRIMARY KEY, email TEXT NOT NULL);
+        CREATE TABLE charges (id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL, amount_cents INTEGER NOT NULL);
+        CREATE TABLE wallets (id TEXT PRIMARY KEY, balance INTEGER NOT NULL);
+        INSERT INTO "user" VALUES ('u-owner', 'owner@verify.local'), ('u-stranger', 'stranger@verify.local');
+        INSERT INTO wallets VALUES ('w1', 0);
+      `)
+      const db = drizzle(pglite, { schema })
+      const emails = defineMail(
+        { binding: 'EMAIL', from: 'EMAIL_FROM' },
+        {
+          receipt: mail(S.Struct({ amountCents: S.Number }), ({ amountCents }) => ({
+            subject: 'Invoice Receipt',
+            text: `Charged ${amountCents} cents`,
+          })),
+        }
+      )
+
+      const startBillingServer = async (bug: 'none' | 'double-charge' | 'wrong-tax' | 'lost-cart' | 'wrong-email' | 'fault-leak' | 'wallet-race') => {
+        const mailbox = testMailbox()
+        const carts = new Map<string, Array<{ sku: string; qty: number }>>()
+        let activeFault: string | null = null
+
+        const app = new Hono()
+        const web = setupWeb(app, {
+          version: '1.0.0',
+          render: (p) => JSON.stringify(p),
+          database: () => db,
+          schema,
+          mail: emails,
+        })
+
+        // 1. Tax calculation + receipt email
+        web.routes.post(
+          '/invoices',
+          action(Effect.gen(function* () {
+            const subtotalCents = 10000
+            const taxCents = bug === 'wrong-tax' ? 1500 : 2000
+            const totalCents = subtotalCents + taxCents
+            const toAddr = bug === 'wrong-email' ? 'stranger@verify.local' : 'owner@verify.local'
+            yield* emails.send.receipt(toAddr, { amountCents: totalCents })
+            return yield* json({ subtotalCents, taxCents, totalCents }, 201)
+          }))
+        )
+
+        // 2. Cart cookie persistence across refresh
+        app.post('/cart/items', async (c) => {
+          const cid = 'cart-cookie-1'
+          carts.set(cid, [{ sku: 'pro-plan', qty: 2 }])
+          if (bug !== 'lost-cart') {
+            c.header('Set-Cookie', `cart_id=${cid}; Path=/; HttpOnly; SameSite=Lax`)
+          }
+          return c.json({ added: true }, 201)
+        })
+        app.get('/cart', (c) => {
+          const cookie = c.req.header('Cookie') ?? ''
+          const m = /cart_id=([^;]+)/.exec(cookie)
+          const items = m?.[1] ? carts.get(m[1]) ?? [] : []
+          return c.json({ items })
+        })
+
+        // 3. Payment charge (idempotency + fault-atomicity)
+        app.post('/payments/charge', async (c) => {
+          const key = c.req.header('Idempotency-Key') ?? `k-${Date.now()}-${Math.random()}`
+          if (activeFault === 'db-fail') {
+            if (bug === 'fault-leak') {
+              await mailbox.send({
+                to: 'owner@verify.local',
+                from: 'billing@verify.local',
+                subject: 'Receipt',
+                text: 'Charged!',
+                headers: { 'X-Popweb-Mail-Kind': 'receipt' },
+              })
+            }
+            return c.json({ error: 'db unavailable' }, 503)
+          }
+          if (bug !== 'double-charge') {
+            const existing = await db.select().from(schema.charges).where(eq(schema.charges.idempotencyKey, key))
+            if (existing.length > 0) return c.json({ id: existing[0]!.id, duplicate: true }, 200)
+          }
+          const id = `chg-${Math.random().toString(36).slice(2, 10)}`
+          await db.insert(schema.charges).values({ id, idempotencyKey: key, amountCents: 5000 })
+          await mailbox.send({
+            to: 'owner@verify.local',
+            from: 'billing@verify.local',
+            subject: 'Receipt',
+            text: 'Charged 5000',
+            headers: { 'X-Popweb-Mail-Kind': 'receipt' },
+          })
+          return c.json({ id, amountCents: 5000 }, 201)
+        })
+
+        // 4. Concurrent wallet credit & debit
+        app.post('/wallet/credit', async (c) => {
+          const [row] = await db
+            .update(schema.wallets)
+            .set({ balance: sql`${schema.wallets.balance} + 100` })
+            .where(eq(schema.wallets.id, 'w1'))
+            .returning()
+          return c.json({ ok: true, balance: row!.balance })
+        })
+        app.post('/wallet/debit', async (c) => {
+          if (bug === 'wallet-race') {
+            const [cur] = await db.select().from(schema.wallets).where(eq(schema.wallets.id, 'w1'))
+            const bal = cur!.balance
+            await new Promise((r) => setTimeout(r, 25))
+            if (bal < 80) return c.json({ ok: false, balance: bal })
+            const nextBal = bal - 80
+            await db.update(schema.wallets).set({ balance: nextBal }).where(eq(schema.wallets.id, 'w1'))
+            return c.json({ ok: true, balance: nextBal })
+          }
+          const updated = await db
+            .update(schema.wallets)
+            .set({ balance: sql`${schema.wallets.balance} - 80` })
+            .where(and(eq(schema.wallets.id, 'w1'), gte(schema.wallets.balance, 80)))
+            .returning()
+          if (updated.length > 0) return c.json({ ok: true, balance: updated[0]!.balance })
+          const [cur] = await db.select().from(schema.wallets).where(eq(schema.wallets.id, 'w1'))
+          return c.json({ ok: false, balance: cur!.balance })
+        })
+
+        const bridgeHandler = await createVerifyBridgeHandler({
+          db,
+          schema,
+          manifest: web.toJson(),
+          mailbox,
+          fetch: async (req, fault) => {
+            activeFault = fault
+            const env = testEnv(signedIn({ id: 'u-owner', email: 'owner@verify.local' }) as never, {
+              EMAIL: mailbox,
+              EMAIL_FROM: 'billing@verify.local',
+            } as never)
+            return await app.request(req, undefined, env)
+          },
+        })
+        return await serveVerifyHandler(bridgeHandler)
+      }
+
+      const suite = {
+        format: 1,
+        app: 'acme-billing-contracts',
+        contracts: [
+          {
+            name: 'tax-and-receipt-recipient',
+            kind: 'journey',
+            reset: true,
+            steps: [
+              {
+                name: 'create-invoice',
+                method: 'POST',
+                path: '/invoices',
+                headers: { Origin: '{{base_url}}' },
+                body: { subtotalCents: 10000 },
+                expect_status: [201],
+                assert_json: [
+                  { path: 'taxCents', op: 'eq', value: 2000 },
+                  { path: 'totalCents', op: 'eq', value: 12000 },
+                ],
+                assert_mail: [
+                  { kind: 'receipt', to: 'owner@verify.local', forbidden_to: 'stranger@verify.local', min_count: 1, max_count: 1 },
+                ],
+              },
+            ],
+          },
+          {
+            name: 'cart-persists-across-refresh',
+            kind: 'journey',
+            reset: true,
+            steps: [
+              { name: 'add', method: 'POST', path: '/cart/items', headers: { Origin: '{{base_url}}' }, body: {}, expect_status: [201] },
+              {
+                name: 'refresh',
+                method: 'GET',
+                path: '/cart',
+                expect_status: [200],
+                assert_json: [
+                  { path: 'items', op: 'len_eq', value: 1 },
+                  { path: 'items.0.sku', op: 'eq', value: 'pro-plan' },
+                ],
+              },
+            ],
+          },
+          {
+            name: 'payment-retry-idempotent',
+            kind: 'idempotency',
+            reset: true,
+            method: 'POST',
+            path: '/payments/charge',
+            headers: { Origin: '{{base_url}}', 'Idempotency-Key': 'idem-key-1' },
+            body: { amountCents: 5000 },
+            repeat: 3,
+            expect_status: [200, 201],
+            verify_snapshot: { table: 'charges', max_delta_rows: 1, sum_column: 'amountCents', expected_sum_delta: 5000, mail_max_delta: 1 },
+          },
+          {
+            name: 'payment-fault-rollback-atomic',
+            kind: 'fault_atomicity',
+            reset: true,
+            fault: 'db-fail',
+            method: 'POST',
+            path: '/payments/charge',
+            headers: { Origin: '{{base_url}}' },
+            body: { amountCents: 5000 },
+            expect_status: [503],
+            assert_zero_db_delta: true,
+            assert_zero_mail_delta: true,
+            assert_zero_queue_delta: true,
+          },
+          {
+            name: 'concurrent-wallet-debit-linearizable',
+            kind: 'concurrent_linearize',
+            reset: true,
+            model: 'quota-ledger',
+            setup_steps: [
+              { name: 'credit', client: 0, method: 'POST', path: '/wallet/credit', headers: { Origin: '{{base_url}}' }, body: {}, op: 'credit', key: 1, arg: 100, ok_path: 'ok', res_path: 'balance' },
+            ],
+            burst: [
+              { name: 'd1', client: 1, method: 'POST', path: '/wallet/debit', headers: { Origin: '{{base_url}}' }, body: {}, op: 'debit', key: 1, arg: 80, ok_path: 'ok', res_path: 'balance' },
+              { name: 'd2', client: 2, method: 'POST', path: '/wallet/debit', headers: { Origin: '{{base_url}}' }, body: {}, op: 'debit', key: 1, arg: 80, ok_path: 'ok', res_path: 'balance' },
+            ],
+          },
+        ],
+      }
+
+      const cPath = join(tmpdir(), `pw-contracts-${Date.now()}.json`)
+      writeFileSync(cPath, JSON.stringify(suite))
+      try {
+        // Clean app: ALL 5 business contracts MUST pass (exit 0)!
+        const cleanSrv = await startBillingServer('none')
+        try {
+          const ok = await runVerify(['contract', cPath, '--url', cleanSrv.url, '--json'])
+          if (ok.status !== 0) throw new Error(`clean contract failed (exit ${ok.status}):\n${ok.stdout}\n${ok.stderr}`)
+          expect(ok.status).toBe(0)
+          const rep = JSON.parse(ok.stdout) as { readonly verdict: string; readonly contracts_passed: number }
+          expect(rep.verdict).toBe('TESTED')
+          expect(rep.contracts_passed).toBe(5)
+        } finally {
+          await cleanSrv.close()
+        }
+
+        // Every single one of the 6 planted bugs MUST fail with exit 1!
+        for (const bug of ['double-charge', 'wrong-tax', 'lost-cart', 'wrong-email', 'fault-leak', 'wallet-race'] as const) {
+          const srv = await startBillingServer(bug)
+          try {
+            const r = await runVerify(['contract', cPath, '--url', srv.url])
+            expect(r.status).toBe(1)
+            expect(r.stdout).toContain('[FAILED]')
+          } finally {
+            await srv.close()
+          }
+        }
+      } finally {
+        await pglite.close()
+        if (existsSync(cPath)) unlinkSync(cPath)
+      }
+    },
+    30_000
+  )
 })
