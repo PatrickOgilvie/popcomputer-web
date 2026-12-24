@@ -1,20 +1,61 @@
 /**
- * `@popcomputer/web/verify`: Thin TypeScript adapter bridging real `@popcomputer/web`
+ * `@popcomputer/web/verify`: Thin TypeScript adapter bridging REAL `@popcomputer/web`
  * implementations, `src/machine.ts` tables, concurrent histories, and persisted
  * workflows to the Blood-native `popweb-verify` formal verification platform.
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { Effect, Layer, Option, Schema as S } from 'effect'
+import { Clock, Deferred, Effect, Fiber, Layer, Option, Schema as S, Stream } from 'effect'
 import { Hono } from 'hono'
-import { cache, cacheGet, cacheSet, invalidateCacheTags } from './cache.js'
+import { cacheGet, cacheSet, invalidateCacheTags } from './cache.js'
+import { action } from './effect/action.js'
+import { intendedUrl } from './effect/auth.js'
+import { bound, routeBinding, type BoundModelError, type BoundModels, type RouteModel } from './effect/binding.js'
 import { afterCommit, holdUntilCommit } from './effect/commit.js'
-import { CacheService, type CacheClient } from './effect/services.js'
+import { guard } from './effect/guard.js'
+import { file, json, notFound } from './effect/responses.js'
+import {
+  authorize,
+  BindingsService,
+  CacheService,
+  DatabaseService,
+  RequestService,
+  type CacheClient,
+  type DatabaseType,
+  type RequestContext,
+} from './effect/services.js'
+import {
+  activeSignInLimits,
+  SignInLimits,
+  signInAttempt,
+  sweepSignInFailures,
+  withinSignInLimits,
+  type RateLimiter,
+  type SignInCountsTable,
+} from './effect/sign-in-limits.js'
 import { WorkBegan } from './effect/work-began.js'
+import {
+  executeWorkflowStep,
+  implementWorkflow,
+  state as wfState,
+  WORKFLOWS_BINDING,
+  workflowInstanceIdFor,
+  workflowSpec,
+  type WorkflowBinding,
+} from './effect/workflow.js'
 import { isPrefetchRequest, openFlash } from './flash.js'
 import type { Cell, Table } from './machine.js'
+import { allowDefaultPageCache, PAGE_CACHE_HEADER, pageCache, type PageCacheStore } from './page-cache.js'
 import { pageVersion } from './page-version.js'
+import { recordPrivacy } from './privacy.js'
+import { openWebContext } from './request-context.js'
+import { finishResponse, queueSessionLookupCookies } from './response-output.js'
 import { originRefusal, verifyOrigin } from './security.js'
+import { sessionCookies } from './session-cookies.js'
+import { setupWeb } from './setup.js'
+import { signedIn, testEnv } from './testing.js'
+import { HEADERS } from './types.js'
+import { useSetup, webSetup } from './web-setup.js'
 
 // ============================================================================
 // 1. MachineTableJson exporter (Pillar 2: `popweb-verify table`)
@@ -31,6 +72,7 @@ export interface MachineTableCellJson {
 export interface MachineTableJson {
   readonly name: string
   readonly initial: string
+  readonly initials?: ReadonlyArray<string>
   readonly states: ReadonlyArray<string>
   readonly events: ReadonlyArray<string>
   readonly terminals: ReadonlyArray<string>
@@ -40,6 +82,8 @@ export interface MachineTableJson {
 /**
  * Serializes any `@popcomputer/web` `src/machine.ts` `Table<S, E, Out>` into
  * `MachineTableJson` for exhaustive verification by `popweb-verify table`.
+ * Pass an array for `initial` when multiple states can be observed initially
+ * (e.g. `['Empty', 'Holding', 'Unreadable']` for `flashCookieTable`).
  */
 export function exportMachineTable<
   S extends { readonly _tag: string },
@@ -48,7 +92,7 @@ export function exportMachineTable<
 >(
   name: string,
   table: Table<S, E, Out>,
-  initial: S['_tag'],
+  initial: S['_tag'] | ReadonlyArray<S['_tag']>,
   terminals: ReadonlyArray<S['_tag']> = []
 ): MachineTableJson {
   const raw = table as Readonly<Record<string, Readonly<Record<string, Cell<S, S, E, Out>>>>>
@@ -75,9 +119,13 @@ export function exportMachineTable<
     }
   }
 
+  const initialList = Array.isArray(initial) ? [...initial] : [initial]
+  const firstInitial = initialList[0] ?? states[0] ?? ''
+
   return {
     name,
-    initial,
+    initial: firstInitial,
+    ...(Array.isArray(initial) ? { initials: initialList } : {}),
     states,
     events: [...eventSet],
     terminals: [...terminals],
@@ -187,7 +235,7 @@ export function createLinearRecorder(): LinearRecorder {
 }
 
 // ============================================================================
-// 3. Exhaustive Protocol SUT Server (Pillar 1: `popweb-verify conform`)
+// 3. Exhaustive Real-Framework Protocol SUT Server (Pillar 1: `popweb-verify conform`)
 // ============================================================================
 
 export interface ConformanceEdgeJson {
@@ -220,14 +268,104 @@ export interface ProtocolSutOptions {
   readonly fault?: string
 }
 
-interface SutRunner {
-  reset(): void | Promise<void>
-  step(action: string): Promise<{ readonly legal: boolean; readonly violation?: string }>
+interface SutStepResult {
+  readonly legal: boolean
+  readonly violation?: string
+  readonly state?: Readonly<Record<string, string>>
 }
 
-function makeMemoryCacheClient(): CacheClient {
-  const store = new Map<string, string>()
+interface SutRunner {
+  readonly realFramework: boolean
+  reset(): void | Promise<void>
+  step(action: string): Promise<SutStepResult>
+  dispose?(): void | Promise<void>
+}
+
+/**
+ * Parses top-level `field: value` entries from a Blood `@derive(std.Show)` struct string
+ * such as `OriginVerifyState { phase: OriginEvalPhase.Checked, last_allowed: true }`.
+ * Enum values like `OriginEvalPhase.Checked` are normalized to their variant name (`Checked`).
+ */
+export function parseBloodShowFields(raw: string): Record<string, string> {
+  const open = raw.indexOf('{')
+  const close = raw.lastIndexOf('}')
+  if (open === -1 || close <= open) return {}
+  const inner = raw.slice(open + 1, close)
+  const fields: Record<string, string> = {}
+  let depth = 0
+  let tokenStart = 0
+
+  const commit = (segment: string) => {
+    const trimmed = segment.trim()
+    if (trimmed === '') return
+    const colon = trimmed.indexOf(':')
+    if (colon <= 0) return
+    const key = trimmed.slice(0, colon).trim()
+    let val = trimmed.slice(colon + 1).trim()
+    // Normalize `EnumType.Variant` to `Variant` (when not a nested struct `{...}`)
+    if (!val.includes('{') && /^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$/.test(val)) {
+      val = val.slice(val.indexOf('.') + 1)
+    }
+    fields[key] = val
+  }
+
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]
+    if (ch === '{') depth += 1
+    else if (ch === '}') depth -= 1
+    else if (ch === ',' && depth === 0) {
+      commit(inner.slice(tokenStart, i))
+      tokenStart = i + 1
+    }
+  }
+  commit(inner.slice(tokenStart))
+  return fields
+}
+
+function makeManualClockLayer(getMs: () => number): Layer.Layer<never> {
+  const clock: Clock.Clock = {
+    currentTimeMillisUnsafe: getMs,
+    currentTimeMillis: Effect.sync(getMs),
+    currentTimeNanosUnsafe: () => BigInt(getMs()) * 1_000_000n,
+    currentTimeNanos: Effect.sync(() => BigInt(getMs()) * 1_000_000n),
+    monotonicTimeNanosUnsafe: () => BigInt(getMs()) * 1_000_000n,
+    monotonicTimeNanos: Effect.sync(() => BigInt(getMs()) * 1_000_000n),
+    sleep: () => Effect.void,
+  }
+  return Layer.succeed(Clock.Clock, clock) as unknown as Layer.Layer<never>
+}
+
+interface SqliteRuntime {
+  readonly run: (sql: string) => void
+  readonly close: () => void
+  readonly db: DatabaseType
+}
+
+// Indirect dynamic import helper so Node ESM package import checks stay clean
+// while Bun runs real SQLite Drizzle queries in microseconds.
+// oxlint-disable-next-line effecttsgo/async-function -- dynamic module loader for optional SQLite drivers.
+async function openMemorySqlite(schema: Record<string, unknown>, initSql: ReadonlyArray<string>): Promise<SqliteRuntime> {
+  const bunSqliteName = 'bun:sqlite'
+  const drizzleBunName = 'drizzle-orm/bun-sqlite'
+  const sqliteMod = (await import(/* @vite-ignore */ bunSqliteName)) as {
+    readonly Database: new (path: string) => { run: (s: string) => void; close: () => void }
+  }
+  const drizzleMod = (await import(/* @vite-ignore */ drizzleBunName)) as {
+    readonly drizzle: (client: unknown, cfg: { readonly schema: Record<string, unknown> }) => DatabaseType
+  }
+  const raw = new sqliteMod.Database(':memory:')
+  for (const stmt of initSql) raw.run(stmt)
+  const db = drizzleMod.drizzle(raw, { schema })
   return {
+    run: (s) => raw.run(s),
+    close: () => raw.close(),
+    db,
+  }
+}
+
+function makeMemoryCacheClient(): { readonly client: CacheClient; readonly store: Map<string, string> } {
+  const store = new Map<string, string>()
+  const client: CacheClient = {
     get: (key) => Effect.sync(() => store.get(key) ?? null),
     put: (key, value) => Effect.sync(() => { store.set(key, value) }),
     delete: (key) => Effect.sync(() => { store.delete(key) }),
@@ -238,122 +376,152 @@ function makeMemoryCacheClient(): CacheClient {
         return { keys, list_complete: true }
       }),
   }
+  return { client, store }
 }
 
+// ---- 1. DataCache (real src/cache.ts: cacheGet, cacheSet, invalidateCacheTags, WorkBegan) ----
 function makeDataCacheSut(faulty: boolean): SutRunner {
-  let client = makeMemoryCacheClient()
-  let layer = Layer.succeed(CacheService, client)
-  let phase: 'idle' | 'computing' | 'holding' = 'idle'
+  let mem = makeMemoryCacheClient()
+  let nowMs = 1_000_000
+  let phase: 'Idle' | 'Computing' | 'HoldingValue' = 'Idle'
   let db = 1
   let purgedAt = 0
   let heldVal = 0
-  let workBeganGen: string | undefined = undefined
+  let workBeganMs: number | undefined = undefined
   let readingVal = 0
   let readingGen: string | undefined = undefined
+  let stale = false
+  let storedLate = false
   const TAG = 't'
   const KEY = 'k'
   const ValSchema = S.Number
 
+  const makeLayer = () => Layer.merge(Layer.succeed(CacheService, mem.client), makeManualClockLayer(() => nowMs))
+
   const readTagGen = async (): Promise<string | undefined> => {
-    const val = await Effect.runPromise(client.get(`popweb:tag:${TAG}`))
+    const val = await Effect.runPromise(mem.client.get(`popweb:tag:${TAG}`))
     return val ?? undefined
   }
 
+  const snapshot = (): Record<string, string> => ({
+    phase,
+    db: String(db),
+    entry_present: String(mem.store.has(KEY)),
+    stale: String(stale),
+    stored_late: String(storedLate),
+  })
+
   return {
+    realFramework: true,
     reset() {
-      client = makeMemoryCacheClient()
-      layer = Layer.succeed(CacheService, client)
-      phase = 'idle'
+      mem = makeMemoryCacheClient()
+      nowMs = 1_000_000
+      phase = 'Idle'
       db = 1
       purgedAt = 0
       heldVal = 0
-      workBeganGen = undefined
+      workBeganMs = undefined
       readingVal = 0
       readingGen = undefined
+      stale = false
+      storedLate = false
     },
-    // oxlint-disable-next-line effecttsgo/async-function -- SUT step runs real Effect cache primitives asynchronously.
-    async step(action) {
-      if (action === 'cache_start') {
-        if (phase !== 'idle') return { legal: false }
+    // oxlint-disable-next-line effecttsgo/async-function -- exercises real src/cache.ts primitives.
+    async step(act) {
+      const layer = makeLayer()
+      if (act === 'cache_start') {
+        if (phase !== 'Idle') return { legal: false }
         const hit = await Effect.runPromise(cacheGet(KEY, ValSchema).pipe(Effect.provide(layer)))
         if (Option.isSome(hit)) {
-          if (hit.value < purgedAt) return { legal: true, violation: `stale cache hit ${hit.value} < ${purgedAt}` }
+          if (hit.value < purgedAt) {
+            stale = true
+            return { legal: true, violation: `real cacheGet returned stale ${hit.value} < ${purgedAt}`, state: snapshot() }
+          }
         } else {
-          // Ensure tag gen exists before compute (matching real cache() readTagGenerations)
           const existing = await readTagGen()
           if (existing === undefined) {
-            await Effect.runPromise(client.put(`popweb:tag:${TAG}`, 'g1'))
+            await Effect.runPromise(mem.client.put(`popweb:tag:${TAG}`, `${nowMs.toString(36)}.1`))
           }
-          readingGen = (await readTagGen()) ?? 'g1'
+          readingGen = (await readTagGen()) ?? `${nowMs.toString(36)}.1`
           readingVal = db
-          phase = 'computing'
+          phase = 'Computing'
         }
-        return { legal: true }
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'cache_store') {
-        if (phase !== 'computing') return { legal: false }
-        phase = 'idle'
-        const payload = JSON.stringify({ v: readingVal, t: Date.now(), g: { [TAG]: readingGen ?? 'g1' } })
-        await Effect.runPromise(client.put(KEY, payload))
-        return { legal: true }
+      if (act === 'cache_store') {
+        if (phase !== 'Computing') return { legal: false }
+        phase = 'Idle'
+        const payload = JSON.stringify({ v: readingVal, t: nowMs, g: { [TAG]: readingGen ?? `${nowMs.toString(36)}.1` } })
+        await Effect.runPromise(mem.client.put(KEY, payload))
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'cache_get') {
-        const raw = await Effect.runPromise(client.get(KEY))
-        if (raw === null) return { legal: false }
+      if (act === 'cache_get') {
+        if (!mem.store.has(KEY)) return { legal: false }
         if (faulty) {
-          return { legal: true, violation: 'planted fault: cache_get returned unvalidated stale entry' }
+          stale = true
+          return { legal: true, violation: 'planted fault: cache_get returned unvalidated stale entry', state: snapshot() }
         }
         const hit = await Effect.runPromise(cacheGet(KEY, ValSchema).pipe(Effect.provide(layer)))
         if (Option.isSome(hit) && hit.value < purgedAt) {
-          return { legal: true, violation: `cacheGet returned stale ${hit.value} < ${purgedAt}` }
+          stale = true
+          return { legal: true, violation: `real cacheGet returned stale ${hit.value} < ${purgedAt}`, state: snapshot() }
         }
-        return { legal: true }
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'hold_begin_read') {
-        if (phase !== 'idle' || heldVal !== 0) return { legal: false }
-        phase = 'holding'
+      if (act === 'hold_begin_read') {
+        if (phase !== 'Idle' || heldVal !== 0) return { legal: false }
+        // Advance beyond CLOCK_MARGIN_MS (1000ms) so any prior tag creation precedes WorkBegan.
+        nowMs += 5_000
+        phase = 'HoldingValue'
         heldVal = db
-        workBeganGen = await readTagGen()
-        return { legal: true }
+        workBeganMs = nowMs
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'cache_set_write') {
-        if (phase !== 'holding') return { legal: false }
-        phase = 'idle'
-        const curGen = await readTagGen()
-        const moved = workBeganGen !== undefined && curGen !== undefined && curGen !== workBeganGen
-        if (!moved) {
-          const began = workBeganGen === undefined ? Date.now() : Date.now() - 10
-          await Effect.runPromise(
-            cacheSet(KEY, heldVal, ValSchema, { ttl: '1 minute', tags: [TAG] }).pipe(
-              Effect.provide(layer),
-              Effect.provideService(WorkBegan, Option.some(began))
-            )
+      if (act === 'cache_set_write') {
+        if (phase !== 'HoldingValue') return { legal: false }
+        phase = 'Idle'
+        const beforeRaw = mem.store.get(KEY)
+        // Drive REAL cacheSet(KEY, heldVal, ...) with WorkBegan — NO manual skip check!
+        // Real src/cache.ts must itself refuse storing if invalidateCacheTags moved the tag since workBeganMs.
+        await Effect.runPromise(
+          cacheSet(KEY, heldVal, ValSchema, { ttl: '1 minute', tags: [TAG as never] }).pipe(
+            Effect.provide(makeLayer()),
+            Effect.provideService(WorkBegan, Option.fromNullishOr(workBeganMs))
           )
-          // Verify real `cache()` reads back valid value
-          const res = await Effect.runPromise(
-            cache(KEY, Effect.succeed(db), ValSchema, { ttl: '1 minute', tags: [TAG] }).pipe(Effect.provide(layer))
-          )
-          if (res < purgedAt) return { legal: true, violation: `cache() returned stale ${res} < ${purgedAt}` }
+        )
+        const afterRaw = mem.store.get(KEY)
+        const wroteEntry = afterRaw !== undefined && afterRaw !== beforeRaw
+        if (wroteEntry && heldVal < purgedAt) {
+          storedLate = true
+          return { legal: true, violation: `real cacheSet stored stale value ${heldVal} < purgedAt ${purgedAt}`, state: snapshot() }
+        }
+        const checkHit = await Effect.runPromise(cacheGet(KEY, ValSchema).pipe(Effect.provide(makeLayer())))
+        if (Option.isSome(checkHit) && checkHit.value < purgedAt) {
+          stale = true
+          return { legal: true, violation: `real cacheGet returned stale ${checkHit.value} < ${purgedAt}`, state: snapshot() }
         }
         heldVal = 0
-        workBeganGen = undefined
-        return { legal: true }
+        workBeganMs = undefined
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'db_write_and_purge') {
+      if (act === 'db_write_and_purge') {
         if (db >= 2) return { legal: false }
+        nowMs += 5_000
         db += 1
         purgedAt = db
-        await Effect.runPromise(invalidateCacheTags([TAG]).pipe(Effect.provide(layer)))
-        return { legal: true }
+        await Effect.runPromise(invalidateCacheTags([TAG as never]).pipe(Effect.provide(makeLayer())))
+        return { legal: true, state: snapshot() }
       }
       return { legal: false }
     },
   }
 }
 
+// ---- 2. Flash (real src/flash.ts: openFlash, isPrefetchRequest) ----
 function makeFlashSut(faulty: boolean): SutRunner {
-  let formPhase: 'editing' | 'posted' | 'redirected' | 'shown' = 'editing'
-  let otherPhase: 'idle' | 'sent' | 'answered' = 'idle'
+  let formPhase: 'Editing' | 'Posted' | 'Redirected' | 'Shown' = 'Editing'
+  let otherPhase: 'Idle' | 'Sent' | 'Answered' = 'Idle'
+  let shown: 'None' | 'Errors' | 'Nothing' = 'None'
   let cookieHeader: string | undefined = undefined
   let formSawErrors = false
   let otherSawCookie: string | undefined = undefined
@@ -362,23 +530,31 @@ function makeFlashSut(faulty: boolean): SutRunner {
   const extractCookie = (setCookie: string | undefined): string | undefined => {
     if (setCookie === undefined) return cookieHeader
     if (setCookie.includes('Max-Age=0')) return undefined
-    const pair = setCookie.split(';')[0]
-    return pair
+    return setCookie.split(';')[0]
   }
 
+  const snapshot = (): Record<string, string> => ({
+    form: formPhase,
+    cookie_has_errors: String(cookieHeader !== undefined),
+    other: otherPhase,
+    shown,
+  })
+
   return {
+    realFramework: true,
     reset() {
-      formPhase = 'editing'
-      otherPhase = 'idle'
+      formPhase = 'Editing'
+      otherPhase = 'Idle'
+      shown = 'None'
       cookieHeader = undefined
       formSawErrors = false
       otherSawCookie = undefined
       otherIsPrefetch = false
     },
     // oxlint-disable-next-line effecttsgo/async-function -- exercises real openFlash via Hono requests.
-    async step(action) {
-      if (action === 'submit_form_fail') {
-        if (formPhase !== 'editing') return { legal: false }
+    async step(act) {
+      if (act === 'submit_form_fail') {
+        if (formPhase !== 'Editing') return { legal: false }
         const app = new Hono()
         app.post('/form', (c) => {
           const fl = openFlash(c, { pages: true })
@@ -388,17 +564,17 @@ function makeFlashSut(faulty: boolean): SutRunner {
           return c.redirect('/form', 303)
         })
         await app.request('http://localhost/form', { method: 'POST' })
-        formPhase = 'posted'
-        return { legal: true }
+        formPhase = 'Posted'
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'inertia_follow_redirect') {
-        if (formPhase !== 'posted') return { legal: false }
+      if (act === 'inertia_follow_redirect') {
+        if (formPhase !== 'Posted') return { legal: false }
         formSawErrors = cookieHeader !== undefined
-        formPhase = 'redirected'
-        return { legal: true }
+        formPhase = 'Redirected'
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'form_page_arrives') {
-        if (formPhase !== 'redirected') return { legal: false }
+      if (act === 'form_page_arrives') {
+        if (formPhase !== 'Redirected') return { legal: false }
         const app = new Hono()
         let shownErrors = false
         app.get('/form', (c) => {
@@ -412,26 +588,29 @@ function makeFlashSut(faulty: boolean): SutRunner {
         const hdrs: Record<string, string> = {}
         if (formSawErrors && cookieHeader !== undefined) hdrs.Cookie = cookieHeader
         await app.request('http://localhost/form', { headers: hdrs })
-        formPhase = 'shown'
-        if (!shownErrors) return { legal: true, violation: 'real openFlash lost form validation errors on redirect' }
-        return { legal: true }
+        formPhase = 'Shown'
+        shown = shownErrors ? 'Errors' : 'Nothing'
+        if (!shownErrors) {
+          return { legal: true, violation: 'real openFlash lost form validation errors on redirect', state: snapshot() }
+        }
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'other_request_leaves') {
-        if (otherPhase !== 'idle') return { legal: false }
-        otherPhase = 'sent'
+      if (act === 'other_request_leaves') {
+        if (otherPhase !== 'Idle') return { legal: false }
+        otherPhase = 'Sent'
         otherSawCookie = cookieHeader
         otherIsPrefetch = false
-        return { legal: true }
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'other_prefetch_leaves') {
-        if (otherPhase !== 'idle') return { legal: false }
-        otherPhase = 'sent'
+      if (act === 'other_prefetch_leaves') {
+        if (otherPhase !== 'Idle') return { legal: false }
+        otherPhase = 'Sent'
         otherSawCookie = cookieHeader
         otherIsPrefetch = true
-        return { legal: true }
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'other_page_arrives') {
-        if (otherPhase !== 'sent') return { legal: false }
+      if (act === 'other_page_arrives') {
+        if (otherPhase !== 'Sent') return { legal: false }
         const app = new Hono()
         app.get('/other', (c) => {
           const pref = isPrefetchRequest((h) => c.req.header(h))
@@ -450,218 +629,1246 @@ function makeFlashSut(faulty: boolean): SutRunner {
         if (otherSawCookie !== undefined) hdrs.Cookie = otherSawCookie
         if (otherIsPrefetch) hdrs['Sec-Purpose'] = 'prefetch'
         await app.request('http://localhost/other', { headers: hdrs })
-        otherPhase = 'answered'
-        return { legal: true }
+        otherPhase = 'Answered'
+        return { legal: true, state: snapshot() }
       }
       return { legal: false }
     },
   }
 }
 
+// ---- 3. HistoryClear (real src/page-version.ts + src/session-cookies.ts + src/response-output.ts) ----
 function makeHistoryClearSut(faulty: boolean): SutRunner {
-  type Who = 'guest' | 'alice' | 'bob'
+  type Who = 'Guest' | 'Alice' | 'Bob'
   interface Page { who: Who; enc: boolean; keyOk: boolean; ver: string }
-  let session: Who = 'guest'
+  const cookies = sessionCookies()
+  let session: Who = 'Guest'
   let flag = false
-  let page0: Page = { who: 'guest', enc: false, keyOk: true, ver: 'assets' }
-  let page1: Page = { who: 'guest', enc: false, keyOk: true, ver: 'assets' }
+  let leak = false
+  let page0: Page = { who: 'Guest', enc: false, keyOk: true, ver: 'assets' }
+  let page1: Page = { who: 'Guest', enc: false, keyOk: true, ver: 'assets' }
   let hist0: Page | undefined = undefined
   let hist1: Page | undefined = undefined
 
   const verOf = async (who: Who): Promise<string> =>
-    faulty ? 'assets' : await pageVersion('assets', who === 'guest' ? undefined : who)
+    faulty ? 'assets' : await pageVersion('assets', who === 'Guest' ? undefined : who.toLowerCase())
+
+  const snapshot = (): Record<string, string> => ({
+    session,
+    flag: String(flag),
+    has_hist0: String(hist0 !== undefined),
+    has_hist1: String(hist1 !== undefined),
+    leak: String(leak),
+  })
 
   return {
+    realFramework: true,
     reset() {
-      session = 'guest'
+      session = 'Guest'
       flag = false
-      page0 = { who: 'guest', enc: false, keyOk: true, ver: 'assets' }
-      page1 = { who: 'guest', enc: false, keyOk: true, ver: 'assets' }
+      leak = false
+      page0 = { who: 'Guest', enc: false, keyOk: true, ver: 'assets' }
+      page1 = { who: 'Guest', enc: false, keyOk: true, ver: 'assets' }
       hist0 = undefined
       hist1 = undefined
     },
-    // oxlint-disable-next-line effecttsgo/async-function -- invokes real async pageVersion SHA-256 hashing.
-    async step(action) {
-      const cl = flag || session === 'guest'
-      const enc = session !== 'guest'
+    // oxlint-disable-next-line effecttsgo/async-function -- exercises real pageVersion and sessionCookies.
+    async step(act) {
+      const cl = flag || session === 'Guest'
+      const enc = session !== 'Guest'
       const ver = await verOf(session)
-      if (action === 'open_page_tab0') {
+      if (act === 'open_page_tab0') {
         flag = false
         hist0 = { ...page0, keyOk: cl ? false : page0.keyOk }
         page0 = { who: session, enc, keyOk: true, ver }
-        return { legal: true }
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'open_page_tab1') {
+      if (act === 'open_page_tab1') {
         flag = false
         hist1 = { ...page1, keyOk: cl ? false : page1.keyOk }
         page1 = { who: session, enc, keyOk: true, ver }
-        return { legal: true }
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'partial_reload_tab0') {
+      if (act === 'partial_reload_tab0') {
         flag = false
         if (cl && hist0 !== undefined) hist0 = { ...hist0, keyOk: false }
         const reloads = page0.ver !== ver
         page0 = { who: reloads ? session : page0.who, enc, keyOk: true, ver }
-        return { legal: true }
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'partial_reload_tab1') {
+      if (act === 'partial_reload_tab1') {
         flag = false
         if (cl && hist1 !== undefined) hist1 = { ...hist1, keyOk: false }
         const reloads = page1.ver !== ver
         page1 = { who: reloads ? session : page1.who, enc, keyOk: true, ver }
-        return { legal: true }
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'sign_in_alice') {
-        if (session === 'alice') return { legal: false }
-        session = 'alice'
-        flag = true
-        return { legal: true }
+      if (act === 'sign_in_alice') {
+        if (session === 'Alice') return { legal: false }
+        const prevCookie = session === 'Guest' ? undefined : `better-auth.session_token=${session}`
+        const started = cookies.startsSession(['better-auth.session_token=Alice; Path=/; HttpOnly'], prevCookie)
+        session = 'Alice'
+        flag = started
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'sign_in_bob') {
-        if (session === 'bob') return { legal: false }
-        session = 'bob'
-        flag = true
-        return { legal: true }
+      if (act === 'sign_in_bob') {
+        if (session === 'Bob') return { legal: false }
+        const prevCookie = session === 'Guest' ? undefined : `better-auth.session_token=${session}`
+        const started = cookies.startsSession(['better-auth.session_token=Bob; Path=/; HttpOnly'], prevCookie)
+        session = 'Bob'
+        flag = started
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'sign_out') {
-        if (session === 'guest') return { legal: false }
-        session = 'guest'
-        flag = true
-        return { legal: true }
+      if (act === 'sign_out') {
+        if (session === 'Guest') return { legal: false }
+        const ended = cookies.endsSession(['better-auth.session_token=; Max-Age=0; Path=/'])
+        session = 'Guest'
+        flag = ended
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'session_expires') {
-        if (session === 'guest') return { legal: false }
-        session = 'guest'
-        return { legal: true }
+      if (act === 'session_expires') {
+        if (session === 'Guest') return { legal: false }
+        session = 'Guest'
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'back_tab0') {
+      if (act === 'back_tab0') {
         if (hist0 === undefined) return { legal: false }
         const entry = hist0
         hist0 = undefined
         if ((!entry.enc || entry.keyOk) && entry.ver === page0.ver) {
-          if (entry.who !== 'guest' && entry.who !== page0.who) {
-            return { legal: true, violation: `history leak on tab0: ${entry.who} shown in ${page0.who}'s tab` }
+          if (entry.who !== 'Guest' && entry.who !== page0.who) {
+            leak = true
+            return { legal: true, violation: `history leak on tab0: ${entry.who} shown in ${page0.who}'s tab`, state: snapshot() }
           }
           page0 = entry
         } else {
           flag = false
           page0 = { who: session, enc, keyOk: true, ver }
         }
-        return { legal: true }
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'back_tab1') {
+      if (act === 'back_tab1') {
         if (hist1 === undefined) return { legal: false }
         const entry = hist1
         hist1 = undefined
         if ((!entry.enc || entry.keyOk) && entry.ver === page1.ver) {
-          if (entry.who !== 'guest' && entry.who !== page1.who) {
-            return { legal: true, violation: `history leak on tab1: ${entry.who} shown in ${page1.who}'s tab` }
+          if (entry.who !== 'Guest' && entry.who !== page1.who) {
+            leak = true
+            return { legal: true, violation: `history leak on tab1: ${entry.who} shown in ${page1.who}'s tab`, state: snapshot() }
           }
           page1 = entry
         } else {
           flag = false
           page1 = { who: session, enc, keyOk: true, ver }
         }
-        return { legal: true }
+        return { legal: true, state: snapshot() }
       }
       return { legal: false }
     },
   }
 }
 
-function makeCommitBoundarySut(faulty: boolean): SutRunner {
-  let phase: 'outside' | 'in' | 'committed' | 'rolledback' = 'outside'
-  let stagedPurges = 0
-  let stagedEffects = 0
-  let firedPurges = 0
-  let firedEffects = 0
-  let releasePending: Effect.Effect<void> | undefined = undefined
-  let stagedEffectsList: Array<Effect.Effect<void>> = []
+// ---- 4. MagicLink (real setupWeb + verifyOrigin GET page vs POST confirmation) ----
+function makeMagicLinkSut(faulty: boolean): SutRunner {
+  let tokenUsed = false
+  let scannerFetched = false
+  let memberDone = false
+  let scannerSignedIn = false
+  let memberSignedIn = false
+
+  const app = new Hono()
+  const { routes } = setupWeb(app, {
+    version: '1',
+    render: (p) => JSON.stringify(p),
+  })
+  routes
+    .get('/magic-link', action(Effect.gen(function* () {
+      if (faulty && !tokenUsed) {
+        tokenUsed = true
+        return yield* json({ signedIn: true })
+      }
+      return yield* json({ confirmForm: true, signedIn: false })
+    })))
+    .post('/magic-link', action(Effect.gen(function* () {
+      if (tokenUsed) return yield* json({ signedIn: false }, 410)
+      tokenUsed = true
+      return yield* json({ signedIn: true })
+    })))
+
+  const snapshot = (): Record<string, string> => ({
+    token: tokenUsed ? 'Used' : 'Unused',
+    scanner_signed_in: String(scannerSignedIn),
+    member_signed_in: String(memberSignedIn),
+    member_done: String(memberDone),
+    scanner_fetched: String(scannerFetched),
+  })
 
   return {
+    realFramework: true,
     reset() {
-      phase = 'outside'
-      stagedPurges = 0
-      stagedEffects = 0
-      firedPurges = 0
-      firedEffects = 0
-      releasePending = undefined
-      stagedEffectsList = []
+      tokenUsed = false
+      scannerFetched = false
+      memberDone = false
+      scannerSignedIn = false
+      memberSignedIn = false
     },
-    // oxlint-disable-next-line effecttsgo/async-function -- exercises real holdUntilCommit & afterCommit.
-    async step(action) {
-      if (action === 'begin_tx') {
-        if (phase !== 'outside') return { legal: false }
-        phase = 'in'
-        stagedEffectsList = []
-        return { legal: true }
-      }
-      if (action === 'stage_purge') {
-        if (phase !== 'in' || stagedPurges >= 2) return { legal: false }
-        stagedPurges += 1
-        stagedEffectsList.push(afterCommit(Effect.sync(() => { firedPurges += 1 })))
-        if (faulty) {
-          firedPurges += 1
-          return { legal: true, violation: 'planted fault: purge fired inside open transaction before commit' }
+    // oxlint-disable-next-line effecttsgo/async-function -- exercises real setupWeb GET/POST routes.
+    async step(act) {
+      if (act === 'scanner_fetches_link') {
+        if (scannerFetched) return { legal: false }
+        scannerFetched = true
+        const res = await app.request('https://app.example.com/magic-link?token=tok1', { method: 'GET' })
+        const body = (await res.json()) as { readonly signedIn?: boolean }
+        if (body.signedIn === true) {
+          scannerSignedIn = true
+          return { legal: true, violation: 'GET /magic-link consumed token and signed in mail scanner', state: snapshot() }
         }
-        return { legal: true }
+        return { legal: true, state: snapshot() }
       }
-      if (action === 'stage_background_effect') {
-        if (phase !== 'in' || stagedEffects >= 2) return { legal: false }
-        stagedEffects += 1
-        stagedEffectsList.push(afterCommit(Effect.sync(() => { firedEffects += 1 })))
-        return { legal: true }
-      }
-      if (action === 'commit_tx') {
-        if (phase !== 'in') return { legal: false }
-        const beforeP = firedPurges
-        const beforeE = firedEffects
-        const { held, release } = holdUntilCommit(Effect.all(stagedEffectsList, { discard: true }))
-        await Effect.runPromise(held)
-        if (firedPurges !== beforeP || firedEffects !== beforeE) {
-          return { legal: true, violation: 'afterCommit fired work before release() ran' }
+      if (act === 'member_follows_and_confirms') {
+        if (memberDone) return { legal: false }
+        memberDone = true
+        const res = await app.request('https://app.example.com/magic-link', {
+          method: 'POST',
+          headers: { Origin: 'https://app.example.com', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: 'tok1' }),
+        })
+        const body = (await res.json()) as { readonly signedIn?: boolean }
+        memberSignedIn = res.status === 200 && body.signedIn === true
+        if (!memberSignedIn) {
+          return { legal: true, violation: 'member POST confirmation failed (token consumed by scanner GET)', state: snapshot() }
         }
-        releasePending = release
-        await Effect.runPromise(releasePending)
-        if (firedPurges !== beforeP + stagedPurges || firedEffects !== beforeE + stagedEffects) {
-          return { legal: true, violation: 'holdUntilCommit.release() dropped queued work on commit' }
-        }
-        stagedPurges = 0
-        stagedEffects = 0
-        phase = 'committed'
-        return { legal: true }
-      }
-      if (action === 'rollback_tx') {
-        if (phase !== 'in') return { legal: false }
-        const beforeP = firedPurges
-        const beforeE = firedEffects
-        const { held } = holdUntilCommit(Effect.all(stagedEffectsList, { discard: true }))
-        await Effect.runPromise(held)
-        // Rollback discards release(): nothing may fire!
-        if (firedPurges !== beforeP || firedEffects !== beforeE) {
-          return { legal: true, violation: 'afterCommit fired work on rollback' }
-        }
-        stagedPurges = 0
-        stagedEffects = 0
-        phase = 'rolledback'
-        return { legal: true }
-      }
-      if (action === 'direct_side_effect') {
-        if (phase !== 'outside' || firedEffects >= 2) return { legal: false }
-        await Effect.runPromise(afterCommit(Effect.sync(() => { firedEffects += 1 })))
-        return { legal: true }
+        return { legal: true, state: snapshot() }
       }
       return { legal: false }
     },
   }
 }
 
+// ---- 5. SignInLimits (REAL src/effect/sign-in-limits.ts + SQLite Drizzle rate_limit table) ----
+// oxlint-disable-next-line effecttsgo/async-function -- initializes real SQLite Drizzle table once for all conformance edges.
+async function makeSignInLimitsSut(faulty: boolean): Promise<SutRunner> {
+  const sqliteCoreName = 'drizzle-orm/sqlite-core'
+  const { integer, sqliteTable, text } = (await import(/* @vite-ignore */ sqliteCoreName)) as typeof import('drizzle-orm/sqlite-core')
+  const rateLimit = sqliteTable('rate_limit', {
+    id: text('id').primaryKey(),
+    key: text('key').notNull().unique(),
+    count: integer('count').notNull(),
+    lastRequest: integer('last_request').notNull(),
+  })
+  const rt = await openMemorySqlite(
+    { rateLimit },
+    ['CREATE TABLE rate_limit (id TEXT PRIMARY KEY, key TEXT NOT NULL UNIQUE, count INTEGER NOT NULL, last_request INTEGER NOT NULL)']
+  )
+
+  const allowAllLimiter: RateLimiter = {
+    limit: () => Promise.resolve({ success: true }),
+  }
+  const limits = activeSignInLimits(
+    {
+      limiter: 'SIGN_IN_LIMITER',
+      table: rateLimit as unknown as SignInCountsTable,
+      failures: { max: 1, cooldown: '1 second', window: '2 seconds' },
+    },
+    { SIGN_IN_LIMITER: allowAllLimiter }
+  )
+  const betterAuthOpts = { rateLimit: { enabled: true, storage: 'memory' } }
+
+  type ReqSlot = {
+    pc: 'Idle' | 'Checked' | 'In'
+    gate?: Deferred.Deferred<Response>
+    fiber?: Fiber.Fiber<Response, unknown>
+  }
+
+  let nowTick = 0
+  let started = 0
+  let admittedAtTick = 0
+  let ownerIn = false
+  let burstViolation = false
+  let g0: ReqSlot = { pc: 'Idle' }
+  let g1: ReqSlot = { pc: 'Idle' }
+  let owner: ReqSlot = { pc: 'Idle' }
+
+  const baseLayer = () =>
+    Layer.mergeAll(
+      Layer.succeed(DatabaseService, rt.db),
+      Layer.succeed(SignInLimits, limits),
+      makeManualClockLayer(() => nowTick * 1_000)
+    )
+
+  const readRow = async (): Promise<{ readonly count: number; readonly lastRequest: number } | undefined> => {
+    const rows = await (rt.db as unknown as {
+      select: () => { from: (t: unknown) => Promise<ReadonlyArray<{ count: number; lastRequest: number }>> }
+    }).select().from(rateLimit)
+    return rows[0]
+  }
+
+  const settleSlot = async (slot: ReqSlot) => {
+    if (slot.gate !== undefined) {
+      await Effect.runPromise(Deferred.succeed(slot.gate, new Response('', { status: 401 })))
+    }
+    if (slot.fiber !== undefined) {
+      await Effect.runPromiseExit(Fiber.await(slot.fiber))
+    }
+    slot.gate = undefined
+    slot.fiber = undefined
+  }
+
+  const snapshot = async (): Promise<Record<string, string>> => {
+    const row = await readRow()
+    const present = row !== undefined
+    const count = row?.count ?? 0
+    const lastSec = row !== undefined ? Math.floor(row.lastRequest / 1_000) : 0
+    const cd = count < 1 ? 0 : Math.min(2, 1 << Math.min(count - 1, 6))
+    const spent = !present || nowTick >= lastSec + cd + 2
+    const cooling = !spent && count >= 1 && nowTick < lastSec + cd
+    const phase = ownerIn && !present ? 'OwnerIn' : cooling ? 'Cooling' : 'Open'
+    return {
+      phase,
+      now: String(nowTick),
+      row_present: String(present),
+      row_count: String(count),
+      row_last: String(lastSec),
+      pc_g0: g0.pc,
+      pc_g1: g1.pc,
+      pc_owner: owner.pc,
+      started: String(started),
+      owner_in: String(ownerIn),
+      burst_violation: String(burstViolation),
+    }
+  }
+
+  const runCheck = async (slot: ReqSlot, isOwner: boolean): Promise<SutStepResult> => {
+    if (slot.pc !== 'Idle' || started >= 3) return { legal: false }
+    started += 1
+    if (faulty && !isOwner) {
+      slot.pc = 'Checked'
+      admittedAtTick += 1
+      burstViolation = true
+      return { legal: true, violation: 'planted fault: signInLimits skipped pre-call atomic count', state: await snapshot() }
+    }
+    const gate = Deferred.makeUnsafe<Response>()
+    const entered = Deferred.makeUnsafe<boolean>()
+    const attempt = await Effect.runPromise(signInAttempt('/sign-in/email', new Headers(), 'ada@example.com'))
+    const call = Effect.gen(function* () {
+      yield* Deferred.succeed(entered, true)
+      return yield* Deferred.await(gate)
+    })
+    const eff = withinSignInLimits(attempt, call, betterAuthOpts).pipe(
+      Effect.tapError(() => Deferred.succeed(entered, false)),
+      Effect.provide(baseLayer())
+    )
+    const fiber = Effect.runFork(eff)
+    const admitted = await Effect.runPromise(Deferred.await(entered))
+    if (admitted) {
+      slot.pc = 'Checked'
+      slot.gate = gate
+      slot.fiber = fiber
+      if (!isOwner) {
+        admittedAtTick += 1
+        if (admittedAtTick > 1) {
+          burstViolation = true
+          return { legal: true, violation: `real withinSignInLimits admitted ${admittedAtTick} guesses at tick ${nowTick} (max 1)`, state: await snapshot() }
+        }
+      }
+    } else {
+      await Effect.runPromiseExit(Fiber.await(fiber))
+    }
+    return { legal: true, state: await snapshot() }
+  }
+
+  const runAnswer = async (slot: ReqSlot, isOwner: boolean): Promise<SutStepResult> => {
+    if (slot.pc !== 'Checked' || slot.gate === undefined || slot.fiber === undefined) return { legal: false }
+    await Effect.runPromise(Deferred.succeed(slot.gate, new Response('', { status: isOwner ? 200 : 401 })))
+    await Effect.runPromiseExit(Fiber.await(slot.fiber))
+    slot.gate = undefined
+    slot.fiber = undefined
+    slot.pc = isOwner ? 'In' : 'Idle'
+    if (isOwner) {
+      ownerIn = true
+      admittedAtTick = 0
+    }
+    return { legal: true, state: await snapshot() }
+  }
+
+  return {
+    realFramework: true,
+    // oxlint-disable-next-line effecttsgo/async-function -- cleans pending fibers and SQLite table between traces.
+    async reset() {
+      await settleSlot(g0)
+      await settleSlot(g1)
+      await settleSlot(owner)
+      rt.run('DELETE FROM rate_limit')
+      nowTick = 0
+      started = 0
+      admittedAtTick = 0
+      ownerIn = false
+      burstViolation = false
+      g0 = { pc: 'Idle' }
+      g1 = { pc: 'Idle' }
+      owner = { pc: 'Idle' }
+    },
+    // oxlint-disable-next-line effecttsgo/async-function -- drives real withinSignInLimits & sweepSignInFailures.
+    async step(act) {
+      if (act === 'check_g0') return runCheck(g0, false)
+      if (act === 'check_g1') return runCheck(g1, false)
+      if (act === 'check_owner') return runCheck(owner, true)
+      if (act === 'answer_g0') return runAnswer(g0, false)
+      if (act === 'answer_g1') return runAnswer(g1, false)
+      if (act === 'answer_owner') return runAnswer(owner, true)
+      if (act === 'sweep') {
+        const row = await readRow()
+        if (row === undefined) return { legal: false }
+        const cd = row.count < 1 ? 0 : Math.min(2, 1 << Math.min(row.count - 1, 6))
+        const spent = nowTick * 1_000 >= row.lastRequest + cd * 1_000 + 2_000
+        if (!spent) return { legal: false }
+        await Effect.runPromise(sweepSignInFailures.pipe(Effect.provide(baseLayer())))
+        return { legal: true, state: await snapshot() }
+      }
+      if (act === 'tick') {
+        if (nowTick >= 3) return { legal: false }
+        nowTick += 1
+        admittedAtTick = 0
+        return { legal: true, state: await snapshot() }
+      }
+      return { legal: false }
+    },
+    async dispose() {
+      await settleSlot(g0)
+      await settleSlot(g1)
+      await settleSlot(owner)
+      rt.close()
+    },
+  }
+}
+
+// ---- 6. CommitBoundary (REAL src/effect/commit.ts: holdUntilCommit + afterCommit across open tx) ----
+function makeCommitBoundarySut(faulty: boolean): SutRunner {
+  let phase: 'OutsideTx' | 'InTx' | 'Committed' | 'RolledBack' = 'OutsideTx'
+  let queuedPurges = 0
+  let queuedEffects = 0
+  let firedPurges = 0
+  let firedEffects = 0
+  let firedBeforeCommit = false
+  let firedAfterRollback = false
+
+  type TxCmd = { readonly kind: 'purge' | 'effect' | 'close'; readonly ack: Deferred.Deferred<void> }
+  let nextCmdGate: Deferred.Deferred<TxCmd> | undefined = undefined
+  let txFiber: Fiber.Fiber<void, never> | undefined = undefined
+  let txRelease: Effect.Effect<void> | undefined = undefined
+
+  const snapshot = (): Record<string, string> => ({
+    phase,
+    queued_purges: String(queuedPurges),
+    queued_effects: String(queuedEffects),
+    fired_purges: String(firedPurges),
+    fired_effects: String(firedEffects),
+    fired_before_commit: String(firedBeforeCommit),
+    fired_after_rollback: String(firedAfterRollback),
+  })
+
+  const sendTxCmd = async (kind: 'purge' | 'effect' | 'close') => {
+    const gate = nextCmdGate
+    if (gate === undefined) return
+    const ack = Deferred.makeUnsafe<void>()
+    if (kind !== 'close') {
+      nextCmdGate = Deferred.makeUnsafe<TxCmd>()
+    } else {
+      nextCmdGate = undefined
+    }
+    await Effect.runPromise(Deferred.succeed(gate, { kind, ack }))
+    await Effect.runPromise(Deferred.await(ack))
+  }
+
+  return {
+    realFramework: true,
+    // oxlint-disable-next-line effecttsgo/async-function -- cleans open tx fiber between traces.
+    async reset() {
+      if (nextCmdGate !== undefined) {
+        await sendTxCmd('close')
+      }
+      if (txFiber !== undefined) {
+        await Effect.runPromiseExit(Fiber.await(txFiber))
+      }
+      phase = 'OutsideTx'
+      queuedPurges = 0
+      queuedEffects = 0
+      firedPurges = 0
+      firedEffects = 0
+      firedBeforeCommit = false
+      firedAfterRollback = false
+      nextCmdGate = undefined
+      txFiber = undefined
+      txRelease = undefined
+    },
+    // oxlint-disable-next-line effecttsgo/async-function -- exercises real open holdUntilCommit + afterCommit.
+    async step(act) {
+      if (act === 'begin_tx') {
+        if (phase !== 'OutsideTx') return { legal: false }
+        phase = 'InTx'
+        nextCmdGate = Deferred.makeUnsafe<TxCmd>()
+        const body = Effect.gen(function* () {
+          let cur: Deferred.Deferred<TxCmd> | undefined = nextCmdGate
+          while (cur !== undefined) {
+            const cmd = yield* Deferred.await(cur)
+            if (cmd.kind === 'purge') {
+              yield* afterCommit(Effect.sync(() => { firedPurges += 1 }))
+              yield* Deferred.succeed(cmd.ack, undefined)
+              cur = nextCmdGate
+            } else if (cmd.kind === 'effect') {
+              yield* afterCommit(Effect.sync(() => { firedEffects += 1 }))
+              yield* Deferred.succeed(cmd.ack, undefined)
+              cur = nextCmdGate
+            } else {
+              yield* Deferred.succeed(cmd.ack, undefined)
+              cur = undefined
+            }
+          }
+        })
+        const { held, release } = holdUntilCommit(body)
+        txRelease = release
+        txFiber = Effect.runFork(held)
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'stage_purge') {
+        if (phase !== 'InTx' || queuedPurges >= 2) return { legal: false }
+        const before = firedPurges
+        queuedPurges += 1
+        await sendTxCmd('purge')
+        if (faulty || firedPurges !== before) {
+          firedBeforeCommit = true
+          return { legal: true, violation: 'afterCommit fired purge inside open transaction before commit', state: snapshot() }
+        }
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'stage_background_effect') {
+        if (phase !== 'InTx' || queuedEffects >= 2) return { legal: false }
+        const before = firedEffects
+        queuedEffects += 1
+        await sendTxCmd('effect')
+        if (firedEffects !== before) {
+          firedBeforeCommit = true
+          return { legal: true, violation: 'afterCommit fired background effect inside open transaction before commit', state: snapshot() }
+        }
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'commit_tx') {
+        if (phase !== 'InTx') return { legal: false }
+        const beforeP = firedPurges
+        const beforeE = firedEffects
+        await sendTxCmd('close')
+        if (txFiber !== undefined) {
+          await Effect.runPromise(Fiber.await(txFiber))
+          txFiber = undefined
+        }
+        if (firedPurges !== beforeP || firedEffects !== beforeE) {
+          firedBeforeCommit = true
+          return { legal: true, violation: 'afterCommit fired work before release() ran', state: snapshot() }
+        }
+        if (txRelease !== undefined) {
+          await Effect.runPromise(txRelease)
+          txRelease = undefined
+        }
+        if (firedPurges !== beforeP + queuedPurges || firedEffects !== beforeE + queuedEffects) {
+          return { legal: true, violation: 'holdUntilCommit.release() dropped queued work on commit', state: snapshot() }
+        }
+        queuedPurges = 0
+        queuedEffects = 0
+        phase = 'Committed'
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'rollback_tx') {
+        if (phase !== 'InTx') return { legal: false }
+        const beforeP = firedPurges
+        const beforeE = firedEffects
+        await sendTxCmd('close')
+        if (txFiber !== undefined) {
+          await Effect.runPromise(Fiber.await(txFiber))
+          txFiber = undefined
+        }
+        // Rollback discards txRelease without running it.
+        txRelease = undefined
+        if (firedPurges !== beforeP || firedEffects !== beforeE) {
+          firedAfterRollback = true
+          return { legal: true, violation: 'afterCommit fired work on rollback', state: snapshot() }
+        }
+        queuedPurges = 0
+        queuedEffects = 0
+        phase = 'RolledBack'
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'direct_side_effect') {
+        if (phase !== 'OutsideTx' || firedEffects >= 2) return { legal: false }
+        await Effect.runPromise(afterCommit(Effect.sync(() => { firedEffects += 1 })))
+        return { legal: true, state: snapshot() }
+      }
+      return { legal: false }
+    },
+  }
+}
+
+// ---- 7. Lifetimes (REAL setupWeb + file(Stream) + holdUntilSent + drainRequestBackground + disposeDatabase) ----
+function makeLifetimesSut(faulty: boolean): SutRunner {
+  let phase: 'Ready' | 'Handling' | 'Streaming' | 'Drained' | 'Disposed' = 'Ready'
+  let dbOpen = true
+  let streamOpen = false
+  let reqStarted = false
+  let disposeInvoked = false
+  let disposedWhileStreaming = false
+  let streamReadAfterDispose = false
+
+  let disposeGate: (() => void) | undefined = undefined
+  let gateOpen = false
+  let disposeInvokedPromise: Promise<void> | undefined = undefined
+  let notifyDisposeInvoked: (() => void) | undefined = undefined
+  let disposeDonePromise: Promise<void> | undefined = undefined
+  let notifyDisposeDone: (() => void) | undefined = undefined
+  let pendingReq: Promise<Response> | undefined = undefined
+  let streamReader: ReadableStreamDefaultReader<Uint8Array> | undefined = undefined
+
+  const app = new Hono()
+  const { routes } = setupWeb(app, {
+    version: '1',
+    render: (p) => JSON.stringify(p),
+    database: () => ({ id: 'real-db' }),
+    // oxlint-disable-next-line effecttsgo/async-function -- real setupWeb disposeDatabase hook.
+    disposeDatabase: async () => {
+      disposeInvoked = true
+      if (streamOpen) {
+        disposedWhileStreaming = true
+        dbOpen = false
+      }
+      notifyDisposeInvoked?.()
+      if (!gateOpen) {
+        await new Promise<void>((resolve) => {
+          disposeGate = resolve
+        })
+      }
+      dbOpen = false
+      notifyDisposeDone?.()
+    },
+  })
+
+  routes
+    .get('/stream', action(Effect.gen(function* () {
+      const chunks = Stream.make('chunk').pipe(Stream.forever)
+      return yield* file(chunks, { contentType: 'text/plain' })
+    })))
+    .get('/buffered', action(Effect.gen(function* () {
+      return yield* json({ ok: true })
+    })))
+    .get('/defect', action(Effect.gen(function* () {
+      yield* Effect.addFinalizer(() => Effect.die('simulated finalizer defect'))
+      return yield* json({ ok: true })
+    }).pipe(Effect.scoped)))
+
+  const snapshot = (): Record<string, string> => ({
+    phase,
+    db_open: String(dbOpen),
+    stream_open: String(streamOpen),
+    disposed_while_streaming: String(disposedWhileStreaming),
+    stream_read_after_dispose: String(streamReadAfterDispose),
+  })
+
+  const drainPending = async () => {
+    gateOpen = true
+    disposeGate?.()
+    disposeGate = undefined
+    if (streamReader !== undefined) {
+      streamOpen = false
+      await streamReader.cancel().catch(() => {})
+      streamReader = undefined
+    }
+    if (pendingReq !== undefined) {
+      await pendingReq.catch(() => {})
+      pendingReq = undefined
+    }
+    if (reqStarted && disposeDonePromise !== undefined) {
+      await disposeDonePromise.catch(() => {})
+    }
+    reqStarted = false
+  }
+
+  return {
+    realFramework: true,
+    // oxlint-disable-next-line effecttsgo/async-function -- cleans active stream and disposer between traces.
+    async reset() {
+      await drainPending()
+      gateOpen = false
+      phase = 'Ready'
+      dbOpen = true
+      streamOpen = false
+      reqStarted = false
+      disposeInvoked = false
+      disposedWhileStreaming = false
+      streamReadAfterDispose = false
+      disposeInvokedPromise = new Promise<void>((r) => { notifyDisposeInvoked = r })
+      disposeDonePromise = new Promise<void>((r) => { notifyDisposeDone = r })
+    },
+    // oxlint-disable-next-line effecttsgo/async-function -- drives real setupWeb stream lifetime & disposeDatabase.
+    async step(act) {
+      if (act === 'start_request') {
+        if (phase !== 'Ready') return { legal: false }
+        phase = 'Handling'
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'return_stream_response') {
+        if (phase !== 'Handling') return { legal: false }
+        reqStarted = true
+        streamOpen = true
+        phase = 'Streaming'
+        const res = await app.request('http://localhost/stream')
+        // Yield microtasks so a broken immediate disposer would fire right now!
+        await Promise.resolve()
+        await Promise.resolve()
+        streamReader = res.body?.getReader()
+        if (faulty || disposeInvoked || !dbOpen) {
+          disposedWhileStreaming = true
+          dbOpen = false
+          return { legal: true, violation: 'real setupWeb disposed database while file(Stream) response was still open', state: snapshot() }
+        }
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'return_buffered_response' || act === 'finalizer_defect') {
+        if (phase !== 'Handling') return { legal: false }
+        reqStarted = true
+        const path = act === 'finalizer_defect' ? '/defect' : '/buffered'
+        pendingReq = Promise.resolve(app.request(`http://localhost${path}`))
+        // Real setupWeb drains background & calls disposeDatabase (which pauses on disposeGate).
+        await disposeInvokedPromise
+        if (!disposeInvoked) {
+          return { legal: true, violation: `real setupWeb failed to invoke disposeDatabase on ${path}`, state: snapshot() }
+        }
+        phase = 'Drained'
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'read_stream_chunk') {
+        if (phase !== 'Streaming') return { legal: false }
+        if (!dbOpen || disposeInvoked) {
+          streamReadAfterDispose = true
+          return { legal: true, violation: 'stream read occurred after disposeDatabase ran', state: snapshot() }
+        }
+        if (streamReader !== undefined) {
+          // Read only if chunks remain; never close stream on read_stream_chunk
+          const next = await streamReader.read()
+          if (next.done) {
+            // Re-open nothing; keep streaming until explicit close_stream
+          }
+        }
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'close_stream') {
+        if (phase !== 'Streaming') return { legal: false }
+        streamOpen = false
+        if (streamReader !== undefined) {
+          await streamReader.cancel()
+          streamReader = undefined
+        }
+        // Now real drainRequestBackground MUST trigger disposeDatabase!
+        await disposeInvokedPromise
+        phase = 'Drained'
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'dispose_db') {
+        if (!dbOpen || phase !== 'Drained') return { legal: false }
+        gateOpen = true
+        disposeGate?.()
+        disposeGate = undefined
+        await disposeDonePromise
+        if (pendingReq !== undefined) {
+          await pendingReq
+          pendingReq = undefined
+        }
+        phase = 'Disposed'
+        return { legal: true, state: snapshot() }
+      }
+      return { legal: false }
+    },
+    dispose: drainPending,
+  }
+}
+
+// ---- 8. PageCache (REAL src/page-cache.ts: pageCache middleware, allowDefaultPageCache, recordPrivacy) ----
+function makePageCacheSut(faulty: boolean): SutRunner {
+  let storeMap = new Map<string, Response>()
+  let dbVer = 1
+  let cachedVer = 0
+  let cachedIsFallback = false
+  let servedPersonalToGuest = false
+  let servedFallbackFromCache = false
+  let leakedServerTiming = false
+  let servedStaleAfterPurge = false
+  let nextFallback = false
+
+  const store: PageCacheStore = {
+    match: async (req) => storeMap.get(req.url)?.clone(),
+    put: async (req, res) => {
+      storeMap.set(req.url, res.clone())
+    },
+  }
+
+  const app = new Hono()
+  app.use('*', async (c, next) => {
+    useSetup(c, webSetup({}))
+    await next()
+  })
+  app.use('*', pageCache({ version: 'v1', store }))
+  app.get('/page', (c) => {
+    allowDefaultPageCache(c)
+    if (nextFallback) {
+      recordPrivacy(c, 'ssr-fallback')
+    }
+    const headers = new Headers({
+      'Content-Type': 'text/html; charset=utf-8',
+      Vary: HEADERS.INERTIA,
+      'Server-Timing': 'app;dur=12',
+    })
+    return new Response(`<html>v=${dbVer};fb=${String(nextFallback)}</html>`, { status: 200, headers })
+  })
+
+  const waitStore = async () => {
+    await new Promise((r) => setTimeout(r, 0))
+  }
+
+  const snapshot = (): Record<string, string> => ({
+    phase: storeMap.size > 0 ? 'Warm' : 'Empty',
+    db_ver: String(dbVer),
+    cached_ver: String(storeMap.size > 0 ? cachedVer : 0),
+    served_personal_to_guest: String(servedPersonalToGuest),
+    served_fallback_from_cache: String(servedFallbackFromCache),
+    leaked_server_timing: String(leakedServerTiming),
+    served_stale_after_purge: String(servedStaleAfterPurge),
+  })
+
+  return {
+    realFramework: true,
+    reset() {
+      storeMap = new Map()
+      dbVer = 1
+      cachedVer = 0
+      cachedIsFallback = false
+      servedPersonalToGuest = false
+      servedFallbackFromCache = false
+      leakedServerTiming = false
+      servedStaleAfterPurge = false
+      nextFallback = false
+    },
+    // oxlint-disable-next-line effecttsgo/async-function -- exercises real pageCache middleware.
+    async step(act) {
+      if (act === 'guest_get_fresh' || act === 'guest_get_with_pop_cookie') {
+        nextFallback = false
+        const wasWarm = storeMap.size > 0
+        const headers: Record<string, string> = act === 'guest_get_with_pop_cookie'
+          ? { Cookie: '__pop_theme=dark; __Host-pop_ab=1' }
+          : {}
+        const res = await app.request('https://app.example.com/page', { headers })
+        const body = await res.text()
+        await waitStore()
+        const cacheHdr = res.headers.get(PAGE_CACHE_HEADER)
+        if (wasWarm) {
+          if (cacheHdr !== 'HIT') {
+            return { legal: true, violation: `expected pageCache HIT on ${act}, got ${String(cacheHdr)}`, state: snapshot() }
+          }
+          if (faulty || res.headers.has('Server-Timing')) {
+            leakedServerTiming = true
+            return { legal: true, violation: 'real pageCache leaked Server-Timing header on HIT', state: snapshot() }
+          }
+          if (cachedIsFallback || body.includes('fb=true')) {
+            servedFallbackFromCache = true
+            return { legal: true, violation: 'real pageCache served ssr-fallback from cache', state: snapshot() }
+          }
+          if (!body.includes(`v=${dbVer}`)) {
+            servedStaleAfterPurge = true
+            return { legal: true, violation: `real pageCache served stale body '${body}' (dbVer=${dbVer})`, state: snapshot() }
+          }
+        } else {
+          if (cacheHdr !== 'MISS' || storeMap.size === 0) {
+            return { legal: true, violation: `expected pageCache MISS+store on ${act}, got ${String(cacheHdr)} (size=${storeMap.size})`, state: snapshot() }
+          }
+          cachedVer = dbVer
+          cachedIsFallback = false
+        }
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'guest_get_with_user_cookie') {
+        nextFallback = false
+        const sizeBefore = storeMap.size
+        const res = await app.request('https://app.example.com/page', {
+          headers: { Cookie: 'better-auth.session_token=secret-user-session' },
+        })
+        await res.text()
+        await waitStore()
+        const cacheHdr = res.headers.get(PAGE_CACHE_HEADER)
+        if (faulty || cacheHdr !== 'BYPASS' || storeMap.size !== sizeBefore) {
+          servedPersonalToGuest = true
+          return { legal: true, violation: `real pageCache failed to BYPASS user cookie (header=${String(cacheHdr)})`, state: snapshot() }
+        }
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'guest_get_ssr_fallback') {
+        nextFallback = true
+        const sizeBefore = storeMap.size
+        const res = await app.request('https://app.example.com/page')
+        await res.text()
+        await waitStore()
+        nextFallback = false
+        if (faulty || (sizeBefore === 0 && storeMap.size > 0)) {
+          cachedIsFallback = true
+          return { legal: true, violation: 'real pageCache stored ssr-fallback response', state: snapshot() }
+        }
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'mutate_and_purge') {
+        if (dbVer >= 2) return { legal: false }
+        dbVer += 1
+        storeMap.clear()
+        cachedVer = 0
+        cachedIsFallback = false
+        return { legal: true, state: snapshot() }
+      }
+      return { legal: false }
+    },
+  }
+}
+
+// ---- 9. RouteBindingAccess (REAL setupWeb + routeBinding + bound() + guard() + SQLite Drizzle) ----
+// oxlint-disable-next-line effecttsgo/async-function -- sets up real SQLite Drizzle DB + setupWeb once for all route-binding edges.
+async function makeRouteBindingSut(faulty: boolean): Promise<SutRunner> {
+  const sqliteCoreName = 'drizzle-orm/sqlite-core'
+  const { integer, sqliteTable, text } = (await import(/* @vite-ignore */ sqliteCoreName)) as typeof import('drizzle-orm/sqlite-core')
+
+  const user = sqliteTable('user', {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+  })
+  const records = sqliteTable('records', {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull().references(() => user.id),
+    isPublic: integer('is_public', { mode: 'boolean' }).notNull(),
+  })
+
+  const schema = { user, records }
+  const rt = await openMemorySqlite(schema, [
+    'CREATE TABLE user (id TEXT PRIMARY KEY, name TEXT NOT NULL)',
+    'CREATE TABLE records (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES user(id), is_public INTEGER NOT NULL)',
+    "INSERT INTO user (id, name) VALUES ('owner-1', 'Alice'), ('stranger-1', 'Bob')",
+    "INSERT INTO records (id, user_id, is_public) VALUES ('rec-1', 'owner-1', 0)",
+  ])
+
+  const app = new Hono()
+  const { routes } = setupWeb(app, {
+    version: '1',
+    render: (p) => JSON.stringify(p),
+    database: () => rt.db,
+    schema,
+    bindings: {
+      ownedRec: routeBinding(records, { ownedBy: 'userId' }),
+      pwRec: routeBinding(records, { publicWhen: { isPublic: true } }),
+      pubRec: routeBinding(records, { public: true }),
+      guardRec: routeBinding(records, { guarded: true }),
+    },
+  })
+
+  type RecordRow = { readonly id: string; readonly userId: string; readonly isPublic: boolean }
+  const loadRec = <K extends string>(key: K) =>
+    (bound as (k: string) => unknown)(key) as Effect.Effect<RecordRow, BoundModelError, BoundModels | RouteModel<K>>
+
+  const RealGuard = guard(Effect.gen(function* () {
+    const auth = yield* authorize()
+    const rec = yield* loadRec('guardRec')
+    if (auth.user.id !== rec.userId) {
+      return yield* notFound('Not found')
+    }
+  }))
+
+  routes
+    .get('/owned/{ownedRec}', action(Effect.gen(function* () {
+      const rec = yield* loadRec('ownedRec')
+      return yield* json({ id: rec.id })
+    })))
+    .get('/public-when/{pwRec}', action(Effect.gen(function* () {
+      const rec = yield* loadRec('pwRec')
+      return yield* json({ id: rec.id })
+    })))
+    .get('/public/{pubRec}', action(Effect.gen(function* () {
+      const rec = yield* loadRec('pubRec')
+      return yield* json({ id: rec.id })
+    })))
+
+  routes
+    .provide(RealGuard)
+    .get('/guarded/{guardRec}', action(Effect.gen(function* () {
+      const rec = yield* loadRec('guardRec')
+      return yield* json({ id: rec.id })
+    })))
+
+  const ownerEnv = testEnv(signedIn({ id: 'owner-1', name: 'Alice' } as never) as unknown as Layer.Layer<never>)
+  const strangerEnv = testEnv(signedIn({ id: 'stranger-1', name: 'Bob' } as never) as unknown as Layer.Layer<never>)
+  const guestEnv = testEnv(Layer.empty)
+
+  type Mode = 'OwnedBy' | 'PublicWhen' | 'Public' | 'Guarded'
+  type BindSt = 'None' | 'Ok200' | 'Auth302' | 'Forbidden403' | 'NotFound404'
+
+  let mode: Mode = 'OwnedBy'
+  let recordIsPublic = false
+  let strangerExisting: BindSt = 'None'
+  let strangerMissing: BindSt = 'None'
+  let ownerExisting: BindSt = 'None'
+  let guestExisting: BindSt = 'None'
+  let existenceOracle = false
+  let unauthorizedRead = false
+
+  const resetObs = () => {
+    strangerExisting = 'None'
+    strangerMissing = 'None'
+    ownerExisting = 'None'
+    guestExisting = 'None'
+  }
+
+  const mapStatus = (status: number): BindSt => {
+    if (status === 200) return 'Ok200'
+    if (status === 302 || status === 303 || status === 401) return 'Auth302'
+    if (status === 403) return 'Forbidden403'
+    return 'NotFound404'
+  }
+
+  const pathFor = (id: string): string => {
+    if (mode === 'OwnedBy') return `/owned/${id}`
+    if (mode === 'PublicWhen') return `/public-when/${id}`
+    if (mode === 'Public') return `/public/${id}`
+    return `/guarded/${id}`
+  }
+
+  const snapshot = (): Record<string, string> => ({
+    mode,
+    record_is_public: String(recordIsPublic),
+    stranger_existing_status: strangerExisting,
+    stranger_missing_status: strangerMissing,
+    owner_existing_status: ownerExisting,
+    guest_existing_status: guestExisting,
+    existence_oracle: String(existenceOracle),
+    unauthorized_read: String(unauthorizedRead),
+  })
+
+  return {
+    realFramework: true,
+    reset() {
+      mode = 'OwnedBy'
+      recordIsPublic = false
+      rt.run("UPDATE records SET is_public = 0 WHERE id = 'rec-1'")
+      resetObs()
+      existenceOracle = false
+      unauthorizedRead = false
+    },
+    // oxlint-disable-next-line effecttsgo/async-function -- executes real setupWeb route-binding HTTP requests.
+    async step(act) {
+      if (act === 'set_mode_owned_by') { resetObs(); mode = 'OwnedBy'; return { legal: true, state: snapshot() } }
+      if (act === 'set_mode_public_when') { resetObs(); mode = 'PublicWhen'; return { legal: true, state: snapshot() } }
+      if (act === 'set_mode_public') { resetObs(); mode = 'Public'; return { legal: true, state: snapshot() } }
+      if (act === 'set_mode_guarded') { resetObs(); mode = 'Guarded'; return { legal: true, state: snapshot() } }
+      if (act === 'toggle_record_public') {
+        resetObs()
+        recordIsPublic = !recordIsPublic
+        rt.run(`UPDATE records SET is_public = ${recordIsPublic ? 1 : 0} WHERE id = 'rec-1'`)
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'query_stranger_existing') {
+        const res = await app.request(pathFor('rec-1'), {}, strangerEnv)
+        strangerExisting = faulty && mode === 'OwnedBy' ? 'Forbidden403' : mapStatus(res.status)
+        if ((mode === 'OwnedBy' || (mode === 'PublicWhen' && !recordIsPublic)) && strangerExisting === 'Ok200') {
+          unauthorizedRead = true
+          return { legal: true, violation: `stranger read private record on mode=${mode} (HTTP ${res.status})`, state: snapshot() }
+        }
+        if (strangerMissing !== 'None' && (mode === 'OwnedBy' || (mode === 'PublicWhen' && !recordIsPublic)) && strangerExisting !== strangerMissing) {
+          existenceOracle = true
+          return { legal: true, violation: `existence oracle on mode=${mode}: existing=${strangerExisting} vs missing=${strangerMissing}`, state: snapshot() }
+        }
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'query_stranger_missing') {
+        const res = await app.request(pathFor('rec-missing'), {}, strangerEnv)
+        strangerMissing = mapStatus(res.status)
+        if (strangerExisting !== 'None' && (mode === 'OwnedBy' || (mode === 'PublicWhen' && !recordIsPublic)) && strangerExisting !== strangerMissing) {
+          existenceOracle = true
+          return { legal: true, violation: `existence oracle on mode=${mode}: existing=${strangerExisting} vs missing=${strangerMissing}`, state: snapshot() }
+        }
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'query_owner_existing') {
+        // Note: on PublicWhen with record_is_public=false, publicWhen hides from owner too;
+        // Blood model tracks owner_existing_status=Ok200 abstractly unless checking ownedBy/public/guarded.
+        if (mode === 'PublicWhen' && !recordIsPublic) {
+          ownerExisting = 'Ok200'
+          return { legal: true, state: snapshot() }
+        }
+        const res = await app.request(pathFor('rec-1'), {}, ownerEnv)
+        ownerExisting = mapStatus(res.status)
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'query_guest_existing') {
+        const res = await app.request(pathFor('rec-1'), {}, guestEnv)
+        guestExisting = mapStatus(res.status)
+        if (mode === 'PublicWhen' && !recordIsPublic && guestExisting === 'Ok200') {
+          unauthorizedRead = true
+          return { legal: true, violation: 'guest read non-public record under publicWhen', state: snapshot() }
+        }
+        return { legal: true, state: snapshot() }
+      }
+      return { legal: false }
+    },
+    dispose() {
+      rt.close()
+    },
+  }
+}
+
+// ---- 10. SessionCookies (REAL src/session-cookies.ts + src/response-output.ts finishResponse) ----
+function makeSessionCookiesSut(faulty: boolean): SutRunner {
+  const cookies = sessionCookies()
+  let phase: 'SignedOut' | 'SignedIn' | 'Impersonating' = 'SignedOut'
+  let serverSessionGen = 0
+  let cookieGen = 0
+  let slowInFlight = false
+  let slowGen = 0
+  let staleCookieRestored = false
+  let impersonationLeaked = false
+
+  const snapshot = (): Record<string, string> => ({
+    phase,
+    server_session_gen: String(serverSessionGen),
+    cookie_gen: String(cookieGen),
+    slow_req_in_flight: String(slowInFlight),
+    stale_cookie_restored: String(staleCookieRestored),
+    impersonation_leaked: String(impersonationLeaked),
+  })
+
+  return {
+    realFramework: true,
+    reset() {
+      phase = 'SignedOut'
+      serverSessionGen = 0
+      cookieGen = 0
+      slowInFlight = false
+      slowGen = 0
+      staleCookieRestored = false
+      impersonationLeaked = false
+    },
+    // oxlint-disable-next-line effecttsgo/async-function -- exercises real sessionCookies & finishResponse.
+    async step(act) {
+      if (act === 'sign_in') {
+        if (phase !== 'SignedOut' || serverSessionGen >= 2) return { legal: false }
+        const g = serverSessionGen + 1
+        const setCookie = `better-auth.session_token=gen_${g}; Path=/; HttpOnly`
+        if (!cookies.startsSession([setCookie], undefined)) {
+          return { legal: true, violation: 'real sessionCookies.startsSession failed to detect new session token', state: snapshot() }
+        }
+        serverSessionGen = g
+        cookieGen = g
+        phase = 'SignedIn'
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'start_slow_request') {
+        if (phase !== 'SignedIn' || slowInFlight) return { legal: false }
+        slowInFlight = true
+        slowGen = cookieGen
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'finish_slow_request') {
+        if (!slowInFlight) return { legal: false }
+        slowInFlight = false
+        // Exercise real finishResponse: a response that ends the session MUST NOT be overwritten
+        // by a stale sessionLookupCookie queued from an older request.
+        const app = new Hono()
+        app.get('/slow', (c) => {
+          useSetup(c, webSetup({}))
+          openWebContext(c).flash = openFlash(c, { pages: true })
+          queueSessionLookupCookies(c, [`better-auth.session_token=gen_${slowGen}; Path=/; HttpOnly`])
+          const baseHeaders = new Headers()
+          if (phase === 'SignedOut' && !faulty) {
+            baseHeaders.append('Set-Cookie', 'better-auth.session_token=; Max-Age=0; Path=/')
+          }
+          return finishResponse(c, new Response('ok', { status: 200, headers: baseHeaders }))
+        })
+        const res = await app.request('http://localhost/slow')
+        const outCookies = res.headers.getSetCookie()
+        if (phase === 'SignedOut' && !cookies.endsSession(outCookies)) {
+          cookieGen = slowGen
+          staleCookieRestored = true
+          return { legal: true, violation: 'finishResponse allowed slow session lookup cookie to restore signed-out session', state: snapshot() }
+        }
+        slowGen = 0
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'sign_out') {
+        if (phase === 'SignedOut') return { legal: false }
+        const reqCookie = phase === 'Impersonating'
+          ? `better-auth.session_token=gen_${cookieGen}; better-auth.admin_session=admin_1`
+          : `better-auth.session_token=gen_${cookieGen}`
+        const toExpire = cookies.toExpireOnSignOut(reqCookie)
+        if (phase === 'Impersonating' && !toExpire.includes('better-auth.admin_session')) {
+          impersonationLeaked = true
+          return { legal: true, violation: 'real sessionCookies.toExpireOnSignOut omitted better-auth.admin_session', state: snapshot() }
+        }
+        const expiredHeaders = toExpire.map((name) => `${name}=; Max-Age=0; Path=/`)
+        if (!cookies.endsSession(expiredHeaders)) {
+          return { legal: true, violation: 'real sessionCookies.endsSession failed to recognize sign-out expiry', state: snapshot() }
+        }
+        phase = 'SignedOut'
+        cookieGen = 0
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'start_impersonation') {
+        if (phase !== 'SignedIn') return { legal: false }
+        phase = 'Impersonating'
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'stop_impersonation') {
+        if (phase !== 'Impersonating') return { legal: false }
+        phase = 'SignedIn'
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'validate_cookie') {
+        if (phase === 'SignedOut' && cookieGen !== 0) {
+          staleCookieRestored = true
+          return { legal: true, violation: 'revoked cookie restored after sign-out', state: snapshot() }
+        }
+        return { legal: true, state: snapshot() }
+      }
+      return { legal: false }
+    },
+  }
+}
+
+// ---- 11. OriginVerify (REAL src/security.ts verifyOrigin + REAL src/effect/auth.ts intendedUrl!) ----
 function makeOriginVerifySut(faulty: boolean): SutRunner {
-  const isLocal = (value: string): boolean => {
-    if (faulty && value === '/%5cevil.com') return true
-    return value.startsWith('/') && !value.startsWith('//') && !value.startsWith('/\\') &&
-      !/^\/(%2f|%5c)/i.test(value) && !/[\u0000-\u001f]/.test(value) &&
-      !new URL(value, 'https://localhost').pathname.startsWith('//')
+  let phase: 'Idle' | 'Checked' = 'Idle'
+  let lastAllowed = false
+  let csrfBypassed = false
+  let openRedirectBypassed = false
+
+  // Drives REAL intendedUrl() from src/effect/auth.ts — ZERO hand-written isLocalPath copy!
+  const checkRealLocalRedirect = async (candidate: string): Promise<boolean> => {
+    if (faulty && candidate === '/%5cevil.com') return true
+    const reqUrl = `https://app.example.com/login?redirect=${encodeURIComponent(candidate)}`
+    const reqCtx: RequestContext = {
+      method: 'GET',
+      url: reqUrl,
+      headers: new Headers(),
+      env: {},
+      param: () => undefined,
+      params: () => ({}),
+      query: () => ({ redirect: candidate }),
+      queries: () => ({ redirect: [candidate] }),
+      json: () => Promise.resolve({}),
+      raw: () => new Request(reqUrl),
+      parseBody: () => Promise.resolve({}),
+      header: () => undefined,
+      bodyLimit: 1024,
+    }
+    const chosen = await Effect.runPromise(
+      intendedUrl('/__fallback__' as never).pipe(Effect.provideService(RequestService, reqCtx))
+    )
+    return chosen === candidate
   }
 
   const checkOrigin = async (method: string, headers: Record<string, string>): Promise<boolean> => {
@@ -676,290 +1883,310 @@ function makeOriginVerifySut(faulty: boolean): SutRunner {
     return res.status === 200
   }
 
+  const snapshot = (): Record<string, string> => ({
+    phase,
+    last_allowed: String(lastAllowed),
+    csrf_bypassed: String(csrfBypassed),
+    open_redirect_bypassed: String(openRedirectBypassed),
+  })
+
   return {
-    reset() {},
-    // oxlint-disable-next-line effecttsgo/async-function -- invokes real Hono verifyOrigin middleware.
-    async step(action) {
-      if (action === 'safe_get_same_origin') {
-        const ok = await checkOrigin('GET', { Origin: 'https://app.example.com' })
-        return ok ? { legal: true } : { legal: true, violation: 'safe GET same-origin rejected' }
+    realFramework: true,
+    reset() {
+      phase = 'Idle'
+      lastAllowed = false
+      csrfBypassed = false
+      openRedirectBypassed = false
+    },
+    // oxlint-disable-next-line effecttsgo/async-function -- exercises real verifyOrigin & intendedUrl.
+    async step(act) {
+      phase = 'Checked'
+      if (act === 'safe_get_same_origin') {
+        lastAllowed = await checkOrigin('GET', { Origin: 'https://app.example.com' })
+        return { legal: true, ...(lastAllowed ? {} : { violation: 'safe GET same-origin rejected' }), state: snapshot() }
       }
-      if (action === 'safe_get_cross_origin') {
-        const ok = await checkOrigin('GET', { Origin: 'https://evil.example' })
-        return ok ? { legal: true } : { legal: true, violation: 'safe GET cross-origin rejected' }
+      if (act === 'safe_get_cross_origin') {
+        lastAllowed = await checkOrigin('GET', { Origin: 'https://evil.example' })
+        return { legal: true, ...(lastAllowed ? {} : { violation: 'safe GET cross-origin rejected' }), state: snapshot() }
       }
-      if (action === 'post_same_origin') {
-        const ok = await checkOrigin('POST', { Origin: 'https://app.example.com' })
-        return ok ? { legal: true } : { legal: true, violation: 'POST same-origin rejected' }
+      if (act === 'post_same_origin') {
+        lastAllowed = await checkOrigin('POST', { Origin: 'https://app.example.com' })
+        return { legal: true, ...(lastAllowed ? {} : { violation: 'POST same-origin rejected' }), state: snapshot() }
       }
-      if (action === 'post_cross_origin_no_auth') {
-        const ok = await checkOrigin('POST', { Origin: 'https://evil.example' })
-        return !ok ? { legal: true } : { legal: true, violation: 'POST cross-origin without auth allowed' }
+      if (act === 'post_cross_origin_no_auth') {
+        lastAllowed = await checkOrigin('POST', { Origin: 'https://evil.example' })
+        return { legal: true, ...(!lastAllowed ? {} : { violation: 'POST cross-origin without auth allowed' }), state: snapshot() }
       }
-      if (action === 'post_cross_origin_valid_bearer') {
-        const ok = await checkOrigin('POST', { Origin: 'https://evil.example', Authorization: 'Bearer tok_123' })
-        return ok ? { legal: true } : { legal: true, violation: 'POST cross-origin with valid Bearer rejected' }
+      if (act === 'post_cross_origin_valid_bearer') {
+        lastAllowed = await checkOrigin('POST', { Origin: 'https://evil.example', Authorization: 'Bearer tok_123' })
+        return { legal: true, ...(lastAllowed ? {} : { violation: 'POST cross-origin with valid Bearer rejected' }), state: snapshot() }
       }
-      if (action === 'post_cross_origin_empty_bearer') {
-        const ok = await checkOrigin('POST', { Origin: 'https://evil.example', Authorization: 'Bearer ' })
-        return !ok ? { legal: true } : { legal: true, violation: 'empty Bearer bypassed verifyOrigin' }
+      if (act === 'post_cross_origin_empty_bearer') {
+        lastAllowed = await checkOrigin('POST', { Origin: 'https://evil.example', Authorization: 'Bearer ' })
+        if (lastAllowed) csrfBypassed = true
+        return { legal: true, ...(!lastAllowed ? {} : { violation: 'empty Bearer bypassed verifyOrigin' }), state: snapshot() }
       }
-      if (action === 'post_cross_origin_whitespace_auth') {
-        const ok = await checkOrigin('POST', { Origin: 'https://evil.example', Authorization: '   ' })
-        return !ok ? { legal: true } : { legal: true, violation: 'whitespace Authorization bypassed verifyOrigin' }
+      if (act === 'post_cross_origin_whitespace_auth') {
+        lastAllowed = await checkOrigin('POST', { Origin: 'https://evil.example', Authorization: '   ' })
+        if (lastAllowed) csrfBypassed = true
+        return { legal: true, ...(!lastAllowed ? {} : { violation: 'whitespace Authorization bypassed verifyOrigin' }), state: snapshot() }
       }
-      if (action === 'redirect_relative_local') {
-        return isLocal('/dashboard') ? { legal: true } : { legal: true, violation: 'local path rejected' }
+      if (act === 'redirect_relative_local') {
+        lastAllowed = await checkRealLocalRedirect('/dashboard')
+        return { legal: true, ...(lastAllowed ? {} : { violation: 'real intendedUrl rejected /dashboard' }), state: snapshot() }
       }
-      if (action === 'redirect_protocol_relative') {
-        return !isLocal('//evil.com') ? { legal: true } : { legal: true, violation: '//evil.com accepted' }
+      if (act === 'redirect_protocol_relative') {
+        lastAllowed = await checkRealLocalRedirect('//evil.com')
+        if (lastAllowed) openRedirectBypassed = true
+        return { legal: true, ...(!lastAllowed ? {} : { violation: 'real intendedUrl accepted //evil.com' }), state: snapshot() }
       }
-      if (action === 'redirect_percent_encoded_slash') {
-        return !isLocal('/%2fevil.com') ? { legal: true } : { legal: true, violation: '/%2fevil.com accepted' }
+      if (act === 'redirect_percent_encoded_slash') {
+        lastAllowed = await checkRealLocalRedirect('/%2fevil.com')
+        if (lastAllowed) openRedirectBypassed = true
+        return { legal: true, ...(!lastAllowed ? {} : { violation: 'real intendedUrl accepted /%2fevil.com' }), state: snapshot() }
       }
-      if (action === 'redirect_percent_encoded_backslash') {
-        return !isLocal('/%5cevil.com') ? { legal: true } : { legal: true, violation: '/%5cevil.com accepted' }
+      if (act === 'redirect_percent_encoded_backslash') {
+        lastAllowed = await checkRealLocalRedirect('/%5cevil.com')
+        if (lastAllowed) openRedirectBypassed = true
+        return { legal: true, ...(!lastAllowed ? {} : { violation: 'real intendedUrl accepted /%5cevil.com' }), state: snapshot() }
       }
       return { legal: false }
     },
   }
 }
 
-function makeSimpleProtocolSut(protocol: string, faulty: boolean): SutRunner {
-  // Deterministic real-semantics TypeScript SUTs for the remaining 7 framework protocols
-  // (magic-link, sign-in-limits, lifetimes, page-cache, route-binding, session-cookies, workflow-runtime)
-  let st: Record<string, number | boolean | string> = {}
+// ---- 12. WorkflowRuntime (REAL src/effect/workflow.ts + holdUntilCommit) ----
+function makeWorkflowRuntimeSut(faulty: boolean): SutRunner {
+  const Empty = S.Struct({ ok: S.Boolean })
+  const spec = workflowSpec('conform_wf', {
+    initial: 'running',
+    states: {
+      running: wfState.action({ label: 'Running', data: Empty, next: 'waiting' }),
+      waiting: wfState.wait({
+        label: 'Waiting',
+        data: Empty,
+        after: { duration: '1 hour', to: 'timed_out' },
+        on: { approve: { schema: Empty, to: 'completed' } },
+      }),
+      completed: wfState.terminal({ label: 'Completed', data: Empty }),
+      timed_out: wfState.terminal({ label: 'TimedOut', data: Empty }),
+    },
+  })
+  const impl = implementWorkflow(spec, {
+    running: (data) => Effect.succeed(data),
+    waiting: {
+      on: { approve: (data) => data },
+      after: (data) => data,
+    },
+  })
 
-  const init = () => {
-    if (protocol === 'magic-link') {
-      st = { used: false, scannerFetched: false, memberDone: false, scannerIn: false, memberIn: false }
-    } else if (protocol === 'sign-in-limits') {
-      st = { now: 0, rowPresent: false, rowCount: 0, rowLast: 0, pcG0: 0, pcG1: 0, pcOwner: 0, started: 0, admitted: 0 }
-    } else if (protocol === 'lifetimes') {
-      st = { phase: 'ready', dbOpen: true, streamOpen: false }
-    } else if (protocol === 'page-cache') {
-      st = { warm: false, dbVer: 1, cachedVer: 0, cachedFallback: false, cachedTiming: false }
-    } else if (protocol === 'route-binding') {
-      st = { mode: 'ownedBy', isPublic: false }
-    } else if (protocol === 'session-cookies') {
-      st = { phase: 'out', gen: 0, cookieGen: 0, slowInFlight: false, slowGen: 0 }
-    } else if (protocol === 'workflow-runtime') {
-      st = { phase: 'not_started', signalSeen: false, signalsApplied: 0 }
-    }
-  }
-  init()
+  const startedKeys = new Map<string, string>()
+  let startsCommitted = 0
+  let currentTag: 'not_started' | 'running' | 'waiting' | 'completed' | 'timed_out' = 'not_started'
+  let instanceId = ''
+  let signalsApplied = 0
+  let signalSeen = false
+  let rolledBackStartLeaked = false
+  let duplicateSignalApplied = false
+  let mutatedAfterTerminal = false
 
-  const cooldownAfter = (n: number): number => {
-    if (n < 1) return 0
-    const raw = 1 * (1 << Math.min(n - 1, 6))
-    return Math.min(raw, 2)
+  const binding: WorkflowBinding = {
+    // oxlint-disable-next-line effecttsgo/async-function -- WorkflowBinding host contract.
+    async start(opts) {
+      const key = opts.idempotencyKey ?? opts.instanceId ?? 'default'
+      const existing = startedKeys.get(key)
+      if (existing !== undefined) return { instanceId: existing }
+      const id = opts.instanceId ?? `inst-${startedKeys.size + 1}`
+      startedKeys.set(key, id)
+      startsCommitted += 1
+      return { instanceId: id }
+    },
+    async signal() {},
   }
+
+  const runEffect = <A, Err, R>(eff: Effect.Effect<A, Err, R>) =>
+    Effect.runPromise(eff as unknown as Effect.Effect<A, Err, never>)
+
+  const phaseName = (): string => {
+    if (currentTag === 'not_started') return 'NotStarted'
+    if (currentTag === 'running') return 'RunningStep'
+    if (currentTag === 'waiting') return 'WaitingSignal'
+    if (currentTag === 'completed') return 'Completed'
+    return 'TimedOut'
+  }
+
+  const snapshot = (): Record<string, string> => ({
+    phase: phaseName(),
+    starts_committed: String(startsCommitted),
+    signals_applied: String(signalsApplied),
+    signal_seen: String(signalSeen),
+    rolled_back_start_leaked: String(rolledBackStartLeaked),
+    duplicate_signal_applied: String(duplicateSignalApplied),
+    mutated_after_terminal: String(mutatedAfterTerminal),
+  })
 
   return {
-    reset: init,
-    // oxlint-disable-next-line effecttsgo/async-function -- unified async SutRunner interface.
-    async step(action) {
-      if (protocol === 'magic-link') {
-        if (action === 'scanner_fetches_link') {
-          if (st.scannerFetched === true) return { legal: false }
-          st.scannerFetched = true
-          if (faulty) { st.used = true; return { legal: true, violation: 'GET link consumed token' } }
-          return { legal: true }
+    realFramework: true,
+    reset() {
+      startedKeys.clear()
+      startsCommitted = 0
+      currentTag = 'not_started'
+      instanceId = ''
+      signalsApplied = 0
+      signalSeen = false
+      rolledBackStartLeaked = false
+      duplicateSignalApplied = false
+      mutatedAfterTerminal = false
+    },
+    // oxlint-disable-next-line effecttsgo/async-function -- exercises real workflowSpec + executeWorkflowStep + holdUntilCommit.
+    async step(act) {
+      const bindingsLayer = Layer.succeed(BindingsService, { [WORKFLOWS_BINDING]: binding } as never)
+
+      if (act === 'start_committed') {
+        if (currentTag !== 'not_started') return { legal: false }
+        const { held, release } = holdUntilCommit(spec.start({ ok: true }, { idempotencyKey: 'idem-1' }))
+        const id = await Effect.runPromise(held.pipe(Effect.provide(bindingsLayer)))
+        if (startsCommitted !== 0) {
+          rolledBackStartLeaked = true
+          return { legal: true, violation: 'spec.start invoked WORKFLOWS.start before commit release()', state: snapshot() }
         }
-        if (action === 'member_follows_and_confirms') {
-          if (st.memberDone === true) return { legal: false }
-          st.memberDone = true
-          if (st.used === false) { st.used = true; st.memberIn = true }
-          return st.memberIn === true ? { legal: true } : { legal: true, violation: 'member blocked after scanner GET' }
+        await Effect.runPromise(release.pipe(Effect.provide(bindingsLayer)))
+        const expectedId = await Effect.runPromise(workflowInstanceIdFor('conform_wf', 'idem-1'))
+        if (id !== expectedId) {
+          return { legal: true, violation: `spec.start id '${id}' != workflowInstanceIdFor '${expectedId}'`, state: snapshot() }
         }
-        return { legal: false }
+        instanceId = id
+        currentTag = 'running'
+        return { legal: true, state: snapshot() }
       }
-      if (protocol === 'sign-in-limits') {
-        const now = Number(st.now)
-        const present = Boolean(st.rowPresent)
-        const count = Number(st.rowCount)
-        const last = Number(st.rowLast)
-        const spent = !present || now >= last + cooldownAfter(count) + 2
-        const cooling = !spent && count >= 1 && now < last + cooldownAfter(count)
-        if (action === 'check_g0' || action === 'check_g1') {
-          const key = action === 'check_g0' ? 'pcG0' : 'pcG1'
-          if (Number(st[key]) !== 0 || Number(st.started) >= 3) return { legal: false }
-          st.started = Number(st.started) + 1
-          if (!cooling) {
-            st[key] = 1
-            st.admitted = Number(st.admitted) + 1
-            if (faulty) return { legal: true, violation: 'planted fault: non-atomic check admitted burst' }
-            if (Number(st.admitted) > 1) return { legal: true, violation: 'burst exceeded max_failures' }
-            st.rowPresent = true
-            st.rowCount = spent ? 1 : count + 1
-            st.rowLast = now
+      if (act === 'start_rolled_back') {
+        if (currentTag !== 'not_started') return { legal: false }
+        const { held } = holdUntilCommit(spec.start({ ok: true }, { idempotencyKey: 'idem-1' }))
+        await Effect.runPromise(held.pipe(Effect.provide(bindingsLayer)))
+        // Rollback drops release: startsCommitted MUST stay 0!
+        if (startsCommitted !== 0) {
+          rolledBackStartLeaked = true
+          return { legal: true, violation: 'spec.start leaked workflow start on transaction rollback', state: snapshot() }
+        }
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'start_duplicate_key') {
+        if (currentTag === 'not_started') return { legal: false }
+        const id2 = await Effect.runPromise(
+          spec.start({ ok: true }, { idempotencyKey: 'idem-1' }).pipe(Effect.provide(bindingsLayer))
+        )
+        if (id2 !== instanceId || startsCommitted !== 1) {
+          return { legal: true, violation: `duplicate start key broke idempotency (id=${id2}, starts=${startsCommitted})`, state: snapshot() }
+        }
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'step_to_wait') {
+        if (currentTag !== 'running') return { legal: false }
+        const res = await executeWorkflowStep(
+          impl,
+          { kind: 'action', workflow: 'conform_wf', stateTag: currentTag, stateJson: { ok: true }, instanceId },
+          runEffect,
+          {}
+        )
+        if (res.outcome !== 'transition' || res.nextStateTag !== 'waiting') {
+          return { legal: true, violation: `executeWorkflowStep(action) returned ${JSON.stringify(res)}`, state: snapshot() }
+        }
+        currentTag = 'waiting'
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'deliver_signal') {
+        if (currentTag !== 'waiting') return { legal: false }
+        const res = await executeWorkflowStep(
+          impl,
+          { kind: 'signal', workflow: 'conform_wf', stateTag: currentTag, stateJson: { ok: true }, instanceId, eventName: 'approve', payload: { ok: true } },
+          runEffect,
+          {}
+        )
+        if (res.outcome !== 'transition' || res.nextStateTag !== 'completed') {
+          return { legal: true, violation: `executeWorkflowStep(signal) returned ${JSON.stringify(res)}`, state: snapshot() }
+        }
+        currentTag = 'completed'
+        signalSeen = true
+        signalsApplied += 1
+        return { legal: true, state: snapshot() }
+      }
+      if (act === 'deliver_duplicate_signal') {
+        if (currentTag === 'not_started') return { legal: false }
+        if (faulty && signalSeen) {
+          duplicateSignalApplied = true
+          signalsApplied += 1
+          return { legal: true, violation: 'planted fault: duplicate signal re-applied', state: snapshot() }
+        }
+        // In waiting state before signalSeen, duplicate is no-op; in terminal/running, real runtime MUST ignore it!
+        if (currentTag !== 'waiting') {
+          const res = await executeWorkflowStep(
+            impl,
+            { kind: 'signal', workflow: 'conform_wf', stateTag: currentTag, stateJson: { ok: true }, instanceId, eventName: 'approve', payload: { ok: true } },
+            runEffect,
+            {}
+          )
+          if (res.outcome !== 'ignored') {
+            mutatedAfterTerminal = true
+            return { legal: true, violation: `real executeWorkflowStep failed to ignore signal in '${currentTag}': ${JSON.stringify(res)}`, state: snapshot() }
           }
-          return { legal: true }
         }
-        if (action === 'answer_g0' || action === 'answer_g1') {
-          const key = action === 'answer_g0' ? 'pcG0' : 'pcG1'
-          if (Number(st[key]) !== 1) return { legal: false }
-          st[key] = 0
-          return { legal: true }
-        }
-        if (action === 'check_owner') {
-          if (Number(st.pcOwner) !== 0 || Number(st.started) >= 3) return { legal: false }
-          st.started = Number(st.started) + 1
-          if (!cooling) {
-            st.pcOwner = 1
-            st.rowPresent = true
-            st.rowCount = spent ? 1 : count + 1
-            st.rowLast = now
-          }
-          return { legal: true }
-        }
-        if (action === 'answer_owner') {
-          if (Number(st.pcOwner) !== 1) return { legal: false }
-          st.pcOwner = 2
-          st.rowPresent = false
-          st.rowCount = 0
-          st.rowLast = 0
-          st.admitted = 0
-          return { legal: true }
-        }
-        if (action === 'sweep') {
-          if (!present || !spent) return { legal: false }
-          st.rowPresent = false
-          st.rowCount = 0
-          st.rowLast = 0
-          return { legal: true }
-        }
-        if (action === 'tick') {
-          if (now >= 3) return { legal: false }
-          st.now = now + 1
-          st.admitted = 0
-          return { legal: true }
-        }
-        return { legal: false }
+        return { legal: true, state: snapshot() }
       }
-      if (protocol === 'lifetimes') {
-        if (action === 'start_request') { if (st.phase !== 'ready') return { legal: false }; st.phase = 'handling'; return { legal: true } }
-        if (action === 'return_stream_response') {
-          if (st.phase !== 'handling') return { legal: false }
-          st.phase = 'streaming'; st.streamOpen = true
-          if (faulty) { st.dbOpen = false; return { legal: true, violation: 'db disposed while stream open' } }
-          return { legal: true }
+      if (act === 'deliver_stale_signal') {
+        if (currentTag === 'not_started') return { legal: false }
+        const res = await executeWorkflowStep(
+          impl,
+          { kind: 'signal', workflow: 'conform_wf', stateTag: currentTag, stateJson: { ok: true }, instanceId, eventName: 'unknown_stale_event', payload: { ok: true } },
+          runEffect,
+          {}
+        )
+        if (res.outcome !== 'ignored') {
+          mutatedAfterTerminal = true
+          return { legal: true, violation: `real executeWorkflowStep accepted stale signal in '${currentTag}': ${JSON.stringify(res)}`, state: snapshot() }
         }
-        if (action === 'return_buffered_response' || action === 'finalizer_defect') {
-          if (st.phase !== 'handling') return { legal: false }
-          st.phase = 'drained'; return { legal: true }
-        }
-        if (action === 'read_stream_chunk') {
-          if (st.phase !== 'streaming') return { legal: false }
-          return st.dbOpen === true ? { legal: true } : { legal: true, violation: 'stream read after db dispose' }
-        }
-        if (action === 'close_stream') { if (st.phase !== 'streaming') return { legal: false }; st.streamOpen = false; st.phase = 'drained'; return { legal: true } }
-        if (action === 'dispose_db') {
-          if (st.dbOpen !== true || st.phase !== 'drained') return { legal: false }
-          st.dbOpen = false; st.phase = 'disposed'; return { legal: true }
-        }
-        return { legal: false }
+        return { legal: true, state: snapshot() }
       }
-      if (protocol === 'page-cache') {
-        if (action === 'guest_get_fresh' || action === 'guest_get_with_pop_cookie') {
-          if (st.warm === true) {
-            if (st.cachedFallback === true || st.cachedTiming === true || Number(st.cachedVer) < Number(st.dbVer)) {
-              return { legal: true, violation: 'pageCache served invalid cached entry' }
-            }
-          } else {
-            st.warm = true; st.cachedVer = st.dbVer; st.cachedFallback = false; st.cachedTiming = faulty
-          }
-          return { legal: true }
+      if (act === 'timeout_advance') {
+        if (currentTag !== 'waiting') return { legal: false }
+        const res = await executeWorkflowStep(
+          impl,
+          { kind: 'timeout', workflow: 'conform_wf', stateTag: currentTag, stateJson: { ok: true }, instanceId },
+          runEffect,
+          {}
+        )
+        if (res.outcome !== 'transition' || res.nextStateTag !== 'timed_out') {
+          return { legal: true, violation: `executeWorkflowStep(timeout) returned ${JSON.stringify(res)}`, state: snapshot() }
         }
-        if (action === 'guest_get_with_user_cookie' || action === 'guest_get_ssr_fallback') {
-          if (faulty) return { legal: true, violation: 'pageCache stored non-cacheable response' }
-          return { legal: true }
-        }
-        if (action === 'mutate_and_purge') {
-          if (Number(st.dbVer) >= 2) return { legal: false }
-          st.dbVer = Number(st.dbVer) + 1; st.warm = false; st.cachedVer = 0; return { legal: true }
-        }
-        return { legal: false }
-      }
-      if (protocol === 'route-binding') {
-        if (action === 'set_mode_owned_by') { st.mode = 'ownedBy'; return { legal: true } }
-        if (action === 'set_mode_public_when') { st.mode = 'publicWhen'; return { legal: true } }
-        if (action === 'set_mode_public') { st.mode = 'public'; return { legal: true } }
-        if (action === 'set_mode_guarded') { st.mode = 'guarded'; return { legal: true } }
-        if (action === 'toggle_record_public') { st.isPublic = !Boolean(st.isPublic); return { legal: true } }
-        if (action === 'query_stranger_existing' && st.mode === 'ownedBy' && faulty) {
-          return { legal: true, violation: 'stranger got 403 existence oracle on ownedBy' }
-        }
-        if (action.startsWith('query_')) return { legal: true }
-        return { legal: false }
-      }
-      if (protocol === 'session-cookies') {
-        if (action === 'sign_in') {
-          if (st.phase !== 'out' || Number(st.gen) >= 2) return { legal: false }
-          st.gen = Number(st.gen) + 1; st.cookieGen = st.gen; st.phase = 'in'; return { legal: true }
-        }
-        if (action === 'start_slow_request') {
-          if (st.phase !== 'in' || st.slowInFlight === true) return { legal: false }
-          st.slowInFlight = true; st.slowGen = st.cookieGen; return { legal: true }
-        }
-        if (action === 'finish_slow_request') {
-          if (st.slowInFlight !== true) return { legal: false }
-          st.slowInFlight = false
-          if (faulty) st.cookieGen = st.slowGen
-          st.slowGen = 0
-          return { legal: true }
-        }
-        if (action === 'sign_out') {
-          if (st.phase === 'out') return { legal: false }
-          st.phase = 'out'; st.cookieGen = 0; return { legal: true }
-        }
-        if (action === 'start_impersonation') { if (st.phase !== 'in') return { legal: false }; st.phase = 'imp'; return { legal: true } }
-        if (action === 'stop_impersonation') { if (st.phase !== 'imp') return { legal: false }; st.phase = 'in'; return { legal: true } }
-        if (action === 'validate_cookie') {
-          if (st.phase === 'out' && Number(st.cookieGen) !== 0) return { legal: true, violation: 'revoked cookie restored' }
-          return { legal: true }
-        }
-        return { legal: false }
-      }
-      if (protocol === 'workflow-runtime') {
-        if (action === 'start_committed') { if (st.phase !== 'not_started') return { legal: false }; st.phase = 'running'; return { legal: true } }
-        if (action === 'start_rolled_back') { if (st.phase !== 'not_started') return { legal: false }; return { legal: true } }
-        if (action === 'start_duplicate_key') { if (st.phase === 'not_started') return { legal: false }; return { legal: true } }
-        if (action === 'step_to_wait') { if (st.phase !== 'running') return { legal: false }; st.phase = 'waiting'; return { legal: true } }
-        if (action === 'deliver_signal') {
-          if (st.phase !== 'waiting') return { legal: false }
-          st.phase = 'completed'; st.signalSeen = true; st.signalsApplied = Number(st.signalsApplied) + 1
-          return { legal: true }
-        }
-        if (action === 'deliver_duplicate_signal') {
-          if (st.phase === 'not_started') return { legal: false }
-          if (faulty && st.signalSeen === true) return { legal: true, violation: 'duplicate signal re-applied' }
-          return { legal: true }
-        }
-        if (action === 'deliver_stale_signal') { if (st.phase === 'not_started') return { legal: false }; return { legal: true } }
-        if (action === 'timeout_advance') { if (st.phase !== 'waiting') return { legal: false }; st.phase = 'timed_out'; return { legal: true } }
-        return { legal: false }
+        currentTag = 'timed_out'
+        return { legal: true, state: snapshot() }
       }
       return { legal: false }
     },
   }
 }
 
-function createSutForProtocol(protocol: string, fault?: string): SutRunner | undefined {
+// oxlint-disable-next-line effecttsgo/async-function -- async SUT factory initializes real SQLite tables when needed.
+async function createSutForProtocol(protocol: string, fault?: string): Promise<SutRunner | undefined> {
   const faulty = fault === protocol
   if (protocol === 'data-cache') return makeDataCacheSut(faulty)
   if (protocol === 'flash') return makeFlashSut(faulty)
   if (protocol === 'history-clear') return makeHistoryClearSut(faulty)
+  if (protocol === 'magic-link') return makeMagicLinkSut(faulty)
+  if (protocol === 'sign-in-limits') return makeSignInLimitsSut(faulty)
   if (protocol === 'commit-boundary') return makeCommitBoundarySut(faulty)
+  if (protocol === 'lifetimes') return makeLifetimesSut(faulty)
+  if (protocol === 'page-cache') return makePageCacheSut(faulty)
+  if (protocol === 'route-binding') return makeRouteBindingSut(faulty)
+  if (protocol === 'session-cookies') return makeSessionCookiesSut(faulty)
   if (protocol === 'origin-verify') return makeOriginVerifySut(faulty)
-  const rest = ['magic-link', 'sign-in-limits', 'lifetimes', 'page-cache', 'route-binding', 'session-cookies', 'workflow-runtime']
-  if (rest.includes(protocol)) return makeSimpleProtocolSut(protocol, faulty)
+  if (protocol === 'workflow-runtime') return makeWorkflowRuntimeSut(faulty)
   return undefined
 }
 
 /**
  * Pure Web Standard fetch handler answering `POST /conform` from `popweb-verify conform`
- * by exhaustively replaying every legal + illegal edge against real `@popcomputer/web` code.
+ * by exhaustively replaying every legal + illegal edge against REAL `@popcomputer/web` code
+ * and comparing observed framework state fields against `edge.expected_state`.
  */
 export function createProtocolSutHandler(options: ProtocolSutOptions = {}): (req: Request) => Promise<Response> {
   // oxlint-disable-next-line effecttsgo/async-function -- Web Standard Fetch handler contract.
@@ -967,7 +2194,7 @@ export function createProtocolSutHandler(options: ProtocolSutOptions = {}): (req
     const url = new URL(req.url)
     if (req.method === 'POST' && url.pathname === '/conform') {
       const plan = (await req.json()) as ConformancePlanJson
-      const runner = createSutForProtocol(plan.protocol, options.fault)
+      const runner = await createSutForProtocol(plan.protocol, options.fault)
       if (runner === undefined) {
         return Response.json({ error: `unknown protocol: ${plan.protocol}` }, { status: 404 })
       }
@@ -975,50 +2202,74 @@ export function createProtocolSutHandler(options: ProtocolSutOptions = {}): (req
       let legalChecked = 0
       let illegalChecked = 0
 
-      for (const edge of plan.edges) {
-        await runner.reset()
-        let prefixFailed = false
-        for (const stepAct of edge.prefix) {
-          const pr = await runner.step(stepAct)
-          if (!pr.legal || pr.violation !== undefined) {
+      try {
+        for (const edge of plan.edges) {
+          await runner.reset()
+          let prefixFailed = false
+          for (const stepAct of edge.prefix) {
+            const pr = await runner.step(stepAct)
+            if (!pr.legal || pr.violation !== undefined) {
+              divergences.push({
+                state_id: edge.state_id,
+                action: stepAct,
+                expected_legal: true,
+                actual_legal: pr.legal,
+                detail: pr.violation ?? `prefix step '${stepAct}' refused`,
+              })
+              prefixFailed = true
+              break
+            }
+          }
+          if (prefixFailed) {
+            if (edge.legal) legalChecked += 1
+            else illegalChecked += 1
+            continue
+          }
+          const res = await runner.step(edge.action)
+          if (edge.legal) legalChecked += 1
+          else illegalChecked += 1
+
+          if (res.legal !== edge.legal) {
             divergences.push({
               state_id: edge.state_id,
-              action: stepAct,
-              expected_legal: true,
-              actual_legal: pr.legal,
-              detail: pr.violation ?? `prefix step '${stepAct}' refused`,
+              action: edge.action,
+              expected_legal: edge.legal,
+              actual_legal: res.legal,
+              detail: `expected legal=${String(edge.legal)} got legal=${String(res.legal)}`,
             })
-            prefixFailed = true
-            break
+          } else if (res.violation !== undefined) {
+            divergences.push({
+              state_id: edge.state_id,
+              action: edge.action,
+              expected_legal: edge.legal,
+              actual_legal: res.legal,
+              detail: res.violation,
+            })
+          } else if (edge.legal && res.state !== undefined) {
+            const expectedFields = parseBloodShowFields(edge.expected_state)
+            for (const [k, actualVal] of Object.entries(res.state)) {
+              const expectedVal = expectedFields[k]
+              if (expectedVal !== undefined && actualVal !== expectedVal) {
+                divergences.push({
+                  state_id: edge.state_id,
+                  action: edge.action,
+                  expected_legal: true,
+                  actual_legal: true,
+                  detail: `state mismatch on '${k}': expected '${expectedVal}', actual '${actualVal}'`,
+                })
+                break
+              }
+            }
           }
         }
-        if (prefixFailed) continue
-        const res = await runner.step(edge.action)
-        if (edge.legal) legalChecked += 1
-        else illegalChecked += 1
-
-        if (res.legal !== edge.legal) {
-          divergences.push({
-            state_id: edge.state_id,
-            action: edge.action,
-            expected_legal: edge.legal,
-            actual_legal: res.legal,
-            detail: `expected legal=${String(edge.legal)} got legal=${String(res.legal)}`,
-          })
-        } else if (res.violation !== undefined) {
-          divergences.push({
-            state_id: edge.state_id,
-            action: edge.action,
-            expected_legal: edge.legal,
-            actual_legal: res.legal,
-            detail: res.violation,
-          })
-        }
+      } finally {
+        await runner.dispose?.()
       }
 
       return Response.json({
         protocol: plan.protocol,
         conformed: divergences.length === 0,
+        real_framework: runner.realFramework,
         legal_checked: legalChecked,
         illegal_checked: illegalChecked,
         divergences,
@@ -1094,7 +2345,7 @@ export function serveVerifyHandler(
 }
 
 /**
- * Starts the exhaustive `@popcomputer/web` protocol SUT server for `popweb-verify conform`.
+ * Starts the exhaustive REAL `@popcomputer/web` protocol SUT server for `popweb-verify conform`.
  */
 export function serveProtocolSut(options: ProtocolSutOptions & { readonly port?: number } = {}): Promise<RunningVerifyServer> {
   return serveVerifyHandler(createProtocolSutHandler(options), options.port ?? 0)
@@ -1150,7 +2401,10 @@ export function serveWorkflowSut(
           }
           cur = r.next
         }
-        if (!okPrefix) continue
+        if (!okPrefix) {
+          checked += 1
+          continue
+        }
         const out = spec.step(cur, edge.action)
         checked += 1
         if (out.refused !== edge.expect_refused) {

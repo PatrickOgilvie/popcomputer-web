@@ -72,13 +72,26 @@ describe('@popcomputer/web/verify adapter', () => {
     expect(lines[1]?.return_t).toBeNull()
   })
 
-  test.skipIf(!HAS_BIN)('Pillar 1: exhaustive real-TS conformance across all 12 protocols + fault catch', async () => {
+  test.skipIf(!HAS_BIN)('Pillar 1: exhaustive real-TS conformance across all 12 protocols + fault catch + fail-closed empty {} SUT', async () => {
     const cleanSut = await serveProtocolSut()
     try {
-      const res = await runVerify(['conform', 'all', '--sut', cleanSut.url])
+      const res = await runVerify(['conform', 'all', '--sut', cleanSut.url, '--json'])
       expect(res.status).toBe(0)
-      expect(res.stdout).toContain('12 protocols')
-      expect(res.stdout).not.toContain('DIVERGED')
+      const parsed = JSON.parse(res.stdout) as ReadonlyArray<{
+        readonly protocol: string
+        readonly verdict: string
+        readonly conformed: boolean
+        readonly real_framework: boolean
+        readonly legal_checked: number
+        readonly illegal_checked: number
+      }>
+      expect(parsed.length).toBe(12)
+      for (const r of parsed) {
+        expect(r.conformed).toBe(true)
+        expect(r.verdict).toBe('TESTED')
+        expect(r.real_framework).toBe(true)
+        expect(r.legal_checked + r.illegal_checked).toBeGreaterThan(0)
+      }
     } finally {
       await cleanSut.close()
     }
@@ -92,13 +105,24 @@ describe('@popcomputer/web/verify adapter', () => {
     } finally {
       await faultySut.close()
     }
-  })
 
-  test.skipIf(!HAS_BIN)('Pillar 2: popweb-verify table proves real @popcomputer/web machine tables', async () => {
+    // Fail-closed: a broken SUT server answering empty `{}` MUST fail (never manufacture pass)!
+    const emptySut = await serveVerifyHandler(async () => Response.json({}))
+    try {
+      const res = await runVerify(['conform', 'magic-link', '--sut', emptySut.url])
+      expect(res.status).toBe(2)
+      expect(res.stderr).toContain('missing required')
+    } finally {
+      await emptySut.close()
+    }
+  }, 20_000)
+
+  test.skipIf(!HAS_BIN)('Pillar 2: popweb-verify table proves ALL real @popcomputer/web machine tables (including flashCookieTable)', async () => {
     for (const exported of [
       exportMachineTable('pendingCacheTags', pendingCacheTagsTable, 'Open', ['Taken']),
       exportMachineTable('pendingPurges', pendingPurgesTable, 'Open', ['Settled']),
       exportMachineTable('transaction', transactionTable, 'Open', ['Poisoned']),
+      exportMachineTable('flashCookie', flashCookieTable, ['Empty', 'Holding', 'Unreadable'], []),
     ]) {
       const res = await runVerify(['table', '-'], JSON.stringify(exported))
       expect(res.status).toBe(0)
@@ -106,10 +130,10 @@ describe('@popcomputer/web/verify adapter', () => {
     }
   })
 
-  test.skipIf(!HAS_BIN)('Pillar 3: popweb-verify workflows --live proves static + real TS workflow conformance', async () => {
+  test.skipIf(!HAS_BIN)('Pillar 3: popweb-verify workflows --live proves conformance and fails closed on 0-checked / diverged SUT', async () => {
     const manifest = {
       format: 1,
-      framework: '1.27.1',
+      framework: '1.27.2',
       mail: { binding: 'EMAIL', from: 'hi@example.com', kinds: [{ name: 'welcome', input: { type: 'object' } }] },
       workflows: [
         {
@@ -148,13 +172,38 @@ describe('@popcomputer/web/verify adapter', () => {
         },
       },
     ])
+    const zeroSut = await serveVerifyHandler(async () => Response.json({ workflow: 'onboarding', conformed: true, checked: 0, divergences: [] }))
+    const divergedSut = await serveWorkflowSut([
+      {
+        id: 'onboarding',
+        initial: 'send',
+        step: (st, act) => {
+          if (st === 'send' && act === 'then') return { next: 'done', refused: false } // wrong target!
+          return { next: st, refused: true }
+        },
+      },
+    ])
     try {
       const res = await runVerify(['workflows', '-', '--live', sut.url], JSON.stringify(manifest))
       expect(res.status).toBe(0)
       expect(res.stdout).toContain('[PROVED]')
       expect(res.stdout).toContain('[LIVE CONFORMS]')
+
+      // Fail-closed: checked=0 MUST fail with exit 2!
+      const zRes = await runVerify(['workflows', '-', '--live', zeroSut.url], JSON.stringify(manifest))
+      expect(zRes.status).toBe(2)
+
+      // Honest JSON: live divergence MUST emit verdict=FAILED and proved=false!
+      const dRes = await runVerify(['workflows', '-', '--live', divergedSut.url, '--json'], JSON.stringify(manifest))
+      expect(dRes.status).toBe(1)
+      const dJson = JSON.parse(dRes.stdout) as { readonly verdict: string; readonly proved: boolean; readonly live_conformed: boolean }
+      expect(dJson.verdict).toBe('FAILED')
+      expect(dJson.proved).toBe(false)
+      expect(dJson.live_conformed).toBe(false)
     } finally {
       await sut.close()
+      await zeroSut.close()
+      await divergedSut.close()
     }
   })
 
@@ -272,7 +321,7 @@ describe('@popcomputer/web/verify adapter', () => {
     try {
       const okRes = await runVerify(['live', cleanServer.url, '--manifest', manifestPath, '--trials', '12', '--canary', 'OWNER_CANARY_42'])
       expect(okRes.status).toBe(0)
-      expect(okRes.stdout).toContain('[PASSED]')
+      expect(okRes.stdout).toContain('[TESTED]')
 
       const badRes = await runVerify(['live', buggyServer.url, '--manifest', manifestPath, '--trials', '12', '--canary', 'OWNER_CANARY_42'])
       expect(badRes.status).toBe(1)
