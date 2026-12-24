@@ -222,7 +222,7 @@ export interface SeedVerifyWorldOptions {
   readonly afterSeed?: (db: unknown, world: VerifyWorld) => Promise<void>
 }
 
-const AUTH_SKIP_ROLES = new Set(['session', 'account', 'verification', 'rateLimit'])
+const AUTH_SKIP_ROLES = new Set(['account', 'verification', 'rateLimit'])
 
 function deterministicUuid(slot: number): string {
   const hex = slot.toString(16).padStart(12, '0')
@@ -451,7 +451,11 @@ export function buildRowForTable(
           low.includes('tags') ||
           low.includes('hashes') ||
           low.includes('items') ||
-          low.includes('domains')
+          low.includes('domains') ||
+          low.includes('changes') ||
+          low.includes('steps') ||
+          low.includes('rules') ||
+          low.includes('events')
         row[jsKey] = isArrayJson ? '[]' : '{}'
       } else if (low.includes('email')) {
         row[jsKey] = `${tenantPrefix}-${rt.sqlName}-${slotBase}@verify.local`
@@ -523,7 +527,7 @@ export async function seedVerifyWorld(
   for (const rt of resolved) {
     if (skipSet.has(rt.sqlName) || skipSet.has(rt.key)) continue
     if (rt.meta.role !== null && AUTH_SKIP_ROLES.has(rt.meta.role)) continue
-    if (rt.sqlName === 'rate_limit' || rt.sqlName === 'session' || rt.sqlName === 'account' || rt.sqlName === 'verification') continue
+    if (rt.sqlName === 'rate_limit' || rt.sqlName === 'account' || rt.sqlName === 'verification') continue
 
     const overrides = options.rowOverrides?.[rt.sqlName] ?? options.rowOverrides?.[rt.key]
 
@@ -549,8 +553,11 @@ export async function seedVerifyWorld(
       try {
         await drizzleDb.insert(rt.table).values([ownerUser, memberUser, strangerUser])
         ownerRecords.set(rt.sqlName, ownerUser)
+        ownerRecords.set(rt.key, ownerUser)
         memberRecords.set(rt.sqlName, memberUser)
+        memberRecords.set(rt.key, memberUser)
         strangerRecords.set(rt.sqlName, strangerUser)
+        strangerRecords.set(rt.key, strangerUser)
         seededTables.push(rt.sqlName)
       } catch (err) {
         seedWarnings.push(`table '${rt.sqlName}': ${err instanceof Error ? err.message : String(err)}`)
@@ -567,11 +574,13 @@ export async function seedVerifyWorld(
     try {
       await drizzleDb.insert(rt.table).values(oBuilt.row)
       ownerRecords.set(rt.sqlName, oBuilt.row)
-      if (oBuilt.placedCanary) ownerCanaries.push(ownerMarker)
+      ownerRecords.set(rt.key, oBuilt.row)
+      if (oBuilt.placedCanary && rt.sqlName !== 'session') ownerCanaries.push(ownerMarker)
 
       await drizzleDb.insert(rt.table).values(sBuilt.row)
       strangerRecords.set(rt.sqlName, sBuilt.row)
-      if (sBuilt.placedCanary) strangerCanaries.push(strangerMarker)
+      strangerRecords.set(rt.key, sBuilt.row)
+      if (sBuilt.placedCanary && rt.sqlName !== 'session') strangerCanaries.push(strangerMarker)
 
       // For membership tables, also seed Tenant A's low-privilege `member` row!
       if (isMembershipTable(rt, userTableName)) {
@@ -581,6 +590,7 @@ export async function seedVerifyWorld(
         try {
           await drizzleDb.insert(rt.table).values(mBuilt.row)
           memberRecords.set(rt.sqlName, mBuilt.row)
+          memberRecords.set(rt.key, mBuilt.row)
         } catch {
           // Optional member membership row (may hit a unique constraint in 1:1 tables)
         }
@@ -854,13 +864,21 @@ export function resolveRoutePath(
       continue
     }
 
-    // Look up bound model's table in Tenant A's seeded world!
+    // Look up bound model's table in Tenant A's seeded world (handles both camelCase schema key and snake_case SQL name!)
     const mdl = modelByParam.get(paramName)
     if (mdl !== undefined) {
-      const rec = world.ownerRecords.get(mdl.table)
+      const rec =
+        world.ownerRecords.get(mdl.table) ??
+        world.ownerRecords.get(camelToSnake(mdl.table)) ??
+        world.ownerRecords.get(snakeToCamel(mdl.table))
       if (rec !== undefined) {
         const lookupCol = explicitCol ?? mdl.column ?? mdl.primaryKey ?? 'id'
-        const val = rec[lookupCol] ?? rec[snakeToCamel(lookupCol)] ?? rec.id ?? rec.slug
+        const val =
+          rec[lookupCol] ??
+          rec[snakeToCamel(lookupCol)] ??
+          rec[camelToSnake(lookupCol)] ??
+          rec.id ??
+          rec.slug
         if (val !== undefined) {
           out.push(String(val))
           continue
@@ -868,13 +886,22 @@ export function resolveRoutePath(
       }
     }
 
-    // Heuristic table lookup by param name (e.g. {workspace}, {org}, {project})
-    const pNorm = paramName.toLowerCase().replace(/_/g, '')
+    // Heuristic table lookup by param name (e.g. {workspace}, {org}, {ruleId}, {destinationId}, {silenceId})
+    const pNormRaw = paramName.toLowerCase().replace(/_/g, '')
+    const pNorm = pNormRaw.endsWith('id') && pNormRaw.length > 2 ? pNormRaw.slice(0, -2) : pNormRaw
     let matched: string | undefined
     for (const [tblName, rec] of world.ownerRecords) {
       const tNorm = tblName.toLowerCase().replace(/_/g, '')
-      if (tNorm === pNorm || tNorm === `${pNorm}s` || (pNorm === 'org' && tNorm.startsWith('org'))) {
-        const val = explicitCol !== undefined ? rec[explicitCol] ?? rec[snakeToCamel(explicitCol)] : rec.id ?? rec.slug
+      if (
+        tNorm === pNorm ||
+        tNorm === `${pNorm}s` ||
+        (pNorm === 'org' && tNorm.startsWith('org')) ||
+        (pNorm.length >= 4 && (tNorm.endsWith(pNorm) || tNorm.endsWith(`${pNorm}s`)))
+      ) {
+        const val =
+          explicitCol !== undefined
+            ? rec[explicitCol] ?? rec[snakeToCamel(explicitCol)] ?? rec[camelToSnake(explicitCol)]
+            : rec.id ?? rec.slug
         if (val !== undefined) {
           matched = String(val)
           break
@@ -897,6 +924,10 @@ export function resolveRoutePath(
 
 function snakeToCamel(s: string): string {
   return s.replace(/_([a-z])/g, (_m, c: string) => c.toUpperCase())
+}
+
+function camelToSnake(s: string): string {
+  return s.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()
 }
 
 // ============================================================================
@@ -930,6 +961,13 @@ export interface RunVerifyCampaignOptions {
   readonly envFor?: (identity: VerifyIdentity, world: VerifyWorld) => unknown
   /** Optional real session Cookie header per identity (e.g. from `register()` / Better Auth). */
   readonly cookies?: Partial<Record<VerifyIdentity, string>>
+  /** Optional per-route request headers builder (e.g. Bearer API tokens, internal worker leases, webhook HMAC signatures). */
+  readonly headersFor?: (
+    identity: VerifyIdentity,
+    route: WebRouteJson,
+    world: VerifyWorld,
+    context: { readonly path: string; readonly body: string | undefined }
+  ) => Record<string, string> | undefined
   /** Explicit URL path parameter overrides on top of auto-seeded records. */
   readonly params?: Readonly<Record<string, string>>
   /** Explicit request JSON body overrides keyed by `route.id` or `route.routePath`. */
@@ -1024,6 +1062,7 @@ export async function runVerifyCampaign(
 
   // oxlint-disable-next-line effecttsgo/async-function -- Single isolated trial with snapshot/diff/rollback.
   const runTrial = async (
+    route: WebRouteJson,
     method: string,
     path: string,
     identity: VerifyIdentity,
@@ -1037,18 +1076,27 @@ export async function runVerifyCampaign(
       queueBefore.set(name, q.sent().length)
     }
 
+    let bodyStr: string | undefined
+    if (bodyObj !== undefined && isUnsafeHttpMethod(method)) {
+      bodyStr = JSON.stringify(bodyObj)
+    }
+
     const identityCookie = options.cookies?.[identity]
+    const rawDynamicHeaders = options.headersFor?.(identity, route, world, { path, body: bodyStr }) ?? {}
+    // Real browser cross-origin CSRF carries cookies + evil Origin, never a forged Authorization header.
+    const dynamicHeaders: Record<string, string> = {}
+    for (const [hk, hv] of Object.entries(rawDynamicHeaders)) {
+      if (probe === 'cross-origin' && hk.toLowerCase() === 'authorization') continue
+      dynamicHeaders[hk] = hv
+    }
     const headers = new Headers({
       Accept: 'application/json',
       Origin: origin,
       ...(identityCookie !== undefined && identityCookie.length > 0 ? { Cookie: identityCookie } : {}),
+      ...dynamicHeaders,
+      ...(bodyStr !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...extraHeaders,
     })
-    let bodyStr: string | undefined
-    if (bodyObj !== undefined && isUnsafeHttpMethod(method)) {
-      headers.set('Content-Type', 'application/json')
-      bodyStr = JSON.stringify(bodyObj)
-    }
 
     const req = new Request(`${origin}${path}`, {
       method: method.toUpperCase(),
@@ -1125,35 +1173,35 @@ export async function runVerifyCampaign(
 
     if (needsAuth) {
       // 1. Authorized owner with exact valid request
-      trials.push(await runTrial(method, validPath, 'owner', 'valid', bodyObj))
+      trials.push(await runTrial(r, method, validPath, 'owner', 'valid', bodyObj))
       // 2. Signed-out boundary check
-      trials.push(await runTrial(method, validPath, 'signedOut', 'auth-boundary', bodyObj))
+      trials.push(await runTrial(r, method, validPath, 'signedOut', 'auth-boundary', bodyObj))
       // 3. Tenant B (`stranger`) isolation check
       if (owned) {
-        trials.push(await runTrial(method, validPath, 'stranger', 'ownership-stranger', bodyObj))
-        trials.push(await runTrial(method, missingPath, 'stranger', 'ownership-missing', bodyObj))
+        trials.push(await runTrial(r, method, validPath, 'stranger', 'ownership-stranger', bodyObj))
+        trials.push(await runTrial(r, method, missingPath, 'stranger', 'ownership-missing', bodyObj))
       } else if (opaqueG) {
-        trials.push(await runTrial(method, validPath, 'stranger', 'guarded-stranger', bodyObj))
+        trials.push(await runTrial(r, method, validPath, 'stranger', 'guarded-stranger', bodyObj))
         // Also record low-privilege Tenant A `member` observation
-        trials.push(await runTrial(method, validPath, 'member', 'guarded-member', bodyObj))
+        trials.push(await runTrial(r, method, validPath, 'member', 'guarded-member', bodyObj))
       } else if (method === 'GET') {
         // List / signed-in page: also run as `stranger` so pw_judge verifies bidirectional canary isolation!
-        trials.push(await runTrial(method, validPath, 'stranger', 'valid', undefined))
+        trials.push(await runTrial(r, method, validPath, 'stranger', 'valid', undefined))
       }
       // 4. Cross-origin CSRF probe on mutating routes (exact same valid body, evil Origin!)
       if (mutating) {
         trials.push(
-          await runTrial(method, validPath, 'owner', 'cross-origin', bodyObj, {
+          await runTrial(r, method, validPath, 'owner', 'cross-origin', bodyObj, {
             Origin: 'https://evil.example',
           })
         )
       }
     } else {
       // Public / guest route
-      trials.push(await runTrial(method, validPath, 'signedOut', 'valid', bodyObj))
+      trials.push(await runTrial(r, method, validPath, 'signedOut', 'valid', bodyObj))
       if (mutating) {
         trials.push(
-          await runTrial(method, validPath, 'signedOut', 'cross-origin', bodyObj, {
+          await runTrial(r, method, validPath, 'signedOut', 'cross-origin', bodyObj, {
             Origin: 'https://evil.example',
           })
         )

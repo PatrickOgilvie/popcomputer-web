@@ -218,6 +218,13 @@ export interface InterrogateAppOptions extends RunVerifyCampaignOptions {
     user: Record<string, unknown> | undefined,
     world: VerifyWorld
   ) => unknown
+  /** Optional per-route request headers builder supporting all 6 lattice roles (e.g. Bearer tokens, lease tokens, HMAC webhooks). */
+  readonly roleHeadersFor?: (
+    role: InterrogationRole,
+    route: WebRouteJson,
+    world: VerifyWorld,
+    context: { readonly path: string; readonly body: string | undefined }
+  ) => Record<string, string> | undefined
   /** Maximum repair iterations per 422 route. Default `3`. */
   readonly maxRepairRounds?: number
   /** Toggle individual adaptive probe families (all enabled by default). */
@@ -248,6 +255,31 @@ export interface InterrogateAppResult {
 
 function normKey(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+function camelToSnake(s: string): string {
+  return s.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase()
+}
+
+function mergeCookieHeader(existing: string | undefined, setCookies: ReadonlyArray<string>): string | undefined {
+  const jar = new Map<string, string>()
+  if (existing !== undefined && existing.length > 0) {
+    for (const part of existing.split(';')) {
+      const eq = part.indexOf('=')
+      if (eq > 0) jar.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim())
+    }
+  }
+  for (const sc of setCookies) {
+    const first = sc.split(';')[0] ?? ''
+    const eq = first.indexOf('=')
+    if (eq > 0) {
+      const name = first.slice(0, eq).trim()
+      const val = first.slice(eq + 1).trim()
+      if (val.length > 0) jar.set(name, val)
+    }
+  }
+  if (jar.size === 0) return undefined
+  return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
 }
 
 function is2xxOrPrg(status: number): boolean {
@@ -406,6 +438,14 @@ const DOMAIN_FALLBACK_SAMPLES: ReadonlyArray<unknown> = [
 
 function semanticCandidateForField(fieldName: string, world: VerifyWorld, seq: number): unknown | undefined {
   const low = fieldName.toLowerCase()
+  const norm = normKey(fieldName)
+  if (norm === 'orgid' || norm.endsWith('orgid') || norm === 'organizationid' || norm.endsWith('organizationid')) {
+    for (const [tblName, rec] of world.ownerRecords) {
+      if (tblName.toLowerCase().startsWith('org') && !tblName.toLowerCase().includes('member') && !tblName.toLowerCase().includes('invit') && !tblName.toLowerCase().includes('inbox') && !tblName.toLowerCase().includes('messag')) {
+        if (rec.id !== undefined) return String(rec.id)
+      }
+    }
+  }
   if (low.endsWith('id') && low.length > 2) {
     const stem = low.slice(0, -2).replace(/_/g, '')
     for (const [tblName, rec] of world.ownerRecords) {
@@ -423,13 +463,17 @@ function semanticCandidateForField(fieldName: string, world: VerifyWorld, seq: n
   }
   if (low.includes('email')) return `verify-new-${seq}@verify.local`
   if (low.includes('password')) return 'CorrectHorseBatteryStaple123!'
-  if (low.includes('cidr') || low.includes('subnet')) return '10.0.0.0/24'
+  if (low.includes('cidr') || low.includes('subnet') || low.includes('allowlist')) return '10.0.0.0/24'
   if (low.includes('cron')) return '0 3 * * *'
+  if (low === 'month' || low.endsWith('_month') || low.endsWith('month')) return '2026-06'
+  if (low.includes('base64')) return 'aGVsbG8gd29ybGQ='
+  if (low.includes('redirect_uris') || low.includes('redirecturis')) return ['https://client.verify.local/callback']
   if (low.includes('url') || low.includes('website') || low.includes('endpoint') || low.includes('origin')) {
     return `https://app-${seq}.verify.local/hook`
   }
-  if (low.includes('domain') || low.includes('hostname') || low === 'host') return `app-${seq}.verify.local`
+  if (low.includes('domain') || low.includes('hostname') || low === 'host') return `app-${seq}.example.com`
   if (low.includes('slug') || low.includes('handle') || low.includes('subdomain')) return `verify-new-slug-${seq}`
+  if (low.includes('path') && !low.includes('filepath')) return '/pricing'
   if (low.includes('currency')) return 'usd'
   if (low.includes('amount') || low.includes('price') || low.includes('cents') || low.includes('credit') || low.includes('qty') || low.includes('quantity') || low.includes('seats')) {
     return 100
@@ -614,6 +658,16 @@ function extractValidationErrors(bodyText: string): Record<string, string> {
         }
       }
     }
+    if (Object.keys(out).length === 0 && typeof rec.message === 'string') {
+      const m = rec.message.match(/Validation failed for:\s*([a-zA-Z0-9_,\s]+)/i)
+      if (m !== null) {
+        for (const f of m[1]!.split(',').map((s) => s.trim()).filter((s) => s.length > 0)) {
+          out[f] = rec.message
+        }
+      } else if (rec.message.length > 0) {
+        out._message = rec.message
+      }
+    }
   } catch {
     // Non-JSON 422 response
   }
@@ -640,8 +694,39 @@ function repairFieldFromMessage(
     return { action: 'delete' }
   }
 
+  if (msg.includes('valid json array') || (msg.includes('json') && msg.includes('array'))) {
+    return { action: 'set', value: '[]' }
+  }
   if (msg.includes('valid json') || (msg.includes('json') && !msg.includes('unexpected'))) {
-    return { action: 'set', value: fLow.includes('list') || fLow.includes('array') || fLow.includes('items') ? '[]' : '{}' }
+    return { action: 'set', value: fLow.includes('list') || fLow.includes('array') || fLow.includes('items') || fLow.includes('redirect') ? '[]' : '{}' }
+  }
+  if (msg.includes('base64')) return { action: 'set', value: 'aGVsbG8gd29ybGQ=' }
+  if (msg.includes('sk_test_') || msg.includes('rk_test_')) {
+    return { action: 'set', value: 'sk_test_verify_000000000000000000000000' }
+  }
+  if (msg.includes('must start with "/"') || msg.includes("must start with '/'") || msg.includes('e.g. "/')) {
+    return { action: 'set', value: '/pricing' }
+  }
+  if (msg.includes('dollar amount') || msg.includes('25.00')) {
+    return { action: 'set', value: '25.00' }
+  }
+  if (msg.includes('already a member')) {
+    return { action: 'set', value: `invitee-${attempt}@verify.local` }
+  }
+  if (fLow.includes('month') || msg.includes('yyyy-mm')) {
+    return { action: 'set', value: '2026-06' }
+  }
+  if (msg.includes('top-level domain') || msg.includes('example.com')) {
+    return { action: 'set', value: `verify-${attempt}.example.com` }
+  }
+  if (msg.includes('ipv4') || msg.includes('ipv6') || msg.includes('allowlist') || msg.includes('cidr') || fLow.includes('cidr')) {
+    return { action: 'set', value: '10.0.0.0/24' }
+  }
+  if (msg.includes('redirect_uris')) {
+    return { action: 'set', value: ['https://client.verify.local/callback'] }
+  }
+  if (msg.includes('at least one scope') || (fLow.includes('scope') && msg.includes('at least one'))) {
+    return { action: 'set', value: ['read'] }
   }
 
   // Extract quoted literal / enum options from messages like `Expected "open" | "closed"` or `must be one of 'a', 'b'`
@@ -933,29 +1018,78 @@ export async function interrogateApp(
     return testEnv(layer, baseBindings as never, { database: options.db as never })
   }
 
+  // Capture any framework-set cookies (such as signed `active_org` cookies) on a read-only home/dashboard bootstrap GET!
+  const roleCookies: Partial<Record<InterrogationRole, string>> = { ...(options.cookies ?? {}) }
+  const bootstrapPaths = new Set<string>()
+  if (manifest.auth?.homePath !== undefined) bootstrapPaths.add(manifest.auth.homePath)
+  for (const r of manifest.routes) {
+    if (r.method.toLowerCase() === 'get' && (r.routePath === '/dashboard' || r.routePath === '/orgs')) {
+      bootstrapPaths.add(r.routePath)
+    }
+  }
+
+  for (const role of ['owner', 'admin', 'member', 'viewer', 'stranger'] as const) {
+    if (role === 'admin' && adminUser === undefined) continue
+    if (role === 'viewer' && viewerUser === undefined) continue
+    for (const bp of bootstrapPaths) {
+      const req = new Request(`${origin}${bp}`, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Origin: origin,
+          ...(roleCookies[role] !== undefined ? { Cookie: roleCookies[role]! } : {}),
+        },
+      })
+      try {
+        const res = await web.app.request(req, undefined, envForRole(role))
+        const setCookies =
+          typeof res.headers.getSetCookie === 'function'
+            ? res.headers.getSetCookie()
+            : res.headers.get('set-cookie') !== null
+              ? [res.headers.get('set-cookie')!]
+              : []
+        if (setCookies.length > 0) {
+          roleCookies[role] = mergeCookieHeader(roleCookies[role], setCookies)
+        }
+      } catch {
+        // Ignore bootstrap errors
+      }
+    }
+  }
+  // Restore baseline in case any first-visit guard wrote rows during cookie bootstrap
+  const postBootSnap = await snapshotter.capture()
+  if (snapshotter.diff(baseline, postBootSnap).length > 0) {
+    await snapshotter.restore(baseline)
+  }
+
   // oxlint-disable-next-line effecttsgo/async-function -- Low-level HTTP sender against app.request.
   const sendRaw = async (
+    route: WebRouteJson,
     method: string,
     path: string,
     role: InterrogationRole,
     body: Record<string, unknown> | string | undefined,
     extraHeaders: Record<string, string> = {}
   ): Promise<{ readonly status: number; readonly body: string; readonly location: string }> => {
-    const cookie =
-      role === 'owner' || role === 'member' || role === 'stranger' || role === 'signedOut'
-        ? options.cookies?.[role]
-        : undefined
+    let bodyStr: string | undefined
+    if (body !== undefined && isUnsafeHttpMethod(method)) {
+      bodyStr = typeof body === 'string' ? body : JSON.stringify(body)
+    }
+    const cookie = roleCookies[role]
+    const dynamicHeaders =
+      options.roleHeadersFor?.(role, route, world, { path, body: bodyStr }) ??
+      (role === 'owner' || role === 'member' || role === 'stranger' || role === 'signedOut'
+        ? options.headersFor?.(role, route, world, { path, body: bodyStr })
+        : undefined) ??
+      {}
     const headers = new Headers({
       Accept: 'application/json',
       Origin: origin,
       ...(cookie !== undefined && cookie.length > 0 ? { Cookie: cookie } : {}),
+      ...dynamicHeaders,
+      ...(bodyStr !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...extraHeaders,
     })
-    let bodyStr: string | undefined
-    if (body !== undefined && isUnsafeHttpMethod(method)) {
-      headers.set('Content-Type', 'application/json')
-      bodyStr = typeof body === 'string' ? body : JSON.stringify(body)
-    }
     const req = new Request(`${origin}${path}`, {
       method: method.toUpperCase(),
       headers,
@@ -1001,7 +1135,7 @@ export async function interrogateApp(
 
     if (!enabled.repair422) continue
 
-    let res = await sendRaw(method, validPath, primaryRole, candidate)
+    let res = await sendRaw(r, method, validPath, primaryRole, candidate)
     let afterSnap = await snapshotter.capture()
     let diff = snapshotter.diff(baseline, afterSnap)
     if (diff.length > 0) await snapshotter.restore(baseline)
@@ -1021,6 +1155,20 @@ export async function interrogateApp(
         let changed = false
         for (const [field, msg] of errEntries) {
           if (field === '_root' || field === '_form') continue
+          if (field === '_message') {
+            // Apply message-level repair to the most relevant field in `current`
+            const targetKey =
+              Object.keys(current).find((k) => msg.toLowerCase().includes(k.toLowerCase())) ??
+              Object.keys(current).find((k) => typeof current[k] === 'string')
+            if (targetKey !== undefined) {
+              const repair = repairFieldFromMessage(targetKey, msg, current[targetKey], attempt, world)
+              if (repair.action === 'set') {
+                current[targetKey] = repair.value
+                changed = true
+              }
+            }
+            continue
+          }
           const repair = repairFieldFromMessage(field, msg, current[field], attempt, world)
           if (repair.action === 'delete') {
             if (field in current) {
@@ -1034,7 +1182,7 @@ export async function interrogateApp(
         }
         if (!changed) break
 
-        res = await sendRaw(method, validPath, primaryRole, current)
+        res = await sendRaw(r, method, validPath, primaryRole, current)
         afterSnap = await snapshotter.capture()
         diff = snapshotter.diff(baseline, afterSnap)
         if (diff.length > 0) await snapshotter.restore(baseline)
@@ -1059,7 +1207,15 @@ export async function interrogateApp(
     bindings: baseBindings,
     mailbox,
     queues: queueSpies,
+    cookies: {
+      ...(roleCookies.owner !== undefined ? { owner: roleCookies.owner } : {}),
+      ...(roleCookies.member !== undefined ? { member: roleCookies.member } : {}),
+      ...(roleCookies.stranger !== undefined ? { stranger: roleCookies.stranger } : {}),
+      ...(roleCookies.signedOut !== undefined ? { signedOut: roleCookies.signedOut } : {}),
+    },
     envFor: (identity) => envForRole(identity),
+    headersFor: (identity, route, w, ctx) =>
+      options.roleHeadersFor?.(identity, route, w, ctx) ?? options.headersFor?.(identity, route, w, ctx),
     forms: { ...(options.forms ?? {}), ...effectiveForms },
   })
 
@@ -1106,7 +1262,7 @@ export async function interrogateApp(
     const cached = controlSnapshots.get(r.id)
     if (cached !== undefined) return cached
     const validPath = resolveRoutePath(r, world, false, options.params)
-    const res = await sendRaw(r.method, validPath, role, bodyObj)
+    const res = await sendRaw(r, r.method, validPath, role, bodyObj)
     const snap = await snapshotter.capture()
     if (snapshotter.diff(baseline, snap).length > 0) await snapshotter.restore(baseline)
     const entry = { status: res.status, snap, body: res.body }
@@ -1178,7 +1334,7 @@ export async function interrogateApp(
       if (injectedKeys.length === 0) continue
 
       const validPath = resolveRoutePath(r, world, false, options.params)
-      const res = await sendRaw(method, validPath, role, injectedPayload)
+      const res = await sendRaw(r, method, validPath, role, injectedPayload)
       const injectedSnap = await snapshotter.capture()
       if (snapshotter.diff(baseline, injectedSnap).length > 0) {
         await snapshotter.restore(baseline)
@@ -1341,7 +1497,7 @@ export async function interrogateApp(
         for (const c of cases) {
           const sentVal = typeof bodyObj[field] === 'string' ? String(c.val) : c.val
           const probeBody = { ...bodyObj, [field]: sentVal }
-          const res = await sendRaw(method, validPath, role, probeBody)
+          const res = await sendRaw(r, method, validPath, role, probeBody)
           const snap = await snapshotter.capture()
           if (snapshotter.diff(baseline, snap).length > 0) await snapshotter.restore(baseline)
 
@@ -1369,7 +1525,7 @@ export async function interrogateApp(
           { kind: 'whitespace', val: '   ' },
         ]
         for (const bc of bCases) {
-          const res = await sendRaw(method, validPath, role, { ...bodyObj, [strField]: bc.val })
+          const res = await sendRaw(r, method, validPath, role, { ...bodyObj, [strField]: bc.val })
           const snap = await snapshotter.capture()
           if (snapshotter.diff(baseline, snap).length > 0) await snapshotter.restore(baseline)
           boundaryProbes.push({
@@ -1382,7 +1538,7 @@ export async function interrogateApp(
         }
       }
       // Malformed JSON body must return 400/422, NEVER 500!
-      const badJsonRes = await sendRaw(method, validPath, role, '{malformed-json')
+      const badJsonRes = await sendRaw(r, method, validPath, role, '{malformed-json')
       const badSnap = await snapshotter.capture()
       if (snapshotter.diff(baseline, badSnap).length > 0) await snapshotter.restore(baseline)
       boundaryProbes.push({
@@ -1407,6 +1563,8 @@ export async function interrogateApp(
   ): string => {
     const customRecords = new Map(world.ownerRecords)
     customRecords.set(tableSql, row)
+    const rt = tableBySql.get(tableSql)
+    if (rt !== undefined) customRecords.set(rt.key, row)
     const customWorld: VerifyWorld = { ...world, ownerRecords: customRecords }
     return resolveRoutePath(route, customWorld, false, options.params)
   }
@@ -1442,12 +1600,13 @@ export async function interrogateApp(
           }
         }
       } else if (lastModel !== undefined) {
-        if (method === 'GET' && !showByTable.has(lastModel.table)) {
-          showByTable.set(lastModel.table, r)
-        } else if ((method === 'PATCH' || method === 'PUT') && !updateByTable.has(lastModel.table)) {
-          updateByTable.set(lastModel.table, r)
-        } else if (method === 'DELETE' && !deleteByTable.has(lastModel.table)) {
-          deleteByTable.set(lastModel.table, r)
+        const tblSql = tableBySql.has(lastModel.table) ? lastModel.table : camelToSnake(lastModel.table)
+        if (method === 'GET' && !showByTable.has(tblSql)) {
+          showByTable.set(tblSql, r)
+        } else if ((method === 'PATCH' || method === 'PUT') && !updateByTable.has(tblSql)) {
+          updateByTable.set(tblSql, r)
+        } else if (method === 'DELETE' && !deleteByTable.has(tblSql)) {
+          deleteByTable.set(tblSql, r)
         }
       }
     }
@@ -1472,7 +1631,7 @@ export async function interrogateApp(
       const ownerCanary = `__PW_CANARY_OWNER_${tableSql}__`
       if (showRoute !== undefined && seededRow !== undefined) {
         const baseShowPath = resolveRoutePath(showRoute, world, false, options.params)
-        const baseShowRes = await sendRaw('GET', baseShowPath, role, undefined)
+        const baseShowRes = await sendRaw(showRoute, 'GET', baseShowPath, role, undefined)
         if (baseShowRes.status >= 200 && baseShowRes.status < 300 && baseShowRes.body.includes(ownerCanary)) {
           baselineGetShowsCanary = true
         }
@@ -1483,7 +1642,7 @@ export async function interrogateApp(
       const createBody = textField !== undefined ? { ...createBodyBase, [textField]: createMarker } : { ...createBodyBase }
 
       const createPath = resolveRoutePath(createRoute, world, false, options.params)
-      const createRes = await sendRaw('POST', createPath, role, createBody)
+      const createRes = await sendRaw(createRoute, 'POST', createPath, role, createBody)
       const afterCreateSnap = await snapshotter.capture()
 
       const basePks = new Set((baseline.rowsByTable.get(tableSql) ?? []).map((row) => stablePk(row, pks)))
@@ -1502,7 +1661,7 @@ export async function interrogateApp(
       let checkedCreatedMarker = false
       if (showRoute !== undefined) {
         const showPath = buildPathWithRow(showRoute, tableSql, createdRow)
-        const showRes = await sendRaw('GET', showPath, role, undefined)
+        const showRes = await sendRaw(showRoute, 'GET', showPath, role, undefined)
         readAfterCreateStatus = showRes.status
         if (baselineGetShowsCanary && createdRowStoredMarker) {
           checkedCreatedMarker = true
@@ -1520,12 +1679,12 @@ export async function interrogateApp(
         const updateMarker = `__PW_LIFE_UPDATE_${tableSql}__`
         const updBody = updField !== undefined ? { ...updBase, [updField]: updateMarker } : { ...updBase }
         const updPath = buildPathWithRow(updateRoute, tableSql, createdRow)
-        const updRes = await sendRaw(updateRoute.method, updPath, role, updBody)
+        const updRes = await sendRaw(updateRoute, updateRoute.method, updPath, role, updBody)
         updateStatus = updRes.status
 
         if (showRoute !== undefined && is2xxOrPrg(updateStatus)) {
           const showPath = buildPathWithRow(showRoute, tableSql, createdRow)
-          const showRes = await sendRaw('GET', showPath, role, undefined)
+          const showRes = await sendRaw(showRoute, 'GET', showPath, role, undefined)
           readAfterUpdateStatus = showRes.status
           if (baselineGetShowsCanary && updField !== undefined) {
             checkedUpdatedMarker = true
@@ -1539,17 +1698,17 @@ export async function interrogateApp(
       let secondDeleteStatus = 0
       if (deleteRoute !== undefined) {
         const delPath = buildPathWithRow(deleteRoute, tableSql, createdRow)
-        const delRes = await sendRaw('DELETE', delPath, role, undefined)
+        const delRes = await sendRaw(deleteRoute, 'DELETE', delPath, role, undefined)
         deleteStatus = delRes.status
 
         if (showRoute !== undefined && is2xxOrPrg(deleteStatus)) {
           const showPath = buildPathWithRow(showRoute, tableSql, createdRow)
-          const showAfterDel = await sendRaw('GET', showPath, role, undefined)
+          const showAfterDel = await sendRaw(showRoute, 'GET', showPath, role, undefined)
           readAfterDeleteStatus = showAfterDel.status
         }
 
         if (is2xxOrPrg(deleteStatus)) {
-          const del2Res = await sendRaw('DELETE', delPath, role, undefined)
+          const del2Res = await sendRaw(deleteRoute, 'DELETE', delPath, role, undefined)
           secondDeleteStatus = del2Res.status
         }
       }
@@ -1593,14 +1752,15 @@ export async function interrogateApp(
       const m = r.method.toUpperCase()
       const lastModel = r.models.length > 0 ? r.models[r.models.length - 1] : undefined
       if (lastModel === undefined) continue
+      const tblSql = tableBySql.has(lastModel.table) ? lastModel.table : camelToSnake(lastModel.table)
       if (m === 'GET') {
-        const list = getsByTable.get(lastModel.table) ?? []
+        const list = getsByTable.get(tblSql) ?? []
         list.push(r)
-        getsByTable.set(lastModel.table, list)
+        getsByTable.set(tblSql, list)
       } else if (m === 'PATCH' || m === 'PUT') {
-        const list = patchesByTable.get(lastModel.table) ?? []
+        const list = patchesByTable.get(tblSql) ?? []
         list.push(r)
-        patchesByTable.set(lastModel.table, list)
+        patchesByTable.set(tblSql, list)
       }
     }
 
@@ -1625,14 +1785,14 @@ export async function interrogateApp(
           const patchPath = resolveRoutePath(patchRoute, world, false, options.params)
 
           // 1. Prime GET
-          const primeRes = await sendRaw('GET', getPath, getRole, undefined)
+          const primeRes = await sendRaw(getRoute, 'GET', getPath, getRole, undefined)
           if (primeRes.status < 200 || primeRes.status >= 300 || !primeRes.body.includes(staleMarker)) {
             continue
           }
 
           // 2. Mutate with unmistakable fresh marker
           const freshMarker = `__PW_CACHE_FRESH_${tableSql}__`
-          const mutRes = await sendRaw(patchRoute.method, patchPath, patchRole, { ...updBase, [textField]: freshMarker })
+          const mutRes = await sendRaw(patchRoute, patchRoute.method, patchPath, patchRole, { ...updBase, [textField]: freshMarker })
           const afterMutSnap = await snapshotter.capture()
           const dbHasFresh = (afterMutSnap.rowsByTable.get(tableSql) ?? []).some((row) =>
             Object.values(row).some((v) => typeof v === 'string' && v.includes(freshMarker))
@@ -1644,7 +1804,7 @@ export async function interrogateApp(
           }
 
           // 3. Re-read GET immediately — must show freshMarker, NOT staleMarker!
-          const afterRes = await sendRaw('GET', getPath, getRole, undefined)
+          const afterRes = await sendRaw(getRoute, 'GET', getPath, getRole, undefined)
           await snapshotter.restore(baseline)
 
           cacheCoherenceProbes.push({
@@ -1762,7 +1922,7 @@ export async function interrogateApp(
           clientId: number
         ): Promise<{ readonly client: number; readonly inv: number; readonly ret: number; readonly status: number; readonly body: string }> => {
           const inv = tick()
-          const res = await sendRaw(method, validPath, role, bodyObj)
+          const res = await sendRaw(r, method, validPath, role, bodyObj)
           const ret = tick()
           return { client: clientId, inv, ret, status: res.status, body: res.body }
         }
@@ -1856,8 +2016,8 @@ export async function interrogateApp(
           insTable !== undefined && insTable.meta.columns.some((c) => !c.primaryKey && c.unique)
         if (insTable !== undefined && hasUniqueCol) {
           const [p1, p2] = await Promise.all([
-            sendRaw('POST', validPath, role, bodyObj),
-            sendRaw('POST', validPath, role, bodyObj),
+            sendRaw(r, 'POST', validPath, role, bodyObj),
+            sendRaw(r, 'POST', validPath, role, bodyObj),
           ])
           const afterDupSnap = await snapshotter.capture()
           const dupDiff = snapshotter.diff(baseline, afterDupSnap)
@@ -1915,7 +2075,7 @@ export async function interrogateApp(
       const runRole = async (role: InterrogationRole): Promise<number> => {
         if (role === 'admin' && adminUser === undefined) return 0
         if (role === 'viewer' && viewerUser === undefined) return 0
-        const res = await sendRaw(method, validPath, role, bodyObj)
+        const res = await sendRaw(r, method, validPath, role, bodyObj)
         scanSecrets(r.id, role, res.status, res.body, res.location, [])
         const snap = await snapshotter.capture()
         if (snapshotter.diff(baseline, snap).length > 0) await snapshotter.restore(baseline)
