@@ -2190,8 +2190,18 @@ export class EffectRouteBuilder<
       // cache option owns this route's caching. A cached page is served
       // before any guard or route middleware runs, so a route either one
       // decides for is never cached by default: it may turn visitors away by
-      // what no cache key holds, such as their address or country.
-      pageCache: options?.cache === undefined && bindings.length === 0 && this.middlewares.length === 0 && guards === 0 && !this.policy.sensitive,
+      // what no cache key holds, such as their address or country. Non-GET
+      // methods, JSON routes, and signed-in-only routes are never default
+      // cached pages either.
+      pageCache:
+        method === 'get' &&
+        !this.answersJson &&
+        visitors !== 'signed-in' &&
+        options?.cache === undefined &&
+        bindings.length === 0 &&
+        this.middlewares.length === 0 &&
+        guards === 0 &&
+        !this.policy.sensitive,
       purges: options?.purges === true ? 'records' : options?.purges ?? [],
       form: options?.form,
       visitors,

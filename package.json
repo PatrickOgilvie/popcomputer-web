@@ -116,6 +116,11 @@
       "types": "./dist/runtime-abi.d.ts",
       "import": "./dist/runtime-abi.js",
       "default": "./dist/runtime-abi.js"
+    },
+    "./verify": {
+      "types": "./dist/verify.d.ts",
+      "import": "./dist/verify.js",
+      "default": "./dist/verify.js"
     }
   },
   "bin": {

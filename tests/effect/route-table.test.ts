@@ -118,6 +118,36 @@ describe('the route table', () => {
     expect(rows.get('post /contact')?.purges).toEqual(['tags'])
   })
 
+  test('keeps default pageCache off for non-GET, JSON, and signed-in routes', () => {
+    const { routes } = setupWeb(new Hono(), {
+      version: '1',
+      render: (page) => JSON.stringify(page),
+      schema: { user, projects, notes, orgs, tags },
+      bindings: {
+        project: routeBinding(projects, { ownedBy: 'userId' }),
+      },
+    })
+
+    routes.get('/about', ok).post('/contact', ok)
+    routes.provide(RequireGuestLayer).get('/login', ok).post('/login', ok)
+    routes.provide(RequireAuthLayer).get('/settings', ok).post('/settings', ok)
+    routes.jsonApi().get('/api/ping', ok).post('/api/ping', ok)
+    routes.endpoint(action(status, () => Effect.succeed({ up: true })))
+    routes.endpoint(action(me, () => Effect.succeed({ id: 'ada' })))
+
+    const rows = rowsOf(routes)
+    expect(rows.get('get /about')?.pageCache).toBe(true)
+    expect(rows.get('get /login')?.pageCache).toBe(true)
+    expect(rows.get('post /contact')?.pageCache).toBe(false)
+    expect(rows.get('post /login')?.pageCache).toBe(false)
+    expect(rows.get('get /settings')?.pageCache).toBe(false)
+    expect(rows.get('post /settings')?.pageCache).toBe(false)
+    expect(rows.get('get /api/ping')?.pageCache).toBe(false)
+    expect(rows.get('post /api/ping')?.pageCache).toBe(false)
+    expect(rows.get('get /api/status')?.pageCache).toBe(false)
+    expect(rows.get('get /api/me')?.pageCache).toBe(false)
+  })
+
   test('records where a failed form goes: its form option, else the page at its own path', () => {
     const rows = rowsOf(createRoutes())
 

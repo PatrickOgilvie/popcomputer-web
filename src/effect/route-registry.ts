@@ -247,7 +247,11 @@ export function routeRowOf(metadata: RouteMetadata): RouteRow {
     models: [],
     answers: 'page',
     cache: 'default',
-    pageCache: metadata.bindings.length === 0,
+    pageCache:
+      metadata.method === 'get' &&
+      (metadata.answers ?? 'page') === 'page' &&
+      (metadata.visitors ?? 'anyone') !== 'signed-in' &&
+      metadata.bindings.length === 0,
     purges: [],
     visitors: 'anyone',
     guards: 0,
