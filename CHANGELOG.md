@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.27.1] - 2026-12-24
+
+### Fixed
+
+- **SSR dev flash of unstyled HTML (FOUC) and HMR stylesheet handoff:** `reloadWorkerModules()` in `@popcomputer/web/vite` now automatically discovers client entry and transitively imported stylesheets from Vite's module graph and injects render-blocking `<link rel="stylesheet" href="...?direct" data-popweb-dev-style="...">` tags into `X-Popweb-Render: server` HTML responses before first paint (opt out with `reloadWorkerModules({ ssrStyles: false })`).
+- `vite.hmrHead(server, { styles })`, `vite.style(path, server)`, and `vite.styleLinks(paths, server)` link compiled `?direct` dev stylesheets without `data-popweb-asset` deploy-reload triggers, and `vite.hmrHead()` installs an idempotent `MutationObserver` that removes each initial `<link>` as soon as Vite injects its matching HMR `<style data-vite-dev-id>` element so live CSS edits and deletions never leave stale cascade rules behind.
+
+### Added
+
+- **`manifestAssets(manifest, entry?, options?)`:** Walks Vite's `manifest.json` (`entry.css`, transitive `imports` CSS, and optional `extraEntries` for code-split pages) and returns `{ scripts, styles, modulePreloads }` that spread directly into `createTemplate(...)`, preventing production FOUC when CSS splits across shared or page chunks.
+- **`createTemplate` `modulePreloads` and `(ctx, page)` dynamic callback:** `TemplateOptions` now accepts `modulePreloads`, and dynamic `createTemplate((ctx, page) => ...)` callbacks receive the `PageObject` as their second argument.
+
 ## [1.27.0] - 2026-12-23
 
 ### Added
