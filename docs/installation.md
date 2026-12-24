@@ -105,6 +105,11 @@ registered twice` until the dev server restarts. The plugin runs all the
 Worker's modules again instead, on a new app. The Worker's main module, such
 as `src/worker.ts`, and the browser's modules keep Vite's hot updates.
 
+The plugin also links compiled dev stylesheets (`?direct`) into
+server-rendered HTML documents (`X-Popweb-Render: server`) before first paint
+so SSR pages do not flash unstyled while Vite downloads the client module
+graph, handing off to Vite's HMR `<style>` tags as soon as they mount.
+
 The plugin also has Vite pre-bundle each of the package's entries a Worker
 imports when the dev server starts, so an application's first import of
 another, such as `@popcomputer/web/drizzle`, doesn't make Vite pre-bundle its

@@ -118,6 +118,43 @@ the page's `<Head>` gives after its own head; a `<Head title>` takes the place
 of the template's title. The page object is written as without `ssr`, with
 every `<`, `>` and `&` escaped.
 
+## Stylesheets without a flash
+
+Because the server's HTML paints before the client script runs, its
+stylesheets must be render-blocking `<link rel="stylesheet">` tags in `<head>`,
+never deferred (`media="print"`) or left solely to JS imports:
+
+- **In production,** spread `manifestAssets(manifest)` into `createTemplate`:
+  it walks `entry.css` and every transitively imported chunk's CSS from Vite's
+  `manifest.json` (plus `extraEntries` for code-split pages):
+
+```ts
+import { createTemplate, manifestAssets, vite } from '@popcomputer/web'
+
+export const template = createTemplate((c, page) =>
+  c.env.ENVIRONMENT === 'development'
+    ? {
+        title: 'Acme',
+        scripts: [vite.script('/src/main.tsx', new URL(c.req.url).origin)],
+        head: vite.hmrHead(new URL(c.req.url).origin, { styles: ['/src/styles.css'] }),
+      }
+    : {
+        title: 'Acme',
+        ...manifestAssets(manifest, 'src/main.tsx', {
+          extraEntries: [`src/pages/${page.component}.tsx`],
+        }),
+      }
+)
+```
+
+- **In development,** `reloadWorkerModules()` in `@popcomputer/web/vite`
+  automatically links the client entry's compiled stylesheets (`?direct`) into
+  `X-Popweb-Render: server` HTML responses before first paint. Applications
+  running Wrangler beside a separate Vite server pass `{ styles }` to
+  `vite.hmrHead(...)` (or `vite.styleLinks(...)`). In both setups,
+  `vite.hmrHead()` removes each initial `<link>` as soon as Vite injects its
+  HMR `<style data-vite-dev-id>` so live CSS edits and deletions stay clean.
+
 ## When drawing fails
 
 A page that throws while the server draws it is never a failed request:

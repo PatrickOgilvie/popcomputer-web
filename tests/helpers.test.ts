@@ -5,7 +5,9 @@
  */
 
 import { describe, test, expect } from 'bun:test'
-import { createTemplate, createVersion, serializePage, vite } from '../src/helpers.js'
+import { runInNewContext } from 'node:vm'
+import type { Context } from 'hono'
+import { createTemplate, createVersion, manifestAssets, serializePage, vite } from '../src/helpers.js'
 import type { PageObject } from '../src/types.js'
 
 describe('createTemplate', () => {
@@ -554,4 +556,239 @@ describe('vite', () => {
       expect(() => vite.hmrHead(origin)).toThrow('Vite dev server origin')
     }
   )
+
+  test('vite.style appends ?direct without duplicating it and preserves existing query parameters', () => {
+    expect(vite.style()).toBe('http://localhost:5173/src/styles.css?direct')
+    expect(vite.style('/src/app.css', 'https://app.localhost')).toBe('https://app.localhost/src/app.css?direct')
+    expect(vite.style('/src/app.css?v=1', 5174)).toBe('http://localhost:5174/src/app.css?v=1&direct')
+    expect(vite.style('/src/app.css?direct', 5174)).toBe('http://localhost:5174/src/app.css?direct')
+  })
+
+  test('vite.styleLinks and vite.hmrHead emit render-blocking dev stylesheet links without data-popweb-asset', () => {
+    const links = vite.styleLinks(['/src/styles.css', '/src/footer.css'], 'https://app.localhost')
+
+    expect(links).toContain(
+      '<link rel="stylesheet" href="https://app.localhost/src/styles.css?direct" data-popweb-dev-style="/src/styles.css">'
+    )
+    expect(links).toContain(
+      '<link rel="stylesheet" href="https://app.localhost/src/footer.css?direct" data-popweb-dev-style="/src/footer.css">'
+    )
+    expect(links).not.toContain('data-popweb-asset')
+
+    const head = vite.hmrHead('https://app.localhost', { styles: ['/src/styles.css'] })
+    expect(head.indexOf('data-popweb-dev-style="/src/styles.css"')).toBeLessThan(
+      head.indexOf('import RefreshRuntime')
+    )
+    expect(head).toContain('MutationObserver')
+  })
+
+  test('vite.hmrHead handoff removes matching dev stylesheet links once Vite injects HMR style tags and leaves unrelated links alone', () => {
+    const headHtml = vite.hmrHead('https://app.localhost', { styles: ['/src/styles.css'] })
+    const moduleScript = /<script type="module">([\s\S]*?)<\/script>/.exec(headHtml)?.[1] ?? ''
+    // Strip the ESM import line so the inline runtime body runs cleanly in node:vm.
+    const runnable = moduleScript.replace(/^\s*import RefreshRuntime from .*$/m, 'const RefreshRuntime = { injectIntoGlobalHook() {} }')
+
+    interface MockNode {
+      readonly tag: 'link' | 'style'
+      readonly attrs: Record<string, string>
+      removed: boolean
+      getAttribute(name: string): string | null
+      remove(): void
+    }
+
+    const nodes: MockNode[] = []
+    let observerCallback: (() => void) | undefined
+
+    const makeNode = (tag: 'link' | 'style', attrs: Record<string, string>): MockNode => {
+      const node: MockNode = {
+        tag,
+        attrs,
+        removed: false,
+        getAttribute: (name) => (Object.hasOwn(attrs, name) ? attrs[name] : null),
+        remove: () => {
+          node.removed = true
+          const idx = nodes.indexOf(node)
+          if (idx !== -1) nodes.splice(idx, 1)
+        },
+      }
+      nodes.push(node)
+      return node
+    }
+
+    // Initial dev links: explicit data-popweb-dev-style, /@fs/ monorepo link, plain same-origin link,
+    // external Google Fonts link, and an unrelated static public stylesheet.
+    const mainLink = makeNode('link', {
+      rel: 'stylesheet',
+      href: 'https://app.localhost/src/styles.css?direct',
+      'data-popweb-dev-style': '/src/styles.css',
+    })
+    const fsLink = makeNode('link', {
+      rel: 'stylesheet',
+      href: 'https://app.localhost/@fs/C:/repo/packages/ui/theme.css?direct',
+      'data-popweb-dev-style': '/@fs/C:/repo/packages/ui/theme.css',
+    })
+    const sameOriginLink = makeNode('link', {
+      rel: 'stylesheet',
+      href: 'https://app.localhost/src/footer.css?direct',
+    })
+    const externalFonts = makeNode('link', {
+      rel: 'stylesheet',
+      href: 'https://fonts.googleapis.com/css2?family=Inter',
+    })
+    const staticPublic = makeNode('link', {
+      rel: 'stylesheet',
+      href: 'https://app.localhost/print.css',
+    })
+
+    // Already injected before the observer runs (POSIX path).
+    makeNode('style', { 'data-vite-dev-id': '/Users/dev/app/src/styles.css' })
+
+    const documentHead = {
+      querySelectorAll(selector: string) {
+        if (selector === 'style[data-vite-dev-id]') {
+          return nodes.filter((n) => n.tag === 'style' && n.getAttribute('data-vite-dev-id') !== null)
+        }
+        if (selector === 'link[rel="stylesheet"]') {
+          return nodes.filter((n) => n.tag === 'link' && n.getAttribute('rel') === 'stylesheet')
+        }
+        return []
+      },
+    }
+
+    const sandboxWindow: Record<string, unknown> = {}
+    runInNewContext(runnable, {
+      window: sandboxWindow,
+      document: { head: documentHead },
+      location: { href: 'https://app.localhost/pricing', origin: 'https://app.localhost' },
+      URL,
+      MutationObserver: class {
+        constructor(callback: () => void) {
+          observerCallback = callback
+        }
+        observe() {}
+      },
+    })
+
+    // Main stylesheet was pruned immediately; others remain until Vite injects them.
+    expect(mainLink.removed).toBe(true)
+    expect(fsLink.removed).toBe(false)
+    expect(sameOriginLink.removed).toBe(false)
+    expect(externalFonts.removed).toBe(false)
+    expect(staticPublic.removed).toBe(false)
+
+    // Simulate Vite dynamically injecting Windows-path /@fs/ and footer HMR style elements.
+    makeNode('style', { 'data-vite-dev-id': 'C:\\repo\\packages\\ui\\theme.css?used' })
+    makeNode('style', { 'data-vite-dev-id': '/Users/dev/app/src/footer.css' })
+    observerCallback?.()
+
+    expect(fsLink.removed).toBe(true)
+    expect(sameOriginLink.removed).toBe(true)
+    // External fonts and unimported static CSS are untouched.
+    expect(externalFonts.removed).toBe(false)
+    expect(staticPublic.removed).toBe(false)
+  })
+})
+
+describe('manifestAssets', () => {
+  test('collects entry script, entry CSS, transitive shared-chunk CSS, and module preloads without cycles', () => {
+    const manifest = {
+      'src/main.tsx': {
+        file: 'assets/main-1.js',
+        isEntry: true,
+        css: ['assets/main-1.css'],
+        imports: ['_shared-2.js'],
+      },
+      '_shared-2.js': {
+        file: 'assets/shared-2.js',
+        css: ['assets/shared-2.css', 'assets/main-1.css'],
+        imports: ['_base-3.js', 'src/main.tsx'],
+      },
+      '_base-3.js': {
+        file: 'assets/base-3.js',
+        css: ['assets/base-3.css'],
+      },
+      'src/pages/About.tsx': {
+        file: 'assets/About-4.js',
+        isDynamicEntry: true,
+        imports: ['_shared-2.js', '_footer-5.js'],
+        css: ['assets/About-4.css'],
+      },
+      '_footer-5.js': {
+        file: 'assets/footer-5.js',
+        css: ['assets/footer-5.css'],
+      },
+    }
+
+    expect(manifestAssets(manifest)).toEqual({
+      scripts: ['/assets/main-1.js'],
+      styles: ['/assets/main-1.css', '/assets/shared-2.css', '/assets/base-3.css'],
+      modulePreloads: ['/assets/shared-2.js', '/assets/base-3.js'],
+    })
+
+    expect(manifestAssets(manifest, 'src/main.tsx', { extraEntries: ['src/pages/About.tsx'] })).toEqual({
+      scripts: ['/assets/main-1.js'],
+      styles: [
+        '/assets/main-1.css',
+        '/assets/shared-2.css',
+        '/assets/base-3.css',
+        '/assets/About-4.css',
+        '/assets/footer-5.css',
+      ],
+      modulePreloads: ['/assets/shared-2.js', '/assets/base-3.js', '/assets/About-4.js', '/assets/footer-5.js'],
+    })
+  })
+
+  test('normalizes custom base prefixes and handles string entries or missing keys', () => {
+    expect(
+      manifestAssets({ 'src/main.tsx': { file: '/assets/main.js', css: ['/assets/main.css'] } }, 'src/main.tsx', {
+        base: 'https://cdn.example.com/app',
+      })
+    ).toEqual({
+      scripts: ['https://cdn.example.com/app/assets/main.js'],
+      styles: ['https://cdn.example.com/app/assets/main.css'],
+      modulePreloads: [],
+    })
+
+    expect(manifestAssets({ 'src/main.tsx': 'assets/main.js' })).toEqual({
+      scripts: ['/assets/main.js'],
+      styles: [],
+      modulePreloads: [],
+    })
+
+    expect(manifestAssets({}, 'src/missing.tsx')).toEqual({
+      scripts: [],
+      styles: [],
+      modulePreloads: [],
+    })
+  })
+
+  test('spreads cleanly into createTemplate with per-page dynamic options', () => {
+    const manifest = {
+      'src/main.tsx': {
+        file: 'assets/main.js',
+        css: ['assets/main.css'],
+      },
+      'src/pages/Pricing.tsx': {
+        file: 'assets/Pricing.js',
+        css: ['assets/Pricing.css'],
+      },
+    }
+
+    const render = createTemplate((_ctx, page) => ({
+      title: 'Acme',
+      ...manifestAssets(manifest, 'src/main.tsx', {
+        extraEntries: [`src/pages/${page.component}.tsx`],
+      }),
+    }))
+
+    const html = render(
+      { component: 'Pricing', props: {}, url: '/pricing', version: '1' },
+      {} as Context
+    )
+
+    expect(html).toContain('<link rel="stylesheet" href="/assets/main.css" data-popweb-asset>')
+    expect(html).toContain('<link rel="stylesheet" href="/assets/Pricing.css" data-popweb-asset>')
+    expect(html).toContain('<link rel="modulepreload" href="/assets/Pricing.js">')
+    expect(html).toContain('<script type="module" src="/assets/main.js" data-popweb-asset></script>')
+  })
 })

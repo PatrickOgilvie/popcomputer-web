@@ -43,7 +43,7 @@ page takes its props from it: [Pages and props](pages.md) shows both.
 // src/app.ts
 import { Hono } from 'hono'
 import { Schema as S, Struct } from 'effect'
-import { createTemplate, createVersion, setupWeb } from '@popcomputer/web'
+import { createTemplate, createVersion, manifestAssets, setupWeb } from '@popcomputer/web'
 import { betterAuthSession } from '@popcomputer/web/auth'
 import { routeBinding } from '@popcomputer/web/effect'
 import { tableSchema } from '@popcomputer/web/schema'
@@ -60,8 +60,7 @@ export const web = setupWeb(new Hono<Env>(), {
   version: createVersion(manifest),
   render: createTemplate({
     title: 'Projects',
-    scripts: [manifest['src/main.tsx']?.file].filter(Boolean),
-    styles: manifest['src/main.tsx']?.css ?? [],
+    ...manifestAssets(manifest),
   }),
   database: (c) => createDb(c.env.DATABASE_URL),
   schema,

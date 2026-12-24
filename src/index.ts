@@ -72,9 +72,16 @@ export { RENDER_MODE_HEADER } from './types.js'
 export {
   createTemplate,
   createVersion,
+  manifestAssets,
   vite,
   TEMPLATE_SCRIPT_HASH,
+  type AssetManifest,
+  type AssetManifestEntry,
+  type ManifestAssets,
+  type ManifestAssetsOptions,
+  type TemplateOptions,
   type ViteDevServer,
+  type ViteHmrHeadOptions,
 } from './helpers.js'
 
 // Application manifest (web.toJson()) and optional host observer binding types

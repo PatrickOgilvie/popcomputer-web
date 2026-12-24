@@ -8,8 +8,11 @@
  */
 
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import type { IncomingMessage, OutgoingHttpHeader, OutgoingHttpHeaders, ServerResponse } from 'node:http'
 import { createServer, createServerModuleRunner, resolveConfig, type ViteDevServer } from 'vite'
 import type { ModuleRunner } from 'vite/module-runner'
+import { createTemplate, vite as viteHelpers } from '../src/helpers.js'
+import { RENDER_MODE_HEADER } from '../src/types.js'
 import { reloadWorkerModules } from '../src/vite.js'
 
 declare global {
@@ -272,5 +275,261 @@ describe('reloadWorkerModules', () => {
     // Vite re-optimises a dependency the plugin does not pre-bundle.
     expect(failure).toContain('With it, this follows Vite\'s "optimized dependencies changed. reloading"')
     expect(failure).toContain('restart the dev server if they are not')
+  })
+})
+
+/** Dispatch one synthetic HTTP request through Vite's Connect middleware stack. */
+function dispatchViteMiddleware(
+  viteServer: ViteDevServer,
+  request: {
+    readonly url: string
+    readonly method?: string
+    readonly headers?: Record<string, string>
+  }
+): Promise<{
+  readonly status: number
+  readonly headers: Readonly<Record<string, OutgoingHttpHeader>>
+  readonly rawHeaders: ReadonlyArray<string>
+  readonly body: string
+}> {
+  return new Promise((resolve, reject) => {
+    const headerMap: Record<string, OutgoingHttpHeader> = {}
+    const rawHeaders: string[] = []
+    let status = 200
+    const chunks: Buffer[] = []
+    let ended = false
+
+    const mockReq = {
+      url: request.url,
+      originalUrl: request.url,
+      method: request.method ?? 'GET',
+      headers: { host: 'localhost:5173', ...(request.headers ?? {}) },
+    } as unknown as IncomingMessage
+
+    const mockRes = {
+      destroyed: false,
+      get writableEnded() {
+        return ended
+      },
+      get statusCode() {
+        return status
+      },
+      set statusCode(value: number) {
+        status = value
+      },
+      setHeader(name: string, value: OutgoingHttpHeader) {
+        headerMap[name.toLowerCase()] = value
+      },
+      getHeader(name: string) {
+        return headerMap[name.toLowerCase()]
+      },
+      removeHeader(name: string) {
+        delete headerMap[name.toLowerCase()]
+      },
+      writeHead(
+        code: number,
+        messageOrHeaders?: string | OutgoingHttpHeaders | OutgoingHttpHeader[],
+        maybeHeaders?: OutgoingHttpHeaders | OutgoingHttpHeader[]
+      ) {
+        status = code
+        const hdrs = typeof messageOrHeaders === 'string' ? maybeHeaders : messageOrHeaders
+        if (Array.isArray(hdrs)) {
+          for (let i = 0; i + 1 < hdrs.length; i += 2) {
+            const key = String(hdrs[i])
+            const value = String(hdrs[i + 1])
+            rawHeaders.push(key, value)
+            headerMap[key.toLowerCase()] = value
+          }
+        } else if (hdrs !== undefined) {
+          for (const [key, value] of Object.entries(hdrs)) {
+            if (value !== undefined) {
+              headerMap[key.toLowerCase()] = value
+              rawHeaders.push(key, Array.isArray(value) ? value.join(', ') : String(value))
+            }
+          }
+        }
+        return mockRes
+      },
+      write(chunk: string | Uint8Array, encodingOrCb?: BufferEncoding | (() => void), maybeCb?: () => void) {
+        const encoding = typeof encodingOrCb === 'string' ? encodingOrCb : 'utf8'
+        const cb = typeof encodingOrCb === 'function' ? encodingOrCb : maybeCb
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : typeof chunk === 'string' ? Buffer.from(chunk, encoding) : Buffer.from(chunk))
+        cb?.()
+        return true
+      },
+      end(chunkOrCb?: string | Uint8Array | (() => void), encodingOrCb?: BufferEncoding | (() => void), maybeCb?: () => void) {
+        if (chunkOrCb !== undefined && typeof chunkOrCb !== 'function') {
+          const encoding = typeof encodingOrCb === 'string' ? encodingOrCb : 'utf8'
+          chunks.push(Buffer.isBuffer(chunkOrCb) ? chunkOrCb : typeof chunkOrCb === 'string' ? Buffer.from(chunkOrCb, encoding) : Buffer.from(chunkOrCb))
+        }
+        const cb = typeof chunkOrCb === 'function' ? chunkOrCb : typeof encodingOrCb === 'function' ? encodingOrCb : maybeCb
+        ended = true
+        cb?.()
+        resolve({
+          status,
+          headers: headerMap,
+          rawHeaders,
+          body: Buffer.concat(chunks).toString('utf8'),
+        })
+        return mockRes
+      },
+    } as unknown as ServerResponse
+
+    viteServer.middlewares(mockReq, mockRes, (err?: unknown) => {
+      if (err !== undefined) reject(err)
+      else resolve({ status: 404, headers: headerMap, rawHeaders, body: '' })
+    })
+  })
+}
+
+describe('reloadWorkerModules dev SSR stylesheet injection', () => {
+  async function ssrDevServer(options: { readonly ssrStyles?: boolean } = {}) {
+    await Bun.$`rm -rf ${directory}`
+    await Promise.all([
+      Bun.write(`${directory}/package.json`, JSON.stringify({ name: 'ssr-fixture', type: 'module' })),
+      Bun.write(`${directory}/src/styles.css`, 'body { color: #111; }\n'),
+      Bun.write(`${directory}/src/pages/home.css`, '.hero { font-weight: 700; }\n'),
+      Bun.write(`${directory}/src/pages/Home.tsx`, "import './home.css'\nimport rawCss from './ignored.css?raw'\nexport const Home = () => rawCss\n"),
+      Bun.write(`${directory}/src/pages/ignored.css`, '.ignored { display: none; }\n'),
+      Bun.write(`${directory}/src/main.tsx`, "import './styles.css'\nimport { Home } from './pages/Home'\nconsole.log(Home)\n"),
+    ])
+
+    const vite = await createServer({
+      root: directory,
+      cacheDir: `${directory}/.vite`,
+      configFile: false,
+      logLevel: 'silent',
+      appType: 'custom',
+      plugins: [reloadWorkerModules(options)],
+      server: { middlewareMode: true, ws: false, watch: null },
+    })
+    server = vite
+
+    const page = { component: 'Home', props: {}, url: '/', version: '1' }
+    const renderDoc = createTemplate({
+      title: 'Fixture',
+      scripts: [viteHelpers.script('/src/main.tsx', 'http://localhost:5173')],
+      head: viteHelpers.hmrHead('http://localhost:5173'),
+    })
+    const renderAlreadyStyled = createTemplate({
+      title: 'Fixture',
+      scripts: [viteHelpers.script('/src/main.tsx', 'http://localhost:5173')],
+      head: viteHelpers.hmrHead('http://localhost:5173', { styles: ['/src/styles.css'] }),
+    })
+
+    // Simulate @cloudflare/vite-plugin's post-middleware invoking the Worker and forwarding headers/body.
+    vite.middlewares.use((req, res, next) => {
+      if (req.url === '/') {
+        const html = renderDoc(page, undefined, { html: '<main class="hero">Hello</main>', head: [] })
+        res.writeHead(200, [
+          'Content-Type', 'text/html; charset=UTF-8',
+          'Content-Length', String(Buffer.byteLength(html, 'utf8')),
+          RENDER_MODE_HEADER, 'server',
+          'Set-Cookie', 'a=1; Path=/',
+          'Set-Cookie', 'b=2; Path=/',
+        ])
+        res.end(html)
+        return
+      }
+      if (req.url === '/already-styled') {
+        const html = renderAlreadyStyled(page, undefined, { html: '<main>Styled</main>', head: [] })
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=UTF-8', [RENDER_MODE_HEADER]: 'server' })
+        res.end(html)
+        return
+      }
+      if (req.url === '/client-only') {
+        const html = renderDoc(page)
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=UTF-8', [RENDER_MODE_HEADER]: 'client' })
+        res.end(html)
+        return
+      }
+      if (req.url === '/inertia-json') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'X-Inertia': 'true' })
+        res.end(JSON.stringify(page))
+        return
+      }
+      next()
+    })
+
+    return { vite, edit: editIn(vite) }
+  }
+
+  test('injects direct compiled stylesheet links into SSR HTML on a cold server and serves them as text/css', async () => {
+    const { vite } = await ssrDevServer()
+
+    const res = await dispatchViteMiddleware(vite, {
+      url: '/',
+      headers: { accept: 'text/html,application/xhtml+xml' },
+    })
+
+    expect(res.status).toBe(200)
+    expect(res.body).toContain('<link rel="stylesheet" href="/src/styles.css?direct" data-popweb-dev-style="/src/styles.css">')
+    expect(res.body).toContain('<link rel="stylesheet" href="/src/pages/home.css?direct" data-popweb-dev-style="/src/pages/home.css">')
+    // `?raw` CSS imports are string data, not stylesheets.
+    expect(res.body).not.toContain('ignored.css')
+    // Entry CSS comes before child component CSS in cascade order.
+    expect(res.body.indexOf('/src/styles.css?direct')).toBeLessThan(res.body.indexOf('/src/pages/home.css?direct'))
+    // Content-Length matches the injected HTML byte length and multiple Set-Cookie headers survive intact.
+    expect(Number(res.headers['content-length'])).toBe(Buffer.byteLength(res.body, 'utf8'))
+    const setCookies: string[] = []
+    for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) {
+      if (res.rawHeaders[i]?.toLowerCase() === 'set-cookie') setCookies.push(res.rawHeaders[i + 1] ?? '')
+    }
+    expect(setCookies).toEqual(['a=1; Path=/', 'b=2; Path=/'])
+
+    // The injected ?direct URL serves compiled text/css directly from Vite.
+    const cssRes = await dispatchViteMiddleware(vite, {
+      url: '/src/styles.css?direct',
+      headers: { accept: '*/*' },
+    })
+    expect(cssRes.status).toBe(200)
+    expect(String(cssRes.headers['content-type'])).toContain('text/css')
+    expect(cssRes.body).toContain('color: #111')
+  })
+
+  test('deduplicates stylesheets already linked in head and picks up newly imported CSS after edits', async () => {
+    const { vite, edit } = await ssrDevServer()
+
+    const already = await dispatchViteMiddleware(vite, {
+      url: '/already-styled',
+      headers: { accept: 'text/html' },
+    })
+    // /src/styles.css was already linked by vite.hmrHead(..., { styles }), so it appears only once,
+    // while child /src/pages/home.css is still added automatically.
+    expect(already.body.match(/data-popweb-dev-style="\/src\/styles\.css"/g)).toHaveLength(1)
+    expect(already.body).toContain('data-popweb-dev-style="/src/pages/home.css"')
+
+    await Bun.write(`${directory}/src/pages/extra.css`, '.extra { color: green; }\n')
+    await edit('src/pages/Home.tsx', "import './home.css'\nimport './extra.css'\nexport const Home = () => null\n")
+
+    const afterEdit = await dispatchViteMiddleware(vite, {
+      url: '/',
+      headers: { accept: 'text/html' },
+    })
+    expect(afterEdit.body).toContain('<link rel="stylesheet" href="/src/pages/extra.css?direct" data-popweb-dev-style="/src/pages/extra.css">')
+  })
+
+  test('leaves client-rendered HTML, Inertia JSON, and opted-out plugins untouched', async () => {
+    const { vite } = await ssrDevServer()
+
+    const csr = await dispatchViteMiddleware(vite, {
+      url: '/client-only',
+      headers: { accept: 'text/html' },
+    })
+    expect(csr.body).not.toContain('<link rel="stylesheet"')
+
+    const inertia = await dispatchViteMiddleware(vite, {
+      url: '/inertia-json',
+      headers: { accept: 'text/html, application/json', 'x-inertia': 'true' },
+    })
+    expect(JSON.parse(inertia.body).component).toBe('Home')
+
+    await vite.close()
+    const disabled = await ssrDevServer({ ssrStyles: false })
+    const ssrNoInject = await dispatchViteMiddleware(disabled.vite, {
+      url: '/',
+      headers: { accept: 'text/html' },
+    })
+    expect(ssrNoInject.body).not.toContain('<link rel="stylesheet"')
   })
 })

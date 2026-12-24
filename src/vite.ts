@@ -14,9 +14,11 @@
  */
 
 import { readFileSync } from 'node:fs'
+import type { IncomingMessage, OutgoingHttpHeader, OutgoingHttpHeaders, ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
 import { dirname, join, posix } from 'node:path'
-import type { Plugin } from 'vite'
+import type { Plugin, ViteDevServer } from 'vite'
+import { devStyleHandoffBody, normalizeDevStylePath, withDirectCssQuery } from './helpers.js'
 import {
   type DynamicRuntimeBuildMetadata,
   isRuntimeSingletonFamily,
@@ -25,6 +27,7 @@ import {
   RUNTIME_ABI_VERSION,
   runtimeSlotForSpecifier,
 } from './runtime-abi.js'
+import { RENDER_MODE_HEADER } from './types.js'
 
 /**
  * The package's entries a Worker imports. Its others run in the browser
@@ -59,8 +62,449 @@ function bundledWorkerEntries(): ReadonlyArray<string> {
   return WORKER_ENTRIES.filter((entry) => (PEERS_OF[entry] ?? []).every(resolves))
 }
 
+export interface ReloadWorkerModulesOptions {
+  /**
+   * Inject render-blocking `<link rel="stylesheet" href="...?direct">` tags
+   * into server-rendered HTML documents (`X-Popweb-Render: server`) in
+   * development so SSR pages paint styled before Vite downloads the client
+   * module graph. Defaults to `true`.
+   */
+  readonly ssrStyles?: boolean
+}
+
+const CSS_MODULE_RE = /\.(?:css|scss|sass|less|styl|stylus|pcss|postcss)(?:$|\?)/i
+const NON_STYLESHEET_QUERY_RE = /[?&](?:url|raw|inline)(?:=|&|$)/i
+const SOURCE_MODULE_RE = /\.(?:[cm]?[jt]sx?)(?:$|\?)/i
+const MAX_GRAPH_WALK_MODULES = 250
+const RENDER_MODE_HEADER_LOWER = RENDER_MODE_HEADER.toLowerCase()
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function unescapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+}
+
+function stripImportQuery(url: string): string {
+  return url
+    .replace(/([?&])import(?:=[^&]*)?(?:&|$)/, '$1')
+    .replace(/[?&]$/, '')
+}
+
+function isLocalDevHost(host: string, requestHost?: string): boolean {
+  const lower = host.toLowerCase()
+  if (requestHost !== undefined && lower === requestHost.toLowerCase()) return true
+  const hostname = lower.startsWith('[') ? lower.slice(0, lower.indexOf(']') + 1) : lower.split(':')[0] ?? ''
+
+  return (
+    hostname === 'localhost'
+    || hostname.endsWith('.localhost')
+    || hostname === '127.0.0.1'
+    || hostname === '[::1]'
+  )
+}
+
+function isViteInternalPath(path: string): boolean {
+  return path.startsWith('/@vite/') || path.startsWith('/@react-refresh') || path.startsWith('/@id/')
+}
+
+function extractModuleScriptPaths(html: string, requestHost?: string): string[] {
+  const entries: string[] = []
+  const seen = new Set<string>()
+  const scriptRe = /<script\b([^>]*)>/gi
+
+  for (const match of html.matchAll(scriptRe)) {
+    const attrs = match[1] ?? ''
+    if (!/\btype\s*=\s*(?:"module"|'module'|module(?=[\s/>]|$))/i.test(attrs)) continue
+
+    const srcMatch = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(attrs)
+    const rawSrc = srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3]
+    if (rawSrc === undefined || rawSrc === '') continue
+
+    const src = unescapeHtmlAttr(rawSrc)
+    let path: string | undefined
+
+    if (src.startsWith('/')) {
+      path = src.replace(/[?#].*$/, '')
+    } else if (/^https?:\/\//i.test(src)) {
+      try {
+        const parsed = new URL(src)
+        const isPopwebAsset = /\bdata-popweb-asset\b/i.test(attrs)
+        if (isPopwebAsset || isLocalDevHost(parsed.host, requestHost)) {
+          path = parsed.pathname
+        }
+      } catch {
+        continue
+      }
+    }
+
+    if (path === undefined || path === '' || isViteInternalPath(path)) continue
+    if (!seen.has(path)) {
+      seen.add(path)
+      entries.push(path)
+    }
+  }
+
+  return entries
+}
+
+function extractExistingStylesheetPaths(headHtml: string): Set<string> {
+  const existing = new Set<string>()
+  const linkRe = /<link\b([^>]*)>/gi
+
+  for (const match of headHtml.matchAll(linkRe)) {
+    const attrs = match[1] ?? ''
+    if (!/\brel\s*=\s*(?:"[^"]*\bstylesheet\b[^"]*"|'[^']*\bstylesheet\b[^']*'|stylesheet(?=[\s/>]|$))/i.test(attrs)) {
+      continue
+    }
+
+    const explicitMatch = /\bdata-popweb-dev-style\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(attrs)
+    const explicit = explicitMatch?.[1] ?? explicitMatch?.[2] ?? explicitMatch?.[3]
+    if (explicit !== undefined && explicit !== '') {
+      existing.add(normalizeDevStylePath(unescapeHtmlAttr(explicit)))
+    }
+
+    const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(attrs)
+    const rawHref = hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3]
+    if (rawHref === undefined || rawHref === '') continue
+
+    const href = unescapeHtmlAttr(rawHref)
+    if (href.startsWith('/')) {
+      existing.add(normalizeDevStylePath(href))
+    } else if (/^https?:\/\//i.test(href)) {
+      try {
+        existing.add(normalizeDevStylePath(new URL(href).pathname))
+      } catch {
+        // Ignore malformed URLs in existing link tags.
+      }
+    }
+  }
+
+  return existing
+}
+
+function collectDevStylesheets(server: ViteDevServer, entryPaths: ReadonlyArray<string>): Promise<string[]> {
+  const client = server.environments.client
+  if (client === undefined || entryPaths.length === 0) return Promise.resolve([])
+
+  const queue = [...entryPaths]
+  const visited = new Set<string>()
+  const styles: string[] = []
+  const seenStyles = new Set<string>()
+
+  const step = (): Promise<string[]> => {
+    const url = queue.shift()
+    if (url === undefined || visited.size >= MAX_GRAPH_WALK_MODULES) {
+      return Promise.resolve(styles)
+    }
+    if (visited.has(url)) return step()
+    visited.add(url)
+
+    const isLocalSource = !url.includes('/node_modules/') && !url.startsWith('/@')
+
+    return client.moduleGraph.getModuleByUrl(url)
+      .then((existing) => {
+        if (existing !== undefined && (existing.transformResult !== null || !isLocalSource)) {
+          return existing
+        }
+        return client.transformRequest(url)
+          .catch(() => null)
+          .then(() => client.moduleGraph.getModuleByUrl(url))
+      })
+      .then((mod) => {
+        if (mod !== undefined) {
+          for (const imported of mod.importedModules) {
+            const importedUrl = imported.url
+            if (CSS_MODULE_RE.test(importedUrl) && !NON_STYLESHEET_QUERY_RE.test(importedUrl)) {
+              const clean = stripImportQuery(importedUrl)
+              const normalized = normalizeDevStylePath(clean)
+              if (!seenStyles.has(normalized)) {
+                seenStyles.add(normalized)
+                styles.push(clean)
+              }
+            } else if (
+              SOURCE_MODULE_RE.test(importedUrl)
+              && !importedUrl.includes('/node_modules/')
+              && !importedUrl.startsWith('/@')
+              && !visited.has(importedUrl)
+            ) {
+              queue.push(importedUrl)
+            }
+          }
+        }
+        return step()
+      })
+  }
+
+  return step()
+}
+
+function injectDevStylesheets(server: ViteDevServer, html: string, requestHost?: string): Promise<string> {
+  const headCloseMatch = /<\/head>/i.exec(html)
+  if (headCloseMatch === null) return Promise.resolve(html)
+
+  const entryPaths = extractModuleScriptPaths(html, requestHost)
+  if (entryPaths.length === 0) return Promise.resolve(html)
+
+  return collectDevStylesheets(server, entryPaths)
+    .then((discovered) => {
+      if (discovered.length === 0) return html
+
+      const headHtml = html.slice(0, headCloseMatch.index)
+      const existing = extractExistingStylesheetPaths(headHtml)
+      const missing = discovered.filter((styleUrl) => !existing.has(normalizeDevStylePath(styleUrl)))
+      if (missing.length === 0) return html
+
+      const linkTags = missing.map((styleUrl) => {
+        const href = withDirectCssQuery(styleUrl)
+        const devPath = normalizeDevStylePath(styleUrl)
+
+        return `<link rel="stylesheet" href="${escapeHtmlAttr(href)}" data-popweb-dev-style="${escapeHtmlAttr(devPath)}">`
+      })
+
+      const hasHandoff = html.includes('__popwebDevStyleObserver')
+      const handoffTag = hasHandoff
+        ? ''
+        : `\n    <script type="module">\n        ${devStyleHandoffBody()}\n      </script>`
+      const injection = `    ${linkTags.join('\n    ')}${handoffTag}\n  `
+
+      return `${headHtml}${injection}${html.slice(headCloseMatch.index)}`
+    })
+    .catch(() => html)
+}
+
+type RawHeaders = OutgoingHttpHeaders | OutgoingHttpHeader[]
+
+function headerValueAsString(value: OutgoingHttpHeader | undefined): string | undefined {
+  if (value === undefined) return undefined
+  if (Array.isArray(value)) return value.join(', ')
+
+  return String(value)
+}
+
+function readResponseHeader(res: ServerResponse, headers: RawHeaders | undefined, lowerName: string): string | undefined {
+  if (headers !== undefined) {
+    if (Array.isArray(headers)) {
+      for (let i = 0; i + 1 < headers.length; i += 2) {
+        if (String(headers[i]).toLowerCase() === lowerName) {
+          return String(headers[i + 1])
+        }
+      }
+    } else {
+      for (const [key, value] of Object.entries(headers)) {
+        if (key.toLowerCase() === lowerName) return headerValueAsString(value)
+      }
+    }
+  }
+
+  return headerValueAsString(res.getHeader(lowerName))
+}
+
+function updateResponseContentLength(res: ServerResponse, headers: RawHeaders | undefined, byteLength: number): void {
+  if (headers !== undefined) {
+    if (Array.isArray(headers)) {
+      for (let i = 0; i + 1 < headers.length; i += 2) {
+        if (String(headers[i]).toLowerCase() === 'content-length') {
+          headers[i + 1] = String(byteLength)
+        }
+      }
+    } else {
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === 'content-length') {
+          headers[key] = String(byteLength)
+        }
+      }
+    }
+  }
+
+  if (res.getHeader('content-length') !== undefined) {
+    res.setHeader('content-length', byteLength)
+  }
+}
+
+function chunkToBuffer(chunk: unknown, encoding?: BufferEncoding): Buffer {
+  if (chunk instanceof Uint8Array) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+
+  return Buffer.from(String(chunk), encoding ?? 'utf8')
+}
+
+function attachSsrStyleMiddleware(server: ViteDevServer): void {
+  server.middlewares.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
+    if (req.method !== 'GET') {
+      next()
+      return
+    }
+
+    const accept = req.headers.accept
+    if (typeof accept !== 'string' || !accept.includes('text/html')) {
+      next()
+      return
+    }
+    if (req.headers['x-inertia'] === 'true') {
+      next()
+      return
+    }
+
+    const origWriteHead = res.writeHead.bind(res)
+    const origWrite = res.write.bind(res)
+    const origEnd = res.end.bind(res)
+
+    let decided = false
+    let buffering = false
+    let capturedHead:
+      | { readonly statusCode: number; readonly statusMessage?: string; readonly headers?: RawHeaders }
+      | undefined
+    const chunks: Buffer[] = []
+
+    const restore = (): void => {
+      res.writeHead = origWriteHead
+      res.write = origWrite
+      res.end = origEnd
+    }
+
+    const shouldBufferSsrHtml = (headers?: RawHeaders): boolean => {
+      const renderMode = readResponseHeader(res, headers, RENDER_MODE_HEADER_LOWER)
+      if (renderMode?.toLowerCase() !== 'server') return false
+
+      const contentType = readResponseHeader(res, headers, 'content-type')
+      if (contentType === undefined || !contentType.toLowerCase().includes('text/html')) return false
+
+      const contentEncoding = readResponseHeader(res, headers, 'content-encoding')
+      if (contentEncoding !== undefined && contentEncoding.trim() !== '') return false
+
+      return true
+    }
+
+    const commitWriteHead = (head: NonNullable<typeof capturedHead>): void => {
+      if (head.statusMessage !== undefined && head.headers !== undefined) {
+        origWriteHead(head.statusCode, head.statusMessage, head.headers)
+      } else if (head.statusMessage !== undefined) {
+        origWriteHead(head.statusCode, head.statusMessage)
+      } else if (head.headers !== undefined) {
+        origWriteHead(head.statusCode, head.headers)
+      } else {
+        origWriteHead(head.statusCode)
+      }
+    }
+
+    res.writeHead = ((
+      statusCode: number,
+      statusMessageOrHeaders?: string | RawHeaders,
+      maybeHeaders?: RawHeaders
+    ): ServerResponse => {
+      const statusMessage = typeof statusMessageOrHeaders === 'string' ? statusMessageOrHeaders : undefined
+      const headers = typeof statusMessageOrHeaders === 'string' ? maybeHeaders : statusMessageOrHeaders
+
+      if (!decided) {
+        decided = true
+        buffering = shouldBufferSsrHtml(headers)
+      }
+
+      if (buffering) {
+        capturedHead = { statusCode, statusMessage, headers }
+        return res
+      }
+
+      restore()
+      commitWriteHead({ statusCode, statusMessage, headers })
+      return res
+    }) as ServerResponse['writeHead']
+
+    res.write = ((
+      chunk: unknown,
+      encodingOrCb?: BufferEncoding | ((error?: Error | null) => void),
+      maybeCb?: (error?: Error | null) => void
+    ): boolean => {
+      if (!decided) {
+        decided = true
+        buffering = shouldBufferSsrHtml(undefined)
+      }
+
+      if (!buffering) {
+        restore()
+        if (typeof encodingOrCb === 'function') return origWrite(chunk as string | Uint8Array, encodingOrCb)
+        if (encodingOrCb !== undefined) return origWrite(chunk as string | Uint8Array, encodingOrCb, maybeCb)
+        return origWrite(chunk as string | Uint8Array)
+      }
+
+      const encoding = typeof encodingOrCb === 'string' ? encodingOrCb : undefined
+      const cb = typeof encodingOrCb === 'function' ? encodingOrCb : maybeCb
+      if (chunk !== undefined && chunk !== null) chunks.push(chunkToBuffer(chunk, encoding))
+      if (cb !== undefined) cb(null)
+      return true
+    }) as ServerResponse['write']
+
+    res.end = ((
+      chunkOrCb?: unknown,
+      encodingOrCb?: BufferEncoding | (() => void),
+      maybeCb?: () => void
+    ): ServerResponse => {
+      if (!decided) {
+        decided = true
+        buffering = shouldBufferSsrHtml(undefined)
+      }
+
+      if (!buffering) {
+        restore()
+        if (typeof chunkOrCb === 'function') return origEnd(chunkOrCb as () => void)
+        if (typeof encodingOrCb === 'function') return origEnd(chunkOrCb as string | Uint8Array, encodingOrCb)
+        if (encodingOrCb !== undefined) return origEnd(chunkOrCb as string | Uint8Array, encodingOrCb, maybeCb)
+        if (chunkOrCb !== undefined) return origEnd(chunkOrCb as string | Uint8Array)
+        return origEnd()
+      }
+
+      const hasChunk = chunkOrCb !== undefined && chunkOrCb !== null && typeof chunkOrCb !== 'function'
+      const encoding = typeof encodingOrCb === 'string' ? encodingOrCb : undefined
+      const cb = typeof chunkOrCb === 'function'
+        ? (chunkOrCb as () => void)
+        : typeof encodingOrCb === 'function'
+          ? encodingOrCb
+          : maybeCb
+
+      if (hasChunk) chunks.push(chunkToBuffer(chunkOrCb, encoding))
+
+      const rawHtml = Buffer.concat(chunks).toString('utf8')
+      const forwardedHost = req.headers['x-forwarded-host']
+      const requestHost = typeof forwardedHost === 'string'
+        ? forwardedHost.split(',')[0]?.trim()
+        : req.headers.host
+
+      void injectDevStylesheets(server, rawHtml, requestHost).then((finalHtml) => {
+        restore()
+        if (res.destroyed || res.writableEnded) return
+        const byteLength = Buffer.byteLength(finalHtml, 'utf8')
+        updateResponseContentLength(res, capturedHead?.headers, byteLength)
+        if (capturedHead !== undefined) commitWriteHead(capturedHead)
+        if (cb !== undefined) {
+          origEnd(finalHtml, 'utf8', cb)
+        } else {
+          origEnd(finalHtml, 'utf8')
+        }
+      })
+
+      return res
+    }) as ServerResponse['end']
+
+    next()
+  })
+}
+
 /**
- * Runs the Worker's modules afresh when one of them changes in development.
+ * Runs the Worker's modules afresh when one of them changes in development,
+ * pre-bundles the package's Worker entries, and links compiled dev stylesheets
+ * into server-rendered HTML documents before first paint so SSR pages never
+ * flash unstyled while Vite downloads the client module graph.
  *
  * The routes register once, when src/routes.ts runs, on the `routes` that
  * src/app.ts made. A hot update runs again only the module that changed and
@@ -84,7 +528,9 @@ function bundledWorkerEntries(): ReadonlyArray<string> {
  * while the Worker's modules load and invalidate every module they loaded,
  * which runs src/routes.ts a second time on the app already loaded.
  */
-export function reloadWorkerModules(): Plugin {
+export function reloadWorkerModules(options?: ReloadWorkerModulesOptions): Plugin {
+  const ssrStyles = options?.ssrStyles !== false
+
   return {
     name: '@popcomputer/web:reload-worker-modules',
     configEnvironment(name, config) {
@@ -93,6 +539,9 @@ export function reloadWorkerModules(): Plugin {
       if (name === 'client' || config.optimizeDeps?.noDiscovery !== false) return
 
       return { optimizeDeps: { include: [...bundledWorkerEntries()] } }
+    },
+    configureServer(server) {
+      if (ssrStyles) attachSsrStyleMiddleware(server)
     },
     hotUpdate({ modules }) {
       // The browser's modules update as usual, and a file the Worker never

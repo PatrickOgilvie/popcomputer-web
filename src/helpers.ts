@@ -7,18 +7,53 @@ import { ConfigurationError } from './effect/errors.js'
 
 export interface AssetManifestEntry {
   file?: string
-  css?: string[]
-  assets?: string[]
+  css?: readonly string[]
+  assets?: readonly string[]
+  imports?: readonly string[]
+  dynamicImports?: readonly string[]
+  isEntry?: boolean
+  isDynamicEntry?: boolean
+  src?: string
 }
 
 export type AssetManifest = Record<string, string | AssetManifestEntry>
 
+export interface ManifestAssetsOptions {
+  /** URL prefix prepended to manifest asset paths (default: `'/'`). */
+  readonly base?: string
+  /**
+   * Additional manifest keys whose stylesheets and chunks should load with the
+   * entry, such as a code-split page module (`src/pages/${page.component}.tsx`).
+   */
+  readonly extraEntries?: readonly string[]
+}
+
+export interface ManifestAssets {
+  /** Entry script URLs for `createTemplate`'s `scripts`. */
+  readonly scripts: string[]
+  /** Render-blocking stylesheet URLs (entry, transitive imports, and `extraEntries`) for `createTemplate`'s `styles`. */
+  readonly styles: string[]
+  /** Imported JS chunk URLs (excluding the entry scripts) for `createTemplate`'s `modulePreloads`. */
+  readonly modulePreloads: string[]
+}
+
 export interface TemplateOptions {
   title?: string
-  scripts?: string[]
-  styles?: string[]
+  scripts?: readonly string[]
+  styles?: readonly string[]
+  modulePreloads?: readonly string[]
   head?: string
   rootId?: string
+}
+
+export interface ViteHmrHeadOptions {
+  /**
+   * Source stylesheets to link directly from Vite in `<head>` before first
+   * paint so SSR HTML never flashes unstyled while the client module graph
+   * loads. Each link is removed automatically once Vite injects its HMR
+   * `<style data-vite-dev-id>` tag.
+   */
+  readonly styles?: readonly string[]
 }
 
 /**
@@ -91,23 +126,19 @@ export function serializePage(page: PageObject): string {
  * 
  * @example Dynamic config based on environment
  * ```ts
- * const entry = manifest['src/main.tsx']
- * const assetPath = (path: string) => `/${path}`
- *
  * createTemplate((ctx) => ({
  *   title: 'App',
- *   scripts: ctx.env.ENVIRONMENT === 'production'
- *     ? [assetPath(entry.file)]
- *     : [vite.script()],
- *   styles: ctx.env.ENVIRONMENT === 'production'
- *     ? (entry.css ?? []).map(assetPath)
- *     : [],
- *   head: ctx.env.ENVIRONMENT === 'production' ? '' : vite.hmrHead(),
+ *   ...(ctx.env.ENVIRONMENT === 'production'
+ *     ? manifestAssets(manifest)
+ *     : {
+ *         scripts: [vite.script()],
+ *         head: vite.hmrHead(5173, { styles: ['/src/styles.css'] }),
+ *       }),
  * }))
  * ```
  */
 export function createTemplate(
-  options: TemplateOptions | ((ctx: Context) => TemplateOptions)
+  options: TemplateOptions | ((ctx: Context, page: PageObject) => TemplateOptions)
 ): (page: PageObject, ctx?: Context, rendered?: ServerRendered) => string {
   return (page: PageObject, ctx?: Context, rendered?: ServerRendered) => {
     // If options is a function but no context provided, throw helpful error
@@ -121,7 +152,7 @@ export function createTemplate(
         })
       }
 
-      resolvedOptions = options(ctx)
+      resolvedOptions = options(ctx, page)
     } else {
       resolvedOptions = options
     }
@@ -130,6 +161,7 @@ export function createTemplate(
       title = 'App',
       scripts = [],
       styles = [],
+      modulePreloads = [],
       head = '',
       rootId = 'app',
     } = resolvedOptions
@@ -143,6 +175,10 @@ export function createTemplate(
       .map(href => `<link rel="stylesheet" href="${escapeHtml(href)}" data-popweb-asset>`)
       .join('\n    ')
 
+    const modulePreloadTags = modulePreloads
+      .map(href => `<link rel="modulepreload" href="${escapeHtml(href)}">`)
+      .join('\n    ')
+
     const pageJson = serializePage(page)
     const renderedHead = rendered?.head.join('\n    ') ?? ''
     // The page's own <Head> title is the document's: the template's is its default.
@@ -152,17 +188,15 @@ export function createTemplate(
     const root = rendered === undefined
       ? `<div id="${escapeHtml(rootId)}"></div>`
       : `<div id="${escapeHtml(rootId)}" data-server-rendered="true">${rendered.html}</div>`
+    const headParts = [titleTag, styleTags, modulePreloadTags, head, renderedHead].filter((part) => part !== '')
+    const headContent = headParts.length > 0 ? `\n    ${headParts.join('\n    ')}` : ''
 
     return `<!DOCTYPE html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <script>${ASSET_RELOAD_SCRIPT}</script>
-    ${titleTag}
-    ${styleTags}
-    ${head}
-    ${renderedHead}
+    <script>${ASSET_RELOAD_SCRIPT}</script>${headContent}
   </head>
   <body>
     <script data-page="${escapeHtml(rootId)}" type="application/json">${pageJson}</script>
@@ -221,6 +255,107 @@ export function createVersion(manifest: AssetManifest): string {
   return Math.abs(hash).toString(36)
 }
 
+function prefixAssetPath(path: string, base: string): string {
+  if (/^https?:\/\//i.test(path)) return path
+  const normalizedBase = base.endsWith('/') ? base : `${base}/`
+  const normalizedPath = path.replace(/^\/+/, '')
+
+  return `${normalizedBase}${normalizedPath}`
+}
+
+/**
+ * Collect the production scripts, render-blocking stylesheets, and module
+ * preloads for an entry from a Vite `manifest.json`, walking transitive
+ * `imports` so CSS split into shared or page chunks blocks first paint
+ * alongside the entry stylesheet.
+ *
+ * Spread directly into `createTemplate(...)`:
+ * ```ts
+ * createTemplate({ title: 'App', ...manifestAssets(manifest) })
+ * ```
+ */
+export function manifestAssets(
+  manifest: AssetManifest,
+  entry = 'src/main.tsx',
+  options: ManifestAssetsOptions = {}
+): ManifestAssets {
+  const base = options.base ?? '/'
+  const scripts: string[] = []
+  const scriptSet = new Set<string>()
+  const styles: string[] = []
+  const styleSet = new Set<string>()
+  const preloads: string[] = []
+  const preloadSet = new Set<string>()
+  const visited = new Set<string>()
+
+  const addStyle = (file: string): void => {
+    const href = prefixAssetPath(file, base)
+    if (!styleSet.has(href)) {
+      styleSet.add(href)
+      styles.push(href)
+    }
+  }
+
+  const addPreload = (file: string): void => {
+    const href = prefixAssetPath(file, base)
+    if (!scriptSet.has(href) && !preloadSet.has(href)) {
+      preloadSet.add(href)
+      preloads.push(href)
+    }
+  }
+
+  const visit = (key: string, isPrimaryEntry: boolean): void => {
+    if (visited.has(key) || !Object.hasOwn(manifest, key)) return
+    visited.add(key)
+
+    const chunk = manifest[key]
+    if (chunk === undefined) return
+
+    if (S.is(S.String)(chunk)) {
+      const href = prefixAssetPath(chunk, base)
+      if (isPrimaryEntry) {
+        if (!scriptSet.has(href)) {
+          scriptSet.add(href)
+          scripts.push(href)
+        }
+      } else {
+        addPreload(chunk)
+      }
+      return
+    }
+
+    if (chunk.file !== undefined) {
+      if (isPrimaryEntry) {
+        const href = prefixAssetPath(chunk.file, base)
+        if (!scriptSet.has(href)) {
+          scriptSet.add(href)
+          scripts.push(href)
+        }
+      } else {
+        addPreload(chunk.file)
+      }
+    }
+
+    if (Array.isArray(chunk.css)) {
+      for (const css of chunk.css) addStyle(css)
+    }
+
+    if (Array.isArray(chunk.imports)) {
+      for (const importedKey of chunk.imports) {
+        visit(importedKey, false)
+      }
+    }
+  }
+
+  visit(entry, true)
+
+  for (const extra of options.extraEntries ?? []) {
+    visit(extra, false)
+  }
+
+  return { scripts, styles, modulePreloads: preloads }
+}
+
 /**
  * Where the Vite dev server listens: a port on `localhost`, or an exact
  * HTTP(S) origin such as `https://vite.myapp.localhost` when a local proxy
@@ -267,31 +402,114 @@ function viteAssetUrl(path: string, server: ViteDevServer): string {
   return new URL(path, viteOrigin(server)).href
 }
 
+/** Append `?direct` (or `&direct`) so Vite always serves compiled CSS rather than a JS HMR wrapper. */
+export function withDirectCssQuery(href: string): string {
+  const hashIndex = href.indexOf('#')
+  const withoutHash = hashIndex === -1 ? href : href.slice(0, hashIndex)
+  const hash = hashIndex === -1 ? '' : href.slice(hashIndex)
+  const queryIndex = withoutHash.indexOf('?')
+
+  if (queryIndex === -1) return `${withoutHash}?direct${hash}`
+
+  const query = withoutHash.slice(queryIndex + 1)
+  if (/(?:^|&)direct(?:=|&|$)/.test(query)) return href
+
+  return `${withoutHash}&direct${hash}`
+}
+
+/** Canonical stylesheet path stored in `data-popweb-dev-style` for HMR handoff matching. */
+export function normalizeDevStylePath(path: string): string {
+  const withoutQuery = path.replace(/[?#].*$/, '').replaceAll('\\', '/')
+
+  return withoutQuery.startsWith('/') ? withoutQuery : `/${withoutQuery}`
+}
+
+/**
+ * Inline browser snippet that removes initial dev `<link rel="stylesheet">`
+ * tags once Vite injects the corresponding HMR `<style data-vite-dev-id>`
+ * element, so CSS edits and rule deletions work without stale cascade rules.
+ */
+export function devStyleHandoffBody(origin?: string): string {
+  const originLiteral = origin === undefined ? 'location.origin' : JSON.stringify(origin)
+
+  return [
+    `if (!window.__popwebDevStyleObserver && document.head) {`,
+    `  const devOrigin = ${originLiteral}`,
+    `  const norm = (value) => value.replace(/\\\\/g, '/').replace(/[?#].*$/, '')`,
+    `  const stripFs = (path) => {`,
+    `    const clean = norm(path)`,
+    `    if (!clean.startsWith('/@fs/')) return clean`,
+    `    const rest = clean.slice(4)`,
+    `    return /^\\/[A-Za-z]:\\//.test(rest) ? rest.slice(1) : rest`,
+    `  }`,
+    `  const pruneDevStyles = () => {`,
+    `    const injected = Array.from(document.head.querySelectorAll('style[data-vite-dev-id]'))`,
+    `      .map((el) => norm(el.getAttribute('data-vite-dev-id') || ''))`,
+    `      .filter(Boolean)`,
+    `    if (injected.length === 0) return`,
+    `    for (const link of document.head.querySelectorAll('link[rel="stylesheet"]')) {`,
+    `      let target = link.getAttribute('data-popweb-dev-style')`,
+    `      if (!target) {`,
+    `        const href = link.getAttribute('href')`,
+    `        if (!href) continue`,
+    `        try {`,
+    `          const url = new URL(href, location.href)`,
+    `          if (url.origin !== devOrigin) continue`,
+    `          target = url.pathname`,
+    `        } catch {`,
+    `          continue`,
+    `        }`,
+    `      }`,
+    `      const suffix = stripFs(target)`,
+    `      if (suffix && injected.some((id) => id === suffix || id.endsWith(suffix))) {`,
+    `        link.remove()`,
+    `      }`,
+    `    }`,
+    `  }`,
+    `  pruneDevStyles()`,
+    `  const observer = new MutationObserver(pruneDevStyles)`,
+    `  observer.observe(document.head, { childList: true })`,
+    `  window.__popwebDevStyleObserver = observer`,
+    `}`,
+  ].join('\n        ')
+}
+
 /**
  * Vite development configuration helpers.
  */
 export const vite = {
   /**
-   * Returns the HMR (Hot Module Replacement) head scripts for Vite dev server.
+   * Returns the HMR (Hot Module Replacement) head tags for Vite dev server,
+   * optionally preceded by render-blocking dev stylesheet links so SSR HTML
+   * paints styled before Vite downloads the client module graph. Includes an
+   * observer that removes each dev stylesheet `<link>` once Vite injects its
+   * HMR `<style data-vite-dev-id>` tag.
    *
    * @param server - Vite dev server port, or its origin (default: 5173)
+   * @param options - Optional dev stylesheets to link before first paint
    * @example
    * ```ts
-   * head: isProd ? '' : vite.hmrHead()
-   * head: isProd ? '' : vite.hmrHead('https://vite.myapp.localhost')
+   * head: isProd ? '' : vite.hmrHead(5173, { styles: ['/src/styles.css'] })
+   * head: isProd ? '' : vite.hmrHead('https://vite.myapp.localhost', { styles: ['/src/styles.css'] })
    * ```
    */
-  hmrHead(server: ViteDevServer = DEFAULT_VITE_PORT): string {
-    const refreshRuntime = JSON.stringify(viteAssetUrl('/@react-refresh', server))
-    const client = escapeHtml(viteAssetUrl('/@vite/client', server))
+  hmrHead(server: ViteDevServer = DEFAULT_VITE_PORT, options?: ViteHmrHeadOptions): string {
+    const origin = viteOrigin(server)
+    const refreshRuntime = JSON.stringify(viteAssetUrl('/@react-refresh', origin))
+    const client = escapeHtml(viteAssetUrl('/@vite/client', origin))
+    const styleLinks = options?.styles !== undefined && options.styles.length > 0
+      ? `${vite.styleLinks(options.styles, origin)}\n      `
+      : ''
+    const handoff = devStyleHandoffBody(origin)
 
     return `
-      <script type="module">
+      ${styleLinks}<script type="module">
         import RefreshRuntime from ${refreshRuntime}
         RefreshRuntime.injectIntoGlobalHook(window)
         window.$RefreshReg$ = () => {}
         window.$RefreshSig$ = () => (type) => type
         window.__vite_plugin_react_preamble_installed__ = true
+        ${handoff}
       </script>
       <script type="module" src="${client}"></script>
     `
@@ -310,5 +528,37 @@ export const vite = {
    */
   script(entry = '/src/main.tsx', server: ViteDevServer = DEFAULT_VITE_PORT): string {
     return viteAssetUrl(entry, server)
+  },
+
+  /**
+   * Returns a direct CSS URL from Vite dev server (`?direct`), so Vite always
+   * serves compiled `text/css` without colliding with ESM CSS module imports.
+   *
+   * @param path - Source stylesheet path (default: '/src/styles.css')
+   * @param server - Vite dev server port, or its origin (default: 5173)
+   */
+  style(path = '/src/styles.css', server: ViteDevServer = DEFAULT_VITE_PORT): string {
+    return withDirectCssQuery(viteAssetUrl(path, server))
+  },
+
+  /**
+   * Returns render-blocking `<link rel="stylesheet">` tags for Vite dev
+   * stylesheets, marked for automatic removal once Vite injects its HMR
+   * `<style data-vite-dev-id>` tags.
+   *
+   * @param paths - Source stylesheet paths (default: `['/src/styles.css']`)
+   * @param server - Vite dev server port, or its origin (default: 5173)
+   */
+  styleLinks(paths: readonly string[] = ['/src/styles.css'], server: ViteDevServer = DEFAULT_VITE_PORT): string {
+    const origin = viteOrigin(server)
+
+    return paths
+      .map((path) => {
+        const href = vite.style(path, origin)
+        const devPath = normalizeDevStylePath(new URL(href).pathname)
+
+        return `<link rel="stylesheet" href="${escapeHtml(href)}" data-popweb-dev-style="${escapeHtml(devPath)}">`
+      })
+      .join('\n    ')
   },
 }
