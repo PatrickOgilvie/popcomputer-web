@@ -81,9 +81,32 @@ async function contents(database: D1) {
   return { schema, rows }
 }
 
+/** Whether an `undici.fetch` call is Miniflare's asynchronous GC `ProxyOps.FREE` batch (`MF-Op: FREE`). */
+function isProxyFree(request: ReadonlyArray<unknown>): boolean {
+  const first = request[0]
+  if (first !== null && typeof first === 'object' && 'headers' in first) {
+    const headers = (first as { readonly headers?: { get?(name: string): string | null } }).headers
+    if (typeof headers?.get === 'function' && headers.get('MF-Op') === 'FREE') return true
+  }
+  const init = request[1]
+  if (init !== null && typeof init === 'object' && 'headers' in init) {
+    const headers = (init as { readonly headers?: Record<string, string> | { get?(name: string): string | null } }).headers
+    if (headers !== null && typeof headers === 'object') {
+      if ('get' in headers && typeof headers.get === 'function') {
+        return headers.get('MF-Op') === 'FREE'
+      }
+      const record = headers as Record<string, string>
+      return record['MF-Op'] === 'FREE' || record['mf-op'] === 'FREE'
+    }
+  }
+  return false
+}
+
 /**
  * How many times `run` crosses from this process to `workerd`: each reply
- * Miniflare's blocking calls read, and each request its awaited calls send.
+ * Miniflare's blocking calls read, and each request its awaited calls send,
+ * excluding background `FinalizationRegistry` proxy-free (`MF-Op: FREE`)
+ * batches that GC from earlier tests may flush mid-call.
  */
 async function crossings(run: () => Promise<unknown>): Promise<number> {
   const required = createRequire(import.meta.url)
@@ -99,7 +122,7 @@ async function crossings(run: () => Promise<unknown>): Promise<number> {
     return receiveMessageOnPort(port)
   }
   undici.fetch = (...request) => {
-    crossed += 1
+    if (!isProxyFree(request)) crossed += 1
 
     return fetch(...request)
   }
