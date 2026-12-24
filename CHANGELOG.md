@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.27.5] - 2026-12-24
+
+### Fixed
+
+- **Clean-app verification false alarms in `@popcomputer/web/verify`:** Reads back full DB user rows (preserving nullable columns such as `stripeCustomerId`), expands `DbSnapshotter.restore()` with transitive FK children so `ON DELETE CASCADE`/`SET NULL` never corrupts child tables between trials, classifies `publicWhen`, public `cache.tags`, nullable-FK, and audit-author tables without false cross-tenant canaries, keeps first-visit warm-up state in baseline, handles `-y -> -ies` table plurals, isolates per-trial `CF-Connecting-IP` headers, drains Workers `ExecutionContext.waitUntil`, fixes `isMembershipTable()` false matches on CRM `contacts`, and bootstraps real Better Auth register/verify/login flows automatically.
+- **Version sync & Vite entrypoint test:** Synced `FRAMEWORK_VERSION` (`src/version.ts`) and `UPGRADING.md` with `package.json`, and listed `./verify` among non-Worker entrypoints in `tests/vite.test.ts`.
+
+### Added
+
+- **Automatic write-integrity & email-recipient probes in `interrogateApp`:** Seeds sibling Tenant A rows and non-null optional fields to detect multi-row `DELETE`/`PUT`/`PATCH` blast radius, `*Dollars -> *_cents` unit scaling mismatches, dropped scalar fields, partial-`PATCH` field clobbering, and unexpected email recipients with zero hand-written contracts.
+
+## [1.27.4] - 2026-12-24
+
+### Added
+
+- **Auto-seeded verification campaigns, snapshot bridge, and Pillar 10 adaptive interrogator (`@popcomputer/web/verify`):** Adds `seedVerifyWorld`, `createDbSnapshotter`, `runVerifyCampaign`, `createVerifyBridgeHandler`, and zero-config `interrogateApp` (live Effect Schema synthesis + 422 repair, mass-assignment, conservation, boundary fuzzing, CRUD lifecycle chaining, cache coherence, concurrent races, 6-role lattice, secret sentinels, and live workflow execution) with camelCase table resolution, cookie bootstrapping, and `headersFor`/`roleHeadersFor` hooks.
+
 ## [1.27.3] - 2026-12-24
 
 ### Improved

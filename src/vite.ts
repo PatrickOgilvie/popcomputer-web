@@ -32,7 +32,7 @@ import { RENDER_MODE_HEADER } from './types.js'
 /**
  * The package's entries a Worker imports. Its others run in the browser
  * (`react`), or in Node and Bun alone (`lint`, `lint/*`, `audit`, `fence`,
- * `testing`, `fuzz`, `vite`, `runtime-abi`), and fail to bundle for a Worker.
+ * `testing`, `fuzz`, `vite`, `runtime-abi`, `verify`), and fail to bundle for a Worker.
  */
 const WORKER_ENTRIES = ['', '/effect', '/schema', '/auth', '/react-server', '/paths', '/endpoint', '/drizzle', '/cache', '/env']
   .map((entry) => `@popcomputer/web${entry}`)
